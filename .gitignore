@@ -1,14 +1,41 @@
-# FFmpeg binaries exceed GitHub's 100 MB per-file limit
-# (Use GitHub Releases for the portable bundle, or let the tool auto-download FFmpeg)
+# Compiled build artifacts (rebuild GpuPowerReader.dll via .\build.ps1)
+GpuPowerReader.dll
+*.dll
+*.pdb
+bin/
+obj/
+dist/
+build/
+
+# External FFmpeg binaries (exceed GitHub 100 MB per-file limit; auto-downloaded or placed manually)
 ffmpeg.exe
 ffprobe.exe
+ffplay.exe
 ffmpeg/
 
-# Local benchmark outputs and caches
+# Runtime outputs, benchmark reports, sample caches, and temporary files
 results/
 samples/
 *.log
 *.err
 *.prog
+*.tmp
 *.zip
 *.7z
+
+# OS and IDE local files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vs/
+.vscode/
+.idea/
+*.suo
+*.user
+
+# Local environment files and secrets
+.env
+.env.*
+*.pem
+*.key
+*.pfx
