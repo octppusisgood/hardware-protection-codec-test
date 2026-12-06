@@ -1,0 +1,14 @@
+# FFmpeg binaries exceed GitHub's 100 MB per-file limit
+# (Use GitHub Releases for the portable bundle, or let the tool auto-download FFmpeg)
+ffmpeg.exe
+ffprobe.exe
+ffmpeg/
+
+# Local benchmark outputs and caches
+results/
+samples/
+*.log
+*.err
+*.prog
+*.zip
+*.7z
