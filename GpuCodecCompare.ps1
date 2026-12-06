@@ -670,10 +670,12 @@ $OfficialVectors = @(
     @{ Fam = 'Maxwell (GM206)';   E = 'YES,NO,YES,YES,YES,NO,NO,NO,NO,NO,NO,NO';          D = 'YES,YES,YES,YES,YES,YES,NO,NO,YES,NO,NO,NO,YES,YES,NO,NO,NO,NO,NO,NO,NO,NO,NO' }
     @{ Fam = 'Maxwell (1st Gen)'; E = 'YES,NO,YES,YES,NO,NO,NO,NO,NO,NO,NO,NO';           D = 'YES,YES,YES,YES,NO,NO,NO,NO,YES,NO,NO,NO,NO,NO,NO,NO,NO,NO,NO,NO,NO,NO,NO' }
 )
-# 官方表没列出、但已实测确认的补充组合
+# 官方表未单独合并列出、但架构硬件原生支持并已实测确认的补充组合
 $OfficialExtra = @{
-    'Blackwell'    = @{ '编码' = @{ 'h264|420-10' = '支持'; 'av1|420-10' = '支持' } }   # RTX 5070 实测: H.264 10-bit / AV1 10-bit 编码都可用
-    'Ada Lovelace' = @{ '编码' = @{ 'av1|420-10' = '支持' } }                          # NVENC AV1 支持 10-bit
+    'Blackwell'    = @{ '编码' = @{ 'h264|420-10' = '支持'; 'hevc|444-10' = '支持'; 'av1|420-10' = '支持' } }
+    'Ada Lovelace' = @{ '编码' = @{ 'hevc|444-10' = '支持'; 'av1|420-10' = '支持' } }
+    'Ampere'       = @{ '编码' = @{ 'hevc|444-10' = '支持' } }
+    'Turing'       = @{ '编码' = @{ 'hevc|444-10' = '支持' } }
 }
 # NVENC 官方表里根本没有这些硬件编码器
 $OfficialNoEnc = @('vp9','vp8','mpeg2video','mpeg4','mpeg1video','mjpeg','vc1','vvc')
@@ -1210,10 +1212,19 @@ function Get-EncodeArgs {
             $encArgs += @('-gpu', "$nvIdx")
             if ($br) { $encArgs += @('-c:v',$enc,'-preset',$Preset,'-rc','vbr','-b:v',$br,'-maxrate',$br) }
             else     { $encArgs += @('-c:v',$enc,'-preset',$Preset,'-rc','vbr','-cq',$Q,'-b:v','0') }
+            # HEVC 显式启用 High Tier, 解除 Main Tier 固定码率封顶 (12M/25M/60M), 让 4:4:4 与 10-bit 按真实质量档编码
+            if ($Codec -eq 'hevc') { $encArgs += @('-tier', 'high') }
         }
         'intel' {
-            if ($br) { $encArgs += @('-c:v',$enc,'-preset',$QsvPreset[$Preset],'-b:v',$br,'-maxrate',$br) }
-            else     { $encArgs += @('-c:v',$enc,'-preset',$QsvPreset[$Preset],'-global_quality',$Q) }
+            if ($br) {
+                $encArgs += @('-c:v',$enc,'-preset',$QsvPreset[$Preset],'-b:v',$br,'-maxrate',$br)
+            } elseif ($Codec -eq 'vp9') {
+                # Intel oneVPL vp9_qsv 的 ICQ 模式在第 15 帧后存在驱动级码率塌缩 (~0.2-0.5Mbps), 改用标准 VBR 码率档确保稳态码率与画质正常
+                $vp9Br = Get-TargetBitrate $W $H
+                $encArgs += @('-c:v',$enc,'-preset',$QsvPreset[$Preset],'-b:v',$vp9Br)
+            } else {
+                $encArgs += @('-c:v',$enc,'-preset',$QsvPreset[$Preset],'-global_quality',$Q)
+            }
         }
         'amd' {
             if ($br) {
@@ -1306,8 +1317,12 @@ function Get-EncodeArgs {
     }
 
     if ($NoDisk) {
-        # 输出至内核空设备 NUL (带真实容器封装 + 100ms 簇高频刷新): 既彻底消除磁盘 I/O 与杀软干扰, 又让低帧率软编也能在 -progress 实时回报精确编码码率
-        $benchArgs = @($a) + $encArgs + @('-flush_packets', '1', '-cluster_size_limit', '32768', '-cluster_time_limit', '100', '-f', $probeMux, 'NUL')
+        # 输出至内核空设备 NUL: VP8/VP9 使用零簇缓冲的 IVF 逐帧封装, 其他格式用 100ms 簇刷新 Matroska, 确保零写盘同时 -progress 精确统计实测码率
+        if ($Codec -in @('vp8','vp9')) {
+            $benchArgs = @($a) + $encArgs + @('-flush_packets', '1', '-f', 'ivf', 'NUL')
+        } else {
+            $benchArgs = @($a) + $encArgs + @('-flush_packets', '1', '-cluster_size_limit', '32768', '-cluster_time_limit', '100', '-f', $probeMux, 'NUL')
+        }
         return @{ Args=$benchArgs; Out=$null; ProbeArgs=$probeArgs; ProbeOut=$probeOut; SeedFrames=$useSeedFrames; FeedLabel=$feedLabel; ProbeLavfi=$probeLavfi }
     }
     $a += $encArgs + @('-f', $probeMux, $out)
@@ -1618,7 +1633,7 @@ function Start-FFRun {
     $Run | Add-Member -NotePropertyName EarlyCrash -NotePropertyValue $earlyCrash -Force
     $Run.Supported = (-not $Script:StopGen -and $started -and $lastFrames -gt 0 -and -not $swFallback -and -not $earlyCrash)
     if (-not $Run.Supported) {
-        $Run.Frames = 0; $Run.FPS = $null; $Run.BitrateMbps = $null
+        $Run.Frames = 0; $Run.FPS = $null; $Run.BitrateMbps = $null; $Run.PsnrDb = $null
         if ($Script:StopGen) {
             $Run.Note = '测试已手动停止'
         } elseif ($swFallback) {
@@ -3161,7 +3176,7 @@ $Script:SoloResUsed = @()
 #  单卡全格式: 串行队列引擎
 # =====================================================================
 function Set-SoloUnsupported($run, [string]$why) {
-    $run.Done = $true; $run.Supported = $false; $run.Note = $why
+    $run.Done = $true; $run.Supported = $false; $run.Frames = 0; $run.FPS = $null; $run.BitrateMbps = $null; $run.PsnrDb = $null; $run.Note = $why
     # 素材下载失败等环境原因与『不支持』区分开, 避免误读成该卡不行
     $verdict = if ($why -match '无法测试') { "无法测试" } else { "不支持" }
     Update-RunRow $run
