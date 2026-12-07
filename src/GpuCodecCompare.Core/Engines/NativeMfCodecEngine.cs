@@ -233,6 +233,15 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             string rawPix = GetFfmpegRawPixForNative(combo);
             double? psnr = await FfmpegCodecEngine.MeasureRawDecodePsnrAsync(
                 _ffmpegLocator.FfmpegPath!, mp4Source, dumpRaw, rawPix, cell.Width, cell.Height, nativeRes.ProbeFramesWritten, ct);
+            // Cross-vendor AYUV fallback: vuyx ignores undefined Alpha byte (fixes NVIDIA 0x00 vs Intel 0xFF);
+            // if a driver outputs reversed AYUV channel order, also verify as ayuv stripped to yuv444p.
+            if (combo.Key == "444-8" && (!psnr.HasValue || psnr.Value < 32.0))
+            {
+                double? altPsnr = await FfmpegCodecEngine.MeasureRawDecodePsnrAsync(
+                    _ffmpegLocator.FfmpegPath!, mp4Source, dumpRaw, "ayuv", cell.Width, cell.Height, nativeRes.ProbeFramesWritten, ct, comparePixFmt: "yuv444p");
+                if (altPsnr.HasValue && (!psnr.HasValue || altPsnr.Value > psnr.Value))
+                    psnr = altPsnr;
+            }
             if (psnr.HasValue)
             {
                 cell.PsnrDb = Math.Round(psnr.Value, 1);
@@ -388,7 +397,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         "420-10" => "p010le",
         "422-8" => "yuyv422",
         "422-10" => "y210le",
-        "444-8" => "vuya",
+        "444-8" => "vuyx",
         "444-10" => "xv30le",
         _ => "nv12"
     };

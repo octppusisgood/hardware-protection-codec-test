@@ -752,15 +752,19 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
     }
 
     public static async Task<double?> MeasureRawDecodePsnrAsync(
-        string ffmpegExe, string srcFile, string rawFile, string rawPixFmt, int width, int height, int frames, CancellationToken ct)
+        string ffmpegExe, string srcFile, string rawFile, string rawPixFmt, int width, int height, int frames, CancellationToken ct, string? comparePixFmt = null)
     {
+        string cmpFmt = string.IsNullOrEmpty(comparePixFmt) ? rawPixFmt : comparePixFmt;
+        string rawFilter = string.IsNullOrEmpty(comparePixFmt)
+            ? $"[0:v]trim=end_frame={frames},setpts=PTS-STARTPTS[a]"
+            : $"[0:v]trim=end_frame={frames},format={cmpFmt},setpts=PTS-STARTPTS[a]";
         var args = new List<string>
         {
             "-hide_banner", "-y", "-nostdin", "-nostats",
             "-f", "rawvideo", "-pix_fmt", rawPixFmt, "-s", $"{width}x{height}", "-r", "30", "-i", rawFile,
             "-i", srcFile,
             "-filter_complex",
-            $"[0:v]trim=end_frame={frames},setpts=PTS-STARTPTS[a];[1:v]trim=end_frame={frames},format={rawPixFmt},setpts=PTS-STARTPTS[b];[a][b]psnr",
+            $"{rawFilter};[1:v]trim=end_frame={frames},format={cmpFmt},setpts=PTS-STARTPTS[b];[a][b]psnr",
             "-f", "null", "-"
         };
         var (code, _, stderr) = await SourceMediaManager.RunProcessAsync(ffmpegExe, args, 25_000, ct);

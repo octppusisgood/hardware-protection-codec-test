@@ -329,9 +329,11 @@ static std::string GetActivateString(IMFActivate* act, REFGUID key) {
 
 HRESULT FindAndActivateHwEncoderMft(
     uint32_t targetVendorId,
+    LUID adapterLuid,
     IMFDXGIDeviceManager* dxgiMgr,
     int32_t codecId,
     ComPtr<IMFTransform>& outMft,
+    ComPtr<IMFActivate>& outActivate,
     std::string& outMftName,
     bool& outIsAsync,
     std::string& outError)
@@ -345,27 +347,60 @@ HRESULT FindAndActivateHwEncoderMft(
     MFT_REGISTER_TYPE_INFO outInfo{ MFMediaType_Video, subtype };
     IMFActivate** ppActivates = nullptr;
     UINT32 count = 0;
+    bool enumeratedByLuid = false;
 
-    HRESULT hr = MFTEnumEx(
-        MFT_CATEGORY_VIDEO_ENCODER,
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-        nullptr,
-        &outInfo,
-        &ppActivates,
-        &count);
-
-    if (FAILED(hr) || count == 0) {
-        if (ppActivates) CoTaskMemFree(ppActivates);
-        outError = std::string("系统未注册 ") + GetCodecShortName(codecId) + " 硬件编码器 MFT";
-        return E_FAIL;
+    // Prefer MFTEnum2 with MFT_ENUM_ADAPTER_LUID so multi-GPU & AMD hardware MFTs bind to the exact target GPU
+    if (adapterLuid.LowPart != 0 || adapterLuid.HighPart != 0) {
+        ComPtr<IMFAttributes> enumAttrs;
+        if (SUCCEEDED(MFCreateAttributes(&enumAttrs, 1)) && enumAttrs &&
+            SUCCEEDED(enumAttrs->SetBlob(MFT_ENUM_ADAPTER_LUID, reinterpret_cast<const UINT8*>(&adapterLuid), sizeof(LUID)))) {
+            HRESULT hr2 = MFTEnum2(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                nullptr,
+                &outInfo,
+                enumAttrs.Get(),
+                &ppActivates,
+                &count);
+            if (SUCCEEDED(hr2) && count > 0) {
+                enumeratedByLuid = true;
+            } else {
+                if (ppActivates) {
+                    for (UINT32 i = 0; i < count; ++i) ppActivates[i]->Release();
+                    CoTaskMemFree(ppActivates);
+                    ppActivates = nullptr;
+                    count = 0;
+                }
+            }
+        }
     }
 
-    // Order candidates: exact vendor match first
+    // Fallback to MFTEnumEx when driver does not advertise per-LUID hardware MFTs
+    if (!enumeratedByLuid) {
+        HRESULT hr = MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            nullptr,
+            &outInfo,
+            &ppActivates,
+            &count);
+
+        if (FAILED(hr) || count == 0) {
+            if (ppActivates) CoTaskMemFree(ppActivates);
+            outError = std::string("系统未注册 ") + GetCodecShortName(codecId) + " 硬件编码器 MFT";
+            return E_FAIL;
+        }
+    }
+
+    // Order candidates: exact vendor match first (when enumerated by LUID, also allow unmatched friendly names as fallback)
     std::vector<UINT32> ordered;
     for (UINT32 i = 0; i < count; ++i) {
         std::string name = GetActivateString(ppActivates[i], MFT_FRIENDLY_NAME_Attribute);
         std::string ven  = GetActivateString(ppActivates[i], MFT_ENUM_HARDWARE_VENDOR_ID_Attribute);
         if (VendorNameMatches(targetVendorId, name, ven)) ordered.push_back(i);
+    }
+    if (enumeratedByLuid && ordered.empty()) {
+        for (UINT32 i = 0; i < count; ++i) ordered.push_back(i);
     }
 
     HRESULT lastHr = E_FAIL;
@@ -375,7 +410,7 @@ HRESULT FindAndActivateHwEncoderMft(
         IMFActivate* act = ppActivates[idx];
         std::string name = GetActivateString(act, MFT_FRIENDLY_NAME_Attribute);
         ComPtr<IMFTransform> mft;
-        hr = act->ActivateObject(IID_PPV_ARGS(&mft));
+        HRESULT hr = act->ActivateObject(IID_PPV_ARGS(&mft));
         if (FAILED(hr) || !mft) {
             lastHr = hr;
             lastErr = "激活 MFT (" + name + ") 失败: " + FormatHr(hr);
@@ -397,6 +432,7 @@ HRESULT FindAndActivateHwEncoderMft(
         if (dxgiMgr) {
             hr = mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiMgr));
             if (FAILED(hr)) {
+                mft.Reset();
                 act->ShutdownObject();
                 lastHr = hr;
                 lastErr = "MFT (" + name + ") 绑定目标显卡 D3D11 设备失败: " + FormatHr(hr);
@@ -405,6 +441,7 @@ HRESULT FindAndActivateHwEncoderMft(
         }
 
         outMft = mft;
+        outActivate = act;
         outMftName = name.empty() ? "Hardware MFT" : name;
         outIsAsync = isAsync;
         for (UINT32 i = 0; i < count; ++i) ppActivates[i]->Release();

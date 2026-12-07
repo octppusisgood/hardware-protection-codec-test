@@ -151,6 +151,12 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
         return hr;
     }
 
+    DXGI_ADAPTER_DESC1 adDesc{};
+    LUID adapterLuid{};
+    if (adapter && SUCCEEDED(adapter->GetDesc1(&adDesc))) {
+        adapterLuid = adDesc.AdapterLuid;
+    }
+
     UINT resetToken = 0;
     ComPtr<IMFDXGIDeviceManager> dxgiMgr;
     hr = MFCreateDXGIDeviceManager(&resetToken, &dxgiMgr);
@@ -159,10 +165,24 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
         return hr;
     }
 
+    ComPtr<IMFActivate> mftActivate;
+    struct ScopedMftShutdown {
+        ComPtr<IMFTransform>* mftPtr = nullptr;
+        ComPtr<IMFActivate>* actPtr = nullptr;
+        ~ScopedMftShutdown() {
+            if (mftPtr) mftPtr->Reset();
+            if (actPtr && *actPtr) {
+                (*actPtr)->ShutdownObject();
+                actPtr->Reset();
+            }
+        }
+    };
+
     ComPtr<IMFTransform> mft;
+    ScopedMftShutdown mftGuard{ &mft, &mftActivate };
     std::string mftName;
     bool isAsync = false;
-    hr = FindAndActivateHwEncoderMft(vendorId, dxgiMgr.Get(), req->codecId, mft, mftName, isAsync, err);
+    hr = FindAndActivateHwEncoderMft(vendorId, adapterLuid, dxgiMgr.Get(), req->codecId, mft, mftActivate, mftName, isAsync, err);
     if (FAILED(hr) || !mft) {
         CopyUtf8(res->toolName, sizeof(res->toolName), std::string(GetCodecShortName(req->codecId)) + " (MF HW)");
         CopyUtf8(res->errorMessage, sizeof(res->errorMessage), err);

@@ -229,7 +229,24 @@ public sealed class BenchCellResult
 
     public void FinalizeDerivedMetrics(PixelCombo combo, double? idleWatts)
     {
-        if (Supported && Fps is > 0 && Width > 0 && Height > 0)
+        if (!Supported)
+        {
+            Frames = 0;
+            ElapsedSeconds = 0;
+            Fps = null;
+            MegapixelsPerSec = null;
+            WeightedBandwidthMBps = null;
+            BitrateMbps = null;
+            PowerSamples.Clear();
+            PowerAvgW = null;
+            PowerMaxW = null;
+            PowerIdleW = null;
+            PowerNetW = null;
+            EfficiencyFpsPerW = null;
+            return;
+        }
+
+        if (Fps is > 0 && Width > 0 && Height > 0)
         {
             MegapixelsPerSec = Math.Round((Fps.Value * Width * (double)Height) / 1_000_000.0, 1);
             WeightedBandwidthMBps = Math.Round((Fps.Value * Width * (double)Height * combo.RawBytesPerPixel) / 1_000_000.0, 1);

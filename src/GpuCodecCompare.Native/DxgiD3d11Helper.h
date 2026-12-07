@@ -61,9 +61,11 @@ bool QueryD3d11DecodeSupport(
 
 HRESULT FindAndActivateHwEncoderMft(
     uint32_t targetVendorId,
+    LUID adapterLuid,
     IMFDXGIDeviceManager* dxgiMgr,
     int32_t codecId,
     ComPtr<IMFTransform>& outMft,
+    ComPtr<IMFActivate>& outActivate,
     std::string& outMftName,
     bool& outIsAsync,
     std::string& outError);

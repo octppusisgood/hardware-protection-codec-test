@@ -6,7 +6,7 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
 
 NATIVE_API void NativeGetEngineVersion(char* buf, int32_t bufLen) {
     if (!buf || bufLen <= 0) return;
-    CopyUtf8(buf, (size_t)bufLen, "Windows Native D3D11 Video + Media Foundation HW MFT v1.0 (x64)");
+    CopyUtf8(buf, (size_t)bufLen, "Windows Native D3D11 Video + Media Foundation HW MFT v1.1 (x64)");
 }
 
 NATIVE_API void NativeRequestStop(int32_t stop) {
@@ -41,6 +41,12 @@ NATIVE_API int32_t NativeProbeCapability(const NativeCapQuery* req, NativeCapRes
     res->d3d11DecodeSupported = decOk ? 1 : 0;
     CopyUtf8(res->d3d11ProfileName, sizeof(res->d3d11ProfileName), profileName);
 
+    DXGI_ADAPTER_DESC1 adDesc{};
+    LUID adapterLuid{};
+    if (adapter && SUCCEEDED(adapter->GetDesc1(&adDesc))) {
+        adapterLuid = adDesc.AdapterLuid;
+    }
+
     // 2. Media Foundation HW Encoder MFT capability (checks MFT + SetOutputType + SetInputType)
     std::string encDetail;
     UINT resetToken = 0;
@@ -48,9 +54,10 @@ NATIVE_API int32_t NativeProbeCapability(const NativeCapQuery* req, NativeCapRes
     if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken, &dxgiMgr)) &&
         SUCCEEDED(dxgiMgr->ResetDevice(device.Get(), resetToken))) {
         ComPtr<IMFTransform> mft;
+        ComPtr<IMFActivate> mftActivate;
         std::string mftName, mftErr;
         bool isAsync = false;
-        if (SUCCEEDED(FindAndActivateHwEncoderMft(vendorId, dxgiMgr.Get(), req->codecId, mft, mftName, isAsync, mftErr)) && mft) {
+        if (SUCCEEDED(FindAndActivateHwEncoderMft(vendorId, adapterLuid, dxgiMgr.Get(), req->codecId, mft, mftActivate, mftName, isAsync, mftErr)) && mft) {
             CopyUtf8(res->mfEncoderName, sizeof(res->mfEncoderName), mftName);
             ComPtr<IMFMediaType> outType, inType;
             MFCreateMediaType(&outType);
@@ -75,6 +82,8 @@ NATIVE_API int32_t NativeProbeCapability(const NativeCapQuery* req, NativeCapRes
             } else {
                 encDetail = "MF HW 编码器不支持该分辨率/格式";
             }
+            mft.Reset();
+            if (mftActivate) mftActivate->ShutdownObject();
         } else {
             encDetail = mftErr;
         }

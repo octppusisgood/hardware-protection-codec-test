@@ -120,6 +120,17 @@ foreach (var r in syntheticRows) r.FinalizeDerivedMetrics(CodecCatalog.Combos[r.
 var sumDec = SummaryCalculator.SummarizeDirection(syntheticRows.Where(r => r.Direction == CodecDirection.Decode));
 Assert(sumDec.CoreGeoFps == 600.0 && sumDec.EffMpix > 0 && sumDec.EffBw > 0, "SummaryCalculator computes GeoMean/MPix/BW accurately");
 
+var unsupportedLeakCell = new BenchCellResult
+{
+    Id = "unsup1", Target = swTarget, EngineMode = BenchEngineMode.NativeD3d11Mf, Direction = CodecDirection.Encode,
+    CodecKey = "hevc", CodecTitle = "HEVC", ResolutionName = "1080p", Width = 1920, Height = 1080,
+    ComboKey = "444-8", Supported = false, Frames = 123, ElapsedSeconds = 2.0, Fps = 61.5, BitrateMbps = 15.0, PsnrDb = 10.6
+};
+unsupportedLeakCell.PowerSamples.AddRange([44.0, 46.0]);
+unsupportedLeakCell.FinalizeDerivedMetrics(CodecCatalog.Combos["444-8"], 26.2);
+Assert(unsupportedLeakCell.Frames == 0 && unsupportedLeakCell.Fps is null && unsupportedLeakCell.PowerAvgW is null && unsupportedLeakCell.PowerNetW is null && unsupportedLeakCell.PsnrDb == 10.6,
+    "FinalizeDerivedMetrics clears leaked power/frame fields on unsupported cells while preserving diagnostic PSNR");
+
 string tmpOut = Path.Combine(Path.GetTempPath(), "gpu-codec-dotnet10-test-out");
 if (Directory.Exists(tmpOut)) Directory.Delete(tmpOut, true);
 var report = new BenchmarkSessionReport
@@ -184,7 +195,7 @@ if (locator.IsAvailable)
             EnablePowerSampling = false,
             Codecs = ["h264", "hevc", "av1"],
             Resolutions = ["1080p"],
-            Combos = ["420-8", "422-10", "444-10"],
+            Combos = ["420-8", "422-10", "444-8", "444-10"],
             IncludeDecode = true,
             IncludeEncode = true
         };
@@ -192,11 +203,13 @@ if (locator.IsAvailable)
         var nReport = await runner.RunSuiteAsync(firstHwGpu, nativeOpts, nPlan, null, null, msg => Console.WriteLine("    " + msg), CancellationToken.None);
         var nDec = nReport.Rows.First(r => r.Direction == CodecDirection.Decode && r.CodecKey == "h264" && r.ComboKey == "420-8");
         var nHevc422_10 = nReport.Rows.First(r => r.Direction == CodecDirection.Decode && r.CodecKey == "hevc" && r.ComboKey == "422-10");
+        var nHevc444_8 = nReport.Rows.First(r => r.Direction == CodecDirection.Decode && r.CodecKey == "hevc" && r.ComboKey == "444-8");
         var nHevc444_10 = nReport.Rows.First(r => r.Direction == CodecDirection.Decode && r.CodecKey == "hevc" && r.ComboKey == "444-10");
         var nEncH264 = nReport.Rows.First(r => r.Direction == CodecDirection.Encode && r.CodecKey == "h264" && r.ComboKey == "420-8");
         var nEncAv1 = nReport.Rows.First(r => r.Direction == CodecDirection.Encode && r.CodecKey == "av1" && r.ComboKey == "420-8");
         Assert(nDec.Supported && nDec.Fps is > 30, $"Live Native D3D11/MF HW Decode H.264 1080p passed ({nDec.Fps:F1} FPS, PSNR={nDec.PsnrDb:F1} dB)");
         Assert(nHevc422_10.Supported && nHevc422_10.PsnrDb is >= 99.0, $"Live Native D3D11/MF HW Decode HEVC 1080p 10-bit 4:2:2 passed ({nHevc422_10.Fps:F1} FPS, PSNR={nHevc422_10.PsnrDb:F1} dB)");
+        Assert(nHevc444_8.Supported && nHevc444_8.PsnrDb is >= 99.0, $"Live Native D3D11/MF HW Decode HEVC 1080p 8-bit 4:4:4 (vuyx) passed ({nHevc444_8.Fps:F1} FPS, PSNR={nHevc444_8.PsnrDb:F1} dB)");
         Assert(nHevc444_10.Supported && nHevc444_10.PsnrDb is >= 99.0, $"Live Native D3D11/MF HW Decode HEVC 1080p 10-bit 4:4:4 passed ({nHevc444_10.Fps:F1} FPS, PSNR={nHevc444_10.PsnrDb:F1} dB)");
         Assert(nEncH264.Supported && nEncH264.Fps is > 30 && nEncH264.PsnrDb is >= 28.0 && nEncH264.BitrateMbps is < 35.0,
             $"Live Native MF HW MFT Encode H.264 1080p passed ({nEncH264.Fps:F1} FPS, {nEncH264.BitrateMbps:F2} Mbps, PSNR={nEncH264.PsnrDb:F1} dB)");
