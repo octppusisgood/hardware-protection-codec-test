@@ -204,7 +204,9 @@ function Get-GpuShortName([string]$n) {
     if (-not $n) { return '' }
     $s = $n -replace '(?i)NVIDIA\s+GeForce\s+', 'NVIDIA '
     $s = $s -replace '\((R|TM)\)', ''
-    $s = $s -replace '(?i)\s+Graphics\b', ''
+    # 避免把 "Intel(R) Graphics" / "AMD Radeon(TM) Graphics" 等无独立型号的核显截成裸厂商名
+    $noGfx = ($s -replace '(?i)\s+Graphics\b', '').Trim()
+    if ($noGfx -and $noGfx -notmatch '^(?i)(Intel|AMD|NVIDIA|ATI)(\s+(Radeon|Arc|UHD|HD))?$') { $s = $noGfx }
     $s = $s -replace '\s{2,}', ' '
     return $s.Trim()
 }
@@ -650,8 +652,8 @@ function Get-DecoderName([string]$Key, [string]$Codec) {
         'intel' { return [string]$d.In }
         'sw'    { return [string]$d.Sw }
         default {
-            if ((Get-TargetVendor $Key) -eq 'amd' -and $d.Amf) { return [string]$d.Amf }
-            return [string]$d.D3d
+            if ($d.D3d) { return "$($d.D3d) (d3d11va)" }
+            return ''
         }
     }
 }
@@ -1052,16 +1054,16 @@ function Get-BenchSpeedLabel {
     }
 }
 function Get-SourceFrames([int]$W, [int]$H) {
-    # 种子编码帧数: 1080p/4K=60帧(2.0s), 8K=45帧(1.5s), 兼顾单遍码控收敛与真实 GOP 间距, 随后零重编码扩展为 600/360/180 帧连续流单文件
+    # 种子编码帧数: 1080p/4K=60帧(2.0s), 8K=45帧(1.5s), 兼顾单遍码控收敛与真实 GOP 间距, 随后零重编码扩展为 1800/960/360 帧连续流单文件
     if ($W -gt 3840 -or $H -gt 2160) { return 45 }
     if ($W -gt 1920 -or $H -gt 1080) { return 60 }
     return 60
 }
 function Get-SourceBitrateSpec([int]$W, [int]$H) {
-    if ($W -gt 3840 -or $H -gt 2160) { return @{ TargetMbps=120.0; Br='120M'; Max='160M'; Buf='240M'; TargetFrames=180 } }
-    if ($W -gt 1920 -or $H -gt 1080) { return @{ TargetMbps=50.0;  Br='50M';  Max='68M';  Buf='100M'; TargetFrames=360 } }
-    if ($W -le 640  -and $H -le 384) { return @{ TargetMbps=6.0;   Br='6M';   Max='9M';   Buf='18M';  TargetFrames=0   } }
-    return @{ TargetMbps=15.0; Br='15M'; Max='22M'; Buf='30M'; TargetFrames=600 }
+    if ($W -gt 3840 -or $H -gt 2160) { return @{ TargetMbps=120.0; Br='120M'; Max='160M'; Buf='240M'; TargetFrames=360  } }
+    if ($W -gt 1920 -or $H -gt 1080) { return @{ TargetMbps=50.0;  Br='50M';  Max='68M';  Buf='100M'; TargetFrames=960  } }
+    if ($W -le 640  -and $H -le 384) { return @{ TargetMbps=6.0;   Br='6M';   Max='9M';   Buf='18M';  TargetFrames=0    } }
+    return @{ TargetMbps=15.0; Br='15M'; Max='22M'; Buf='30M'; TargetFrames=1800 }
 }
 function Get-SourceEncPlan([string]$Codec, [string]$PixKey, [double]$ReqMbps) {
     $brK = [int][math]::Max(500, [math]::Round($ReqMbps * 1000.0))
@@ -1338,24 +1340,19 @@ function Get-DecodeArgs {
             }
         }
         'intel' {
-            # 通过 D3D11VA DXGI 序号显式派生 QSV 设备, 解决核显 + Arc 独显双 Intel 卡串卡问题
-            $a += (Get-D3d11DeviceInitArgs $Target 'intel') + @('-init_hw_device','qsv=hw@d3d')
-            if ($ZeroCopy) { $a += @('-hwaccel','qsv','-hwaccel_device','hw','-hwaccel_output_format','qsv') }
+            # 通过 D3D11VA DXGI 序号显式派生并绑定 QSV 设备, 解决核显 + Arc 独显双 Intel 卡串卡问题 (非零拷贝同样绑定目标卡)
+            $a += (Get-D3d11DeviceInitArgs $Target 'intel') + @('-init_hw_device','qsv=hw@d3d','-hwaccel','qsv','-hwaccel_device','hw')
+            if ($ZeroCopy) { $a += @('-hwaccel_output_format','qsv') }
             $a += @('-c:v', [string]$d.In)
         }
         'sw'    { $a += @('-c:v', [string]$d.Sw) }
         default {
-            if ($vend -eq 'amd' -and $d.Amf -and -not $ForceD3d) {
-                $a += (Get-D3d11DeviceInitArgs $Target 'amd') + @('-init_hw_device','amf=hw@d3d')
-                if ($ZeroCopy) { $a += @('-hwaccel','amf','-hwaccel_device','hw','-hwaccel_output_format','amf') }
-                $a += @('-c:v', [string]$d.Amf)
-            } else {
-                $a += (Get-D3d11HwArgs $Target $vend -ZeroCopy:$ZeroCopy) + @('-c:v', [string]$d.D3d)
-            }
+            # AMD / 其他厂商统一走 DXGI 精确锁卡的 D3D11VA (规避 FFmpeg *_amf 解码器对不支持 4:2:2/4:4:4/10-bit H.264 空转不报错的缺陷)
+            $a += (Get-D3d11HwArgs $Target $vend -ZeroCopy:$ZeroCopy) + @('-c:v', [string]$d.D3d)
         }
     }
     if ($Loop -gt 1) {
-        # src_v4 单文件已内含 600/360/180 连续帧, concat 仅重复 80 次即可提供 14,400~48,000 帧并降低 95% 文件重开开销
+        # src_v5 单文件已内含 1800/960/360 连续帧, 尽量让标准 2 秒稳态窗口不跨 concat 文件切换边界
         $concatFile = New-ConcatLoopFile -SrcFile $File -Repeat ([math]::Min(80, $Loop))
         $a += @('-f', 'concat', '-safe', '0', '-i', $concatFile)
     } else {
@@ -1442,22 +1439,37 @@ function Get-EncodeArgs {
         }
     }
 
-    # 24 帧能力与客观画质校验探针: 原生全分辨率 + 真位深/色度 + 标准动态噪点, 覆盖完整 GOP 内 P/B 帧;
-    # 在 lavfi 内用 trim=end_frame 精确限定帧数, 避免 d=Round(N/Fps) 四舍五入多出尾部帧
-    $probeFrames = $Script:EncProbeFrames
-    $probeLavfi = "testsrc2=s=${W}x${H}:r=${Fps},format=${pix},noise=alls=6:allf=t:all_seed=42,trim=end_frame=${probeFrames}"
-    $probeOut = Join-Path $RunDir ("probe_$Target`_$Codec`_${PixKey}_$W`x$H`_$Preset.$probeExt")
-    $probeArgs = @('-hide_banner','-y','-nostdin','-nostats') + $hwDevArgs + @('-f','lavfi','-i',$probeLavfi,'-frames:v',"$probeFrames")
-    if ($pix) { $probeArgs += @('-pix_fmt', $pix) }
-    $probeArgs += $encArgs + @('-f', $probeMux, $probeOut)
-
-    # 正式测速输入流水线: 软硬件使用完全一致的全分辨率动态噪点源, 杜绝低分辨率马赛克放大作弊
+    # 正式测速与校验探针共享同一输入流水线: 纯显卡模式下探针亦走 hwupload 显存零拷贝, 避免探针与正式跑分脱节
     $effFeed = if ($FeedMode -ne 'auto') { $FeedMode } elseif ($BenchMode -eq 'gpu' -and $vend -ne 'sw') { 'vram' } else { 'cpu' }
     $seedN = if ($W -ge 7680 -or $H -ge 4320) { 6 } else { 12 }
     $seedDur = [math]::Round($seedN / [double][math]::Max(1, $Fps), 3)
     $baseHdr = @('-hide_banner','-y','-nostdin','-nostats','-benchmark') + $hwDevArgs
     $feedLabel = ''
     $useSeedFrames = 0
+
+    # 24 帧能力与客观画质校验探针: 原生全分辨率 + 真位深/色度 + 标准动态噪点, 覆盖完整 GOP 内 P/B 帧;
+    # 在 lavfi 内用 trim=end_frame 精确限定帧数, 避免 d=Round(N/Fps) 四舍五入多出尾部帧
+    # 非零拷贝硬件编码对 4:2:0 8/10-bit 统一走原生半平面 nv12/p010le, 避开 AMD AMF 平面 yuv420p (AMF_SURFACE_YUV420P) 色度失真异常
+    $ramPix = if ($vend -in @('nv','intel','amd') -and $PixKey -eq '420-8') { 'nv12' }
+              elseif ($vend -in @('nv','intel','amd') -and $PixKey -eq '420-10') { 'p010le' }
+              else { $pix }
+    $probeFrames = $Script:EncProbeFrames
+    $probeLavfi = "testsrc2=s=${W}x${H}:r=${Fps},format=${pix},noise=alls=6:allf=t:all_seed=42,trim=end_frame=${probeFrames}"
+    $probeOut = Join-Path $RunDir ("probe_$Target`_$Codec`_${PixKey}_$W`x$H`_$Preset.$probeExt")
+    if (-not $File -and $effFeed -eq 'vram' -and $vend -in @('nv','intel','amd')) {
+        $probeUpFmt = Get-HwUploadPixFmt $vend $PixKey
+        $probeVf = switch ($vend) {
+            'nv'    { "format=${probeUpFmt},hwupload" }
+            'intel' { "format=${probeUpFmt},hwupload,hwmap=derive_device=qsv,format=qsv" }
+            'amd'   { "format=${probeUpFmt},hwupload" }
+        }
+        $probeFltDev = if ($vend -eq 'nv') { 'cu' } else { 'd3d' }
+        $probeArgs = @('-hide_banner','-y','-nostdin','-nostats') + $hwDevArgs + @('-filter_hw_device',$probeFltDev,'-f','lavfi','-i',$probeLavfi,'-frames:v',"$probeFrames",'-vf',$probeVf) + $encArgs + @('-f', $probeMux, $probeOut)
+    } else {
+        $probeArgs = @('-hide_banner','-y','-nostdin','-nostats') + $hwDevArgs + @('-f','lavfi','-i',$probeLavfi,'-frames:v',"$probeFrames")
+        if ($ramPix) { $probeArgs += @('-pix_fmt', $ramPix) }
+        $probeArgs += $encArgs + @('-f', $probeMux, $probeOut)
+    }
 
     if ($File) {
         $a = @($baseHdr)
@@ -1486,17 +1498,16 @@ function Get-EncodeArgs {
         $feedLabel = '显存驻留零拷贝'
     } elseif ($effFeed -eq 'ramloop') {
         # 显存纹理格式受限时的回退通道: 在系统内存预转换种子帧后循环喂帧, 稳态期仍消除逐帧 CPU 渲染与 swscale
-        $upFmt2 = if ($vend -in @('nv','intel','amd')) { Get-HwUploadPixFmt $vend $PixKey } else { $pix }
         $srcLavfi2 = "testsrc2=s=${W}x${H}:r=${Fps}:d=${seedDur},format=${pix},noise=alls=6:allf=t:all_seed=42"
-        $a = @($baseHdr) + @('-f','lavfi','-i',$srcLavfi2,'-vf',"format=${upFmt2},loop=loop=-1:size=${seedN}:start=0")
-        if ($pix) { $a += @('-pix_fmt', $pix) }
+        $a = @($baseHdr) + @('-f','lavfi','-i',$srcLavfi2,'-vf',"format=${ramPix},loop=loop=-1:size=${seedN}:start=0")
+        if ($ramPix) { $a += @('-pix_fmt', $ramPix) }
         $useSeedFrames = $seedN
         $feedLabel = '预渲染内存环喂帧'
     } else {
         # 平台综合模式 / CPU 软件编码: 原生全分辨率 + 真位深色度 + 动态噪点实时 CPU 喂帧
         $fullLavfi = "testsrc2=s=${W}x${H}:r=${Fps},format=${pix},noise=alls=6:allf=t:all_seed=42"
         $a = @($baseHdr) + @('-f','lavfi','-i',$fullLavfi)
-        if ($pix) { $a += @('-pix_fmt', $pix) }
+        if ($ramPix) { $a += @('-pix_fmt', $ramPix) }
         $feedLabel = if ($vend -eq 'sw') { 'CPU 原生喂帧' } else { '平台综合·全分辨率CPU喂帧' }
     }
 
@@ -3866,12 +3877,9 @@ function Get-HwDecodeRamArgs([string]$Target, [string]$CodecKey, [switch]$Legacy
             return @('-init_hw_device', "cuda=cu:$nvIdx", '-hwaccel', 'cuda', '-hwaccel_device', 'cu', '-c:v', [string]$d.Nv)
         }
         'intel' {
-            return (Get-D3d11DeviceInitArgs $Target 'intel') + @('-init_hw_device', 'qsv=hw@d3d', '-c:v', [string]$d.In)
+            return (Get-D3d11DeviceInitArgs $Target 'intel') + @('-init_hw_device', 'qsv=hw@d3d', '-hwaccel', 'qsv', '-hwaccel_device', 'hw', '-c:v', [string]$d.In)
         }
         'amd' {
-            if ($d.Amf -and -not $ForceD3d) {
-                return (Get-D3d11DeviceInitArgs $Target 'amd') + @('-init_hw_device', 'amf=hw@d3d', '-c:v', [string]$d.Amf)
-            }
             return (Get-D3d11DeviceInitArgs $Target 'amd') + @('-hwaccel', 'd3d11va', '-hwaccel_device', 'd3d', '-c:v', [string]$d.D3d)
         }
         default {
@@ -3907,8 +3915,8 @@ function Start-SoloRun($run) {
         $cacheKey = "$($run.Target)|$($run.CodecKey)|$pixKey"
         $probeInfo = if ($Script:DecodeProbeCache.ContainsKey($cacheKey)) { $Script:DecodeProbeCache[$cacheKey] } else { $null }
         $useLegacyNv = [bool]($probeInfo -and $probeInfo.LegacyNv)
-        $useForceD3d = [bool]($probeInfo -and $probeInfo.ForceD3d)
-        $isD3d = ($vend -notin @('nv','intel','sw') -and (-not ($vend -eq 'amd' -and $DecMap[$run.CodecKey].Amf) -or $useForceD3d))
+        $useForceD3d = [bool](($vend -eq 'amd') -or ($probeInfo -and $probeInfo.ForceD3d))
+        $isD3d = ($vend -notin @('nv','intel','sw'))
         $usesGenericDec = ($isD3d -or ($vend -eq 'nv' -and -not $useLegacyNv -and $DecMap[$run.CodecKey].Nv -ne 'mjpeg_cuvid'))
 
         # 在『平台综合性能』(ZeroCopy=$false) 模式下若尚未经过硬件表面预筛, 对通用解码器 (NVDEC / D3D11VA) 先做一次零拷回硬解核验, 彻底拦截静默软解
@@ -3921,7 +3929,8 @@ function Start-SoloRun($run) {
             $useLegacyNv = [bool]$probeInfo.LegacyNv
             $useForceD3d = [bool]$probeInfo.ForceD3d
         }
-        $decPsnr = if ($Script:TinyProbePsnr.ContainsKey($cacheKey)) { $Script:TinyProbePsnr[$cacheKey] } else { $null }
+        $psnrKey = "$($run.Target)|$($run.CodecKey)|$($run.ResName)|$pixKey"
+        $decPsnr = if ($Script:TinyProbePsnr.ContainsKey($psnrKey)) { $Script:TinyProbePsnr[$psnrKey] } else { $null }
         $run | Add-Member -NotePropertyName PsnrDb -NotePropertyValue $decPsnr -Force
 
         $zcBroken = (-not $usesGenericDec -and $Script:ZeroCopyLoopBroken.ContainsKey($run.Target))
@@ -3946,17 +3955,7 @@ function Start-SoloRun($run) {
                 $run.Args = Get-DecodeArgs $run.Target $run.CodecKey $src 80 0 -XErr -GpuIndex $nvIdx -ZeroCopy:$useZeroCopy -LegacyNv
                 Start-FFRun -Run $run -NoUiUpdate
             }
-            # 2) AMD AMF 专用解码器初始化异常时回退强制零拷回 D3D11VA 硬解
-            elseif ($vend -eq 'amd' -and -not $useForceD3d -and $DecMap[$run.CodecKey].Amf) {
-                Log "  $($run.Label) $($run.CodecKey) $($run.ResName) $($run.Combo) AMF 解码初始化受限 ($($run.Note)), 自动切换 D3D11VA 硬解重试"
-                $run.Power = @(); $run.Frames = 0; $run.RTime = 0; $run.FPS = $null; $run.Supported = $false; $run.Note = ''; $run.TimingNote = ''
-                $run.CodecName = "$($DecMap[$run.CodecKey].D3d) (d3d11va)"
-                $run.DecodePath = '纯显卡·D3D11VA零拷回'
-                $run.ExpectHwSurface = $true
-                $run.Args = Get-DecodeArgs $run.Target $run.CodecKey $src 80 0 -XErr -GpuIndex $nvIdx -ZeroCopy:$true -ForceD3d
-                Start-FFRun -Run $run -NoUiUpdate
-            }
-            # 3) 硬件专用解码器 (QSV / AMF) 若在 concat 循环边界触发表面重配限制, 回退稳定硬解通道 (通用解码器禁止此回退以杜绝软解)
+            # 2) 硬件专用解码器 (QSV / CUVID) 若在 concat 循环边界触发表面重配限制, 回退稳定硬解通道 (通用解码器禁止此回退以杜绝软解)
             elseif ($useZeroCopy -and -not $usesGenericDec) {
                 if ($run.Note -match '(?i)Impossible to convert|Reconfiguring filter graph|Error reinitializing filters') {
                     $Script:ZeroCopyLoopBroken[$run.Target] = $true
@@ -3969,13 +3968,20 @@ function Start-SoloRun($run) {
                 Start-FFRun -Run $run -NoUiUpdate
             }
         }
-        # 若单格测试尚未测过硬解客观画质 PSNR, 补测一次 8 帧硬解 vs 软解 PSNR
+        # 按实际分辨率实测一次 8 帧硬解 vs 软解 PSNR (Fail-Closed: 无法读出有效画面或 PSNR<28dB 一律拦截, 严禁空转假支持)
         if ($run.Supported -and $vend -ne 'sw' -and $Script:BenchSpeed -ne 'quick' -and $null -eq $run.PsnrDb) {
             $hwRam = Get-HwDecodeRamArgs -Target $run.Target -CodecKey $run.CodecKey -LegacyNv:($run.CodecName -like '*_cuvid') -ForceD3d:($run.CodecName -like '*(d3d11va)*')
-            $pDb = Measure-PairPsnr -CodedFile $src -RefLavfi '' -RefFile $src -HwDecArgs $hwRam -PixFmt (Get-PixFmt $pixKey) -MaxFrames 8
-            if ($null -ne $pDb) {
+            $psnrTimeout = if ($run.ResW -ge 7680 -or $run.ResH -ge 4320) { 45 } else { 30 }
+            $pDb = Measure-PairPsnr -CodedFile $src -RefLavfi '' -RefFile $src -HwDecArgs $hwRam -PixFmt (Get-PixFmt $pixKey) -MaxFrames 8 -TimeoutSec $psnrTimeout
+            if ($Script:StopGen) {
+                $run.Supported = $false; $run.Frames = 0; $run.FPS = $null
+                $run.Note = '测试已手动停止'
+            } elseif ($null -eq $pDb) {
+                $run.Supported = $false; $run.Frames = 0; $run.FPS = $null
+                $run.Note = '硬解画质校验失败 (无法读取有效硬解画面或 PSNR 校验超时)'
+            } else {
                 $run.PsnrDb = $pDb
-                $Script:TinyProbePsnr[$cacheKey] = $pDb
+                $Script:TinyProbePsnr[$psnrKey] = $pDb
                 if ($pDb -lt 28.0) {
                     $run.Supported = $false; $run.Frames = 0; $run.FPS = $null
                     $run.Note = "硬解画面失真异常 (PSNR ${pDb}dB < 28dB)"
@@ -4012,6 +4018,17 @@ function Start-SoloRun($run) {
             [System.Windows.Forms.Application]::DoEvents()
         }
         $pr = Invoke-EncodePixProbe $run
+        # 纯显卡模式下若显存零拷贝探针因上传/表面受限未产出有效码流, 自动降级为预渲染内存环探针重试, 兼顾零拷贝实测校验与兼容性
+        if (-not $pr.Ok -and -not $pr.Pix -and -not $Script:StopGen -and $vend -ne 'sw' -and $Script:BenchMode -eq 'gpu') {
+            $gFallback = Get-EncodeArgs $run.Target $run.CodecKey $run.ResW $run.ResH $Script:SoloFps $Script:SoloFrames $Script:SoloPreset $Script:SoloQ $null 0 $pixKey $nvIdx -NoDisk:$true -BenchMode $Script:BenchMode -UniformBitrate:$Script:UniformBitrate -FeedMode 'ramloop'
+            if ($gFallback.Args -and $gFallback.ProbeArgs) {
+                $run.Args = $gFallback.Args; $run.OutFile = $gFallback.Out
+                $run.ProbeArgs = $gFallback.ProbeArgs; $run.ProbeOut = $gFallback.ProbeOut; $run.ProbeFrames = $gFallback.ProbeFrames
+                $run.ProbeLavfi = $gFallback.ProbeLavfi; $run.SeedFrames = $gFallback.SeedFrames; $run.FeedLabel = $gFallback.FeedLabel
+                $pr2 = Invoke-EncodePixProbe $run
+                if ($pr2.Ok -or $pr2.Pix) { $pr = $pr2 }
+            }
+        }
         if (-not $pr.Ok) {
             Set-SoloUnsupported $run $pr.Reason
             if ($null -ne $pr.Psnr) { $run.PsnrDb = $pr.Psnr }
@@ -4024,19 +4041,20 @@ function Start-SoloRun($run) {
             $run.Supported = $true; $run.Frames = 0; $run.RTime = $pr.Sec; $run.FPS = $null
             $psnrQuick = if ($null -ne $pr.Psnr) { " · PSNR $($pr.Psnr)dB" } else { '' }
             $run.Note = "实测输出 $($pr.Pix)$psnrQuick"
-            $run | Add-Member -NotePropertyName TimingNote -NotePropertyValue "快速体检 ($($g.ProbeFrames) 帧实测 + ffprobe 校验)" -Force
+            $run | Add-Member -NotePropertyName TimingNote -NotePropertyValue "快速体检 ($($run.ProbeFrames) 帧实测 + ffprobe 校验)" -Force
             $run.Done = $true
             Update-RunRow $run
             return $true
         }
         Start-FFRun -Run $run -NoUiUpdate
-        # 若探针实测已确认硬件编码器支持该格式, 但『显存驻留零拷贝』(hwupload) 受特定表面纹理限制报错, 自动回退预渲染内存环喂帧重试
-        if (-not $run.Supported -and -not $Script:StopGen -and $vend -ne 'sw' -and $Script:BenchMode -eq 'gpu' -and
+        # 若探针实测已确认硬件编码器支持该格式, 但『显存驻留零拷贝』(hwupload) 运行期受限报错, 自动回退预渲染内存环喂帧并重新校验重试
+        if (-not $run.Supported -and -not $Script:StopGen -and $vend -ne 'sw' -and $Script:BenchMode -eq 'gpu' -and $run.FeedLabel -ne '预渲染内存环喂帧' -and
             ($run.EarlyCrash -or $run.Note -match '(?i)Failed to upload frame|hwupload|hwmap|Impossible to convert|Error reinitializing filters|Invalid argument|Function not implemented')) {
             Log "  $($run.Label) $($run.CodecKey) $($run.ResName) $($run.Combo) 显存驻留上传受限 ($($run.Note)), 自动切换预渲染内存环喂帧重试"
             $g2 = Get-EncodeArgs $run.Target $run.CodecKey $run.ResW $run.ResH $Script:SoloFps $Script:SoloFrames $Script:SoloPreset $Script:SoloQ $null 0 $pixKey $nvIdx -NoDisk:$true -BenchMode $Script:BenchMode -UniformBitrate:$Script:UniformBitrate -FeedMode 'ramloop'
-            $run.Power = @(); $run.Frames = 0; $run.RTime = 0; $run.FPS = $null; $run.Note = ''; $run.TimingNote = ''
-            $run.Args = $g2.Args; $run.SeedFrames = $g2.SeedFrames; $run.FeedLabel = $g2.FeedLabel
+            $run.Power = @(); $run.Frames = 0; $run.RTime = 0; $run.FPS = $null; $run.Note = ''; $run.TimingNote = ''; $run.VerifiedPix = ''; $run.PsnrDb = $null
+            $run.Args = $g2.Args; $run.ProbeArgs = $g2.ProbeArgs; $run.ProbeOut = $g2.ProbeOut; $run.ProbeFrames = $g2.ProbeFrames; $run.ProbeLavfi = $g2.ProbeLavfi
+            $run.SeedFrames = $g2.SeedFrames; $run.FeedLabel = $g2.FeedLabel
             Start-FFRun -Run $run -NoUiUpdate
         }
         $run.Done = $true
@@ -4406,7 +4424,7 @@ function Get-SoloReportRows {
         $brVal = if ($run.PSObject.Properties['BitrateMbps']) { $run.BitrateMbps } else { $null }
         $psnrVal = if ($run.PSObject.Properties['PsnrDb']) { $run.PsnrDb } else { $null }
         $ca = $combo -split '-'
-        $powExtra = if ($ckPow.Checked -and $run.Supported) {
+        $powExtra = if ($ckPow.Checked -and $run.Supported -and $null -ne $pavg) {
             $netPart = if ($null -eq $pnet) { '' }
                        elseif ($pnet -gt 0) { " (净增 +${pnet}W, 待机 ${pidle}W)" }
                        elseif ($pnet -eq 0) { " (净增 0W, 待机 ${pidle}W)" }
@@ -4483,8 +4501,13 @@ function Write-SoloReport {
         $t.Add((XRow @()))
         $tgInfo = if ($Script:TargetByKey.ContainsKey($Script:SoloTarget)) { $Script:TargetByKey[$Script:SoloTarget] } else { $null }
         $drvVer = if ($tgInfo -and $tgInfo.Driver) { [string]$tgInfo.Driver } else { '未知 / 详见系统信息' }
+        $gpuDetail = $Script:SoloLabel
+        if ($tgInfo -and $tgInfo.Full) {
+            $pciTag = if ($tgInfo.Pnp -match '(?i)(VEN_[0-9A-F]{4}&DEV_[0-9A-F]{4})') { " ($($Matches[1].ToUpper()))" } else { '' }
+            $gpuDetail = "$($tgInfo.Full)$pciTag"
+        }
         $brModeTxt = if ($Script:UniformBitrate) { "同码率对齐 (1080p 15M / 4K 50M / 8K 120M)" } else { "默认质量档 ($($Script:SoloPreset) / CQ-CRF $($Script:SoloQ))" }
-        $t.Add((XRow @("测试对象", $Script:SoloLabel)))
+        $t.Add((XRow @("测试对象", $gpuDetail)))
         $t.Add((XRow @("测试模式", (Get-BenchModeLabel))))
         $t.Add((XRow @("测速档位", (Get-BenchSpeedLabel))))
         $t.Add((XRow @("CPU 平台", $Script:CpuModel)))
@@ -4492,7 +4515,7 @@ function Write-SoloReport {
         $t.Add((XRow @("分辨率矩阵", $(@($Script:SoloResUsed | ForEach-Object { $_.Name }) -join ' / '))))
         $t.Add((XRow @("编码预设 / 码率", $brModeTxt)))
         $t.Add((XRow @("位深 / 色度组合", $(@($Script:SoloCombosUsed | ForEach-Object { Get-ComboName $_ }) -join ' , '))))
-        $t.Add((XRow @("解码素材", "统一标准连续流样本 (src_v5: 60/60/45 帧长种子 + 闭环码率校准 ±15% + 真位深色度噪点, 600/360/180 帧单文件)")))
+        $t.Add((XRow @("解码素材", "统一标准连续流样本 (src_v5: 60/60/45 帧长种子 + 闭环码率校准 ±15% + 真位深色度噪点, 1800/960/360 帧单文件)")))
         $t.Add((XRow @("编码素材", $(if ($Script:BenchMode -eq 'gpu') { "纯显卡模式: 全分辨率动态噪点种子帧显存驻留零拷贝循环 + 内核空设备封装测速" } else { "平台综合模式: 全分辨率动态噪点实时 CPU 喂帧 + 内核空设备封装测速" }))))
         $t.Add((XRow @("FFmpeg", "$($Script:FF) (版本: $($Script:FfVersionText))")))
         $t.Add((XRow @("解码基础必测集 (1080p/4K 4:2:0 8/10-bit)", $decSum.CoreText)))
@@ -4523,9 +4546,9 @@ function Write-SoloReport {
         }
         $t.Add((XRow @()))
         $t.Add((XRow @("说明", "每项剔除进程冷启动、显存上传预热后，按稳态差值窗口计算真实吞吐 FPS、输出码率与像素/加权带宽吞吐。") ))
-        $t.Add((XRow @("说明", "硬件解码启用双重防软解校验 (hwaccel 错误拦截 + 输出硬件表面核验) 与硬解 vs 参考软解 PSNR 客观画面比对；编码启用 24 帧完整 GOP 探针与 PSNR 下限拦截。") ))
+        $t.Add((XRow @("说明", "硬件解码启用双重防软解校验 (hwaccel 错误拦截 + 输出硬件表面核验) 与各分辨率硬解 vs 参考软解 PSNR 客观画面比对 (99.9dB = ∞ 逐像素无损一致)；编码启用同管线 24 帧完整 GOP 探针与 PSNR 下限拦截。") ))
         $t.Add((XRow @("说明", "防幸存者偏差口径: 禁止跨不同支持子集给出单一未加权平均 FPS，改为①基础必测集 (1080p/4K 4:2:0 8/10-bit) 覆盖率加权 GeoMean FPS、②全矩阵有效带宽吞吐 (不支持项计 0 均摊的 MPix/s 与位深色度加权 MB/s)、③1080p/4K/8K 分档独立几何均值，彻底消除旧卡因不支持 8K/10-bit 反而拉高均分的偏差与 1080p 线性总帧数淹没效应。") ))
-        $t.Add((XRow @("说明", "『图表』sheet = 4 张竖柱状图 (解码/编码 × 帧率FPS/功耗均值): 横轴为『格式·分辨率』, 只统计实测支持的项; 同时另存 PNG 与自包含 HTML 报告。") ))
+        $t.Add((XRow @("说明", "『图表』sheet = 按有效数据自动生成竖柱状图 (解码/编码 × 帧率FPS/功耗均值，无功耗数据时自动跳过空功耗图): 横轴为『格式·分辨率』, 只统计实测支持的项; 同时另存 PNG 与自包含 HTML 报告。") ))
         $t.Add((XRow @()))
         $t.Add((XRow @('最高支持标准 (每种格式/方向实测通过的最高档)') 1))
         $peakRows = @(Get-SoloPeakRows $rows)
@@ -4559,19 +4582,23 @@ function Write-SoloReport {
         $combos = @($Script:SoloCombosUsed)
         $okRows = @($rows | Where-Object { $_.Sup -eq '支持' })
         $defs = @(
-            @{ Key = '解码-帧率'; Title = "$($Script:SoloLabel) 解码帧率 (FPS, 越高越快)";  Kind = '解码'; Metric = 'FPS';  Unit = '帧率 (FPS)' },
-            @{ Key = '解码-功耗'; Title = "$($Script:SoloLabel) 解码功耗均值 (瓦)";        Kind = '解码'; Metric = 'Pavg'; Unit = '功耗 (W)' },
-            @{ Key = '编码-帧率'; Title = "$($Script:SoloLabel) 解码/编码 — 编码帧率 (FPS, 越高越快)" -replace '^.+ — ', "$($Script:SoloLabel) "; Kind = '编码'; Metric = 'FPS'; Unit = '帧率 (FPS)' },
-            @{ Key = '编码-功耗'; Title = "$($Script:SoloLabel) 编码功耗均值 (瓦)";        Kind = '编码'; Metric = 'Pavg'; Unit = '功耗 (W)' }
+            @{ Key = '解码-帧率'; Title = "$($Script:SoloLabel) 解码帧率 (FPS, 越高越快)"; Kind = '解码'; Metric = 'FPS';  Unit = '帧率 (FPS)' },
+            @{ Key = '解码-功耗'; Title = "$($Script:SoloLabel) 解码功耗均值 (瓦)";       Kind = '解码'; Metric = 'Pavg'; Unit = '功耗 (W)' },
+            @{ Key = '编码-帧率'; Title = "$($Script:SoloLabel) 编码帧率 (FPS, 越高越快)"; Kind = '编码'; Metric = 'FPS';  Unit = '帧率 (FPS)' },
+            @{ Key = '编码-功耗'; Title = "$($Script:SoloLabel) 编码功耗均值 (瓦)";       Kind = '编码'; Metric = 'Pavg'; Unit = '功耗 (W)' }
         )
-        $defs[2].Title = "$($Script:SoloLabel) 编码帧率 (FPS, 越高越快)"
         $chartRows = New-Object System.Collections.Generic.List[object]
         $chartParts = @{}; $chartCt = @(); $anchors = @(); $pngs = @(); $pngObjs = @()
         $blk = [math]::Max(12, $groups.Count) + 4
+        $chartIdx = 0
+        $hasPowerChart = $false
         for ($k = 0; $k -lt $defs.Count; $k++) {
-            $hr = 2 + $k * $blk
-            $fr = $hr + 1
             $m = Get-ChartMatrix $okRows $defs[$k].Kind $defs[$k].Metric
+            if ($m.Count -eq 0) { continue }
+            $hr = $chartRows.Count + 2
+            $fr = $hr + 1
+            $chartIdx++
+            if ($defs[$k].Metric -eq 'Pavg') { $hasPowerChart = $true }
             $chartRows.Add((XRow @($defs[$k].Title) 2))
             $chartRows.Add((XRow (@('格式·分辨率') + @($combos | ForEach-Object { Get-ComboName $_ })) 1))
             for ($i = 0; $i -lt $groups.Count; $i++) {
@@ -4580,32 +4607,39 @@ function Write-SoloReport {
                 $chartRows.Add((XRow (@($groupNames[$i]) + $vals)))
             }
             for ($i = 0; $i -lt ($blk - 4 - $groups.Count); $i++) { $chartRows.Add((XRow @())) }
-            $anchors += @{ Id = "rId$($k + 1)"; Col = 6; Row = $k * ($blk + 2); Cx = 6840000; Cy = 3168000; Placeholder = ($k + 1) }
-            $chartParts["xl/charts/chart$($k + 1).xml"] = New-BarChartXml $defs[$k].Title $hr $fr $groups $groupNames $combos $m
-            $chartCt += "<Override PartName=`"/xl/charts/chart$($k + 1).xml`" ContentType=`"application/vnd.openxmlformats-officedocument.drawingml.chart+xml`"/>"
+            $anchors += @{ Id = "rId$chartIdx"; Col = 6; Row = ($chartIdx - 1) * ($blk + 2); Cx = 6840000; Cy = 3168000; Placeholder = $chartIdx }
+            $chartParts["xl/charts/chart$chartIdx.xml"] = New-BarChartXml $defs[$k].Title $hr $fr $groups $groupNames $combos $m
+            $chartCt += "<Override PartName=`"/xl/charts/chart$chartIdx.xml`" ContentType=`"application/vnd.openxmlformats-officedocument.drawingml.chart+xml`"/>"
             $png = Join-Path $Script:SoloDir "$($Script:SoloBase)-图表-$($defs[$k].Key).png"
             try {
                 Save-BarChartPng -Path $png -Title $defs[$k].Title -Keys $groups -Names $groupNames -Combos $combos -Vals $m -YUnit $defs[$k].Unit
-                $pngs += $png; $pngObjs += [pscustomobject]@{ Title = $defs[$k].Title; Path = $png }
+                $pngs += $png; $pngObjs += [pscustomobject]@{ Title = $defs[$k].Title; Path = $png; Metric = $defs[$k].Metric }
             } catch {
                 Log "图表 PNG 生成失败 ($($defs[$k].Key)): $_"
             }
         }
-        $chartParts["xl/drawings/drawing1.xml"] = New-ChartDrawingXml $anchors
-        $chartCt += '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
-        $drels = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        for ($k = 0; $k -lt $defs.Count; $k++) {
-            $drels += "<Relationship Id=`"rId$($k + 1)`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart`" Target=`"../charts/chart$($k + 1).xml`"/>"
+        $chartSheetDef = @{ Name = "图表"; Rows = $chartRows; Widths = @(18,14,14,14,14,14,14) }
+        if ($chartIdx -gt 0) {
+            $chartParts["xl/drawings/drawing1.xml"] = New-ChartDrawingXml $anchors
+            $chartCt += '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+            $drels = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            for ($ci = 1; $ci -le $chartIdx; $ci++) {
+                $drels += "<Relationship Id=`"rId$ci`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart`" Target=`"../charts/chart$ci.xml`"/>"
+            }
+            $drels += '</Relationships>'
+            $chartParts["xl/drawings/_rels/drawing1.xml.rels"] = $drels
+            $chartSrels = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>'
+            $chartSheetDef['Drawing'] = 'rId1'
+            $chartSheetDef['Rels'] = $chartSrels
+        } else {
+            $chartRows.Add((XRow @('本次测试无可用帧率或功耗图表数据')))
         }
-        $drels += '</Relationships>'
-        $chartParts["xl/drawings/_rels/drawing1.xml.rels"] = $drels
-        $chartSrels = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>'
 
         $sheetDefs = @(
             @{ Name = "测试信息"; Rows = $t;    Widths = @(30,18,12,18,16,20,20,20,11,11) },
             @{ Name = "解码速度"; Rows = $sDec; Widths = @(14,10,9,8,18,9,10,12,12,11,15,15,13,13,13,13,44) },
             @{ Name = "编码速度"; Rows = $sEnc; Widths = @(14,10,9,8,18,9,10,12,12,11,15,15,14,15,13,13,13,46) },
-            @{ Name = "图表";     Rows = $chartRows; Widths = @(18,14,14,14,14,14,14); Drawing = 'rId1'; Rels = $chartSrels }
+            $chartSheetDef
         )
         $base = Join-Path $Script:SoloDir $Script:SoloBase
         Write-Xlsx "$base.xlsx" $sheetDefs $chartParts $chartCt
@@ -4662,7 +4696,7 @@ figure img{width:100%;height:auto;display:block;border-radius:6px}
             [void]$sb.Append("<title>$(XEsc $Script:SoloBase)</title><style>$css</style></head><body>")
             [void]$sb.Append("<header><h1>$(XEsc $Script:SoloBase)</h1><div class='sub'>GPU: $(XEsc $Script:SoloLabel) &middot; 解码: $(XEsc $decSumTxt) &middot; 编码: $(XEsc $encSumTxt)</div></header><div class='wrap'>")
             $infoPairs = @(
-                @('测试对象', $Script:SoloLabel),
+                @('测试对象', $gpuDetail),
                 @('测试模式', (Get-BenchModeLabel)),
                 @('测速档位', (Get-BenchSpeedLabel)),
                 @('解码基础必测集 (1080p/4K 4:2:0 8/10-bit)', $decSum.CoreText),
@@ -4671,6 +4705,7 @@ figure img{width:100%;height:auto;display:block;border-radius:6px}
                 @('编码全矩阵有效吞吐', $encSum.BwText),
                 @('CPU 平台', $Script:CpuModel),
                 @('显卡驱动', $drvVer),
+                @('FFmpeg 版本', $Script:FfVersionText),
                 @('编码预设 / 码率', $brModeTxt),
                 @('分辨率矩阵', (@($Script:SoloResUsed | ForEach-Object { $_.Name }) -join ' / ')),
                 @('功耗来源', $(Get-PowerSource -Key $Script:SoloTarget))
@@ -4714,7 +4749,8 @@ figure img{width:100%;height:auto;display:block;border-radius:6px}
             [void]$sb.Append('</tbody></table></div>')
 
             if ($pngObjs.Count) {
-                [void]$sb.Append('<h2>性能与功耗图表</h2><div class="charts">')
+                $chartHeading = if ($hasPowerChart) { '性能与功耗图表' } else { '性能图表' }
+                [void]$sb.Append("<h2>$chartHeading</h2><div class=`"charts`">")
                 foreach ($pi in $pngObjs) {
                     try {
                         $b64 = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($pi.Path))
@@ -4724,7 +4760,9 @@ figure img{width:100%;height:auto;display:block;border-radius:6px}
                 [void]$sb.Append('</div>')
             }
 
-            [void]$sb.Append("<h2>解码速度明细</h2><div class='tblwrap'><table><thead><tr><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>解码器</th><th>支持</th><th>官方标称</th><th>2秒折算帧数</th><th>实测窗口(s)</th><th>FPS</th><th>像素吞吐(MPix/s)</th><th>加权吞吐(MB/s)</th><th>校验PSNR(dB)</th><th>功耗均值(W)</th><th>功耗峰值(W)</th><th>能效(FPS/W)</th><th>备注</th></tr></thead><tbody>")
+            $hasDecPow = (@($dec | Where-Object { $null -ne $_.Pavg }).Count -gt 0)
+            $decPowHdr = if ($hasDecPow) { '<th>功耗均值(W)</th><th>功耗峰值(W)</th><th>能效(FPS/W)</th>' } else { '' }
+            [void]$sb.Append("<h2>解码速度明细</h2><div class='tblwrap'><table><thead><tr><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>解码器</th><th>支持</th><th>官方标称</th><th>2秒折算帧数</th><th>实测窗口(s)</th><th>FPS</th><th>像素吞吐(MPix/s)</th><th>加权吞吐(MB/s)</th><th>校验PSNR(dB)</th>$decPowHdr<th>备注</th></tr></thead><tbody>")
             foreach ($r in $dec) {
                 $cls = & $mkCls $r.Sup
                 $offv = if ($r.Off) { $r.Off } else { '—' }
@@ -4734,11 +4772,14 @@ figure img{width:100%;height:auto;display:block;border-radius:6px}
                 $pavg = if ($null -eq $r.Pavg) { '' } else { $r.Pavg }
                 $pmax = if ($null -eq $r.Pmax) { '' } else { $r.Pmax }
                 $effv = if ($null -eq $r.Eff) { '' } else { $r.Eff }
-                [void]$sb.Append("<tr><td>$(XEsc $r.Name)</td><td>$(XEsc $r.Res)</td><td>$(XEsc $r.Bit)</td><td>$(XEsc $r.Chroma)</td><td>$(XEsc $r.Tool)</td><td class='$cls'>$(XEsc $r.Sup)</td><td>$(XEsc $offv)</td><td>$(XEsc $r.Frames)</td><td>$(XEsc $r.RTime)</td><td>$(XEsc $r.FPS)</td><td>$(XEsc $mpixv)</td><td>$(XEsc $bwv)</td><td>$(XEsc $psnrv)</td><td>$(XEsc $pavg)</td><td>$(XEsc $pmax)</td><td>$(XEsc $effv)</td><td>$(XEsc $r.Note)</td></tr>")
+                $decPowCells = if ($hasDecPow) { "<td>$(XEsc $pavg)</td><td>$(XEsc $pmax)</td><td>$(XEsc $effv)</td>" } else { '' }
+                [void]$sb.Append("<tr><td>$(XEsc $r.Name)</td><td>$(XEsc $r.Res)</td><td>$(XEsc $r.Bit)</td><td>$(XEsc $r.Chroma)</td><td>$(XEsc $r.Tool)</td><td class='$cls'>$(XEsc $r.Sup)</td><td>$(XEsc $offv)</td><td>$(XEsc $r.Frames)</td><td>$(XEsc $r.RTime)</td><td>$(XEsc $r.FPS)</td><td>$(XEsc $mpixv)</td><td>$(XEsc $bwv)</td><td>$(XEsc $psnrv)</td>$decPowCells<td>$(XEsc $r.Note)</td></tr>")
             }
             [void]$sb.Append('</tbody></table></div>')
 
-            [void]$sb.Append("<h2>编码速度明细</h2><div class='tblwrap'><table><thead><tr><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编码器</th><th>支持</th><th>官方标称</th><th>2秒折算帧数</th><th>实测窗口(s)</th><th>FPS</th><th>像素吞吐(MPix/s)</th><th>加权吞吐(MB/s)</th><th>实测码率(Mbps)</th><th>客观画质PSNR(dB)</th><th>功耗均值(W)</th><th>功耗峰值(W)</th><th>能效(FPS/W)</th><th>备注</th></tr></thead><tbody>")
+            $hasEncPow = (@($enc | Where-Object { $null -ne $_.Pavg }).Count -gt 0)
+            $encPowHdr = if ($hasEncPow) { '<th>功耗均值(W)</th><th>功耗峰值(W)</th><th>能效(FPS/W)</th>' } else { '' }
+            [void]$sb.Append("<h2>编码速度明细</h2><div class='tblwrap'><table><thead><tr><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编码器</th><th>支持</th><th>官方标称</th><th>2秒折算帧数</th><th>实测窗口(s)</th><th>FPS</th><th>像素吞吐(MPix/s)</th><th>加权吞吐(MB/s)</th><th>实测码率(Mbps)</th><th>客观画质PSNR(dB)</th>$encPowHdr<th>备注</th></tr></thead><tbody>")
             foreach ($r in $enc) {
                 $cls = & $mkCls $r.Sup
                 $offv = if ($r.Off) { $r.Off } else { '—' }
@@ -4749,11 +4790,12 @@ figure img{width:100%;height:auto;display:block;border-radius:6px}
                 $pavg = if ($null -eq $r.Pavg) { '' } else { $r.Pavg }
                 $pmax = if ($null -eq $r.Pmax) { '' } else { $r.Pmax }
                 $effv = if ($null -eq $r.Eff) { '' } else { $r.Eff }
-                [void]$sb.Append("<tr><td>$(XEsc $r.Name)</td><td>$(XEsc $r.Res)</td><td>$(XEsc $r.Bit)</td><td>$(XEsc $r.Chroma)</td><td>$(XEsc $r.Tool)</td><td class='$cls'>$(XEsc $r.Sup)</td><td>$(XEsc $offv)</td><td>$(XEsc $r.Frames)</td><td>$(XEsc $r.RTime)</td><td>$(XEsc $r.FPS)</td><td>$(XEsc $mpixv)</td><td>$(XEsc $bwv)</td><td>$(XEsc $brv)</td><td>$(XEsc $psnrv)</td><td>$(XEsc $pavg)</td><td>$(XEsc $pmax)</td><td>$(XEsc $effv)</td><td>$(XEsc $r.Note)</td></tr>")
+                $encPowCells = if ($hasEncPow) { "<td>$(XEsc $pavg)</td><td>$(XEsc $pmax)</td><td>$(XEsc $effv)</td>" } else { '' }
+                [void]$sb.Append("<tr><td>$(XEsc $r.Name)</td><td>$(XEsc $r.Res)</td><td>$(XEsc $r.Bit)</td><td>$(XEsc $r.Chroma)</td><td>$(XEsc $r.Tool)</td><td class='$cls'>$(XEsc $r.Sup)</td><td>$(XEsc $offv)</td><td>$(XEsc $r.Frames)</td><td>$(XEsc $r.RTime)</td><td>$(XEsc $r.FPS)</td><td>$(XEsc $mpixv)</td><td>$(XEsc $bwv)</td><td>$(XEsc $brv)</td><td>$(XEsc $psnrv)</td>$encPowCells<td>$(XEsc $r.Note)</td></tr>")
             }
             [void]$sb.Append('</tbody></table></div>')
 
-            [void]$sb.Append('<div class="legend">说明: 『支持』= 实测通过且经像素格式/硬件表面/客观画质 PSNR 核验; 『不支持』= 无对应硬件编解码器、回退软解被拦截、画质异常或位深色度被驱动拒绝。为消除跨支持子集幸存者偏差，汇总拆分为：基础必测集 (1080p/4K 4:2:0 8/10-bit) 覆盖率加权 GeoMean FPS、全矩阵有效带宽吞吐 (不支持项计 0 均摊的 MPix/s 与位深色度加权 MB/s) 以及 1080p/4K/8K 分档独立几何均值。</div>')
+            [void]$sb.Append('<div class="legend">说明: 『支持』= 实测通过且经像素格式/硬件表面/各分辨率客观画质 PSNR 核验 (硬解 99.9dB = ∞ 逐像素无损一致); 『不支持』= 无对应硬件编解码器、回退软解被拦截、画质异常或位深色度被驱动拒绝。为消除跨支持子集幸存者偏差，汇总拆分为：基础必测集 (1080p/4K 4:2:0 8/10-bit) 覆盖率加权 GeoMean FPS、全矩阵有效带宽吞吐 (不支持项计 0 均摊的 MPix/s 与位深色度加权 MB/s) 以及 1080p/4K/8K 分档独立几何均值。</div>')
             [void]$sb.Append('</div></body></html>')
             [System.IO.File]::WriteAllText("$base.html", $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
             Log "可视化报告已生成: $base.html"
@@ -5007,7 +5049,7 @@ function Start-SoloSuite {
     Log "单卡全格式测试: $Label  分辨率: $resTxt  ${Fps}fps 预设=$Preset 质量=$Q  模式=$(Get-BenchModeLabel)"
     Log "主流格式: $codecTxt"
     Log "位深/色度组合: $(@($combos | ForEach-Object { Get-ComboName $_ }) -join ', ')"
-    Log "解码素材: 统一标准连续流样本 (src_v5, 60/60/45 帧长种子闭环控码 ±15%, 600/360/180 帧连续流); 编码素材: 全分辨率标准噪点源"
+    Log "解码素材: 统一标准连续流样本 (src_v5, 60/60/45 帧长种子闭环控码 ±15%, 1800/960/360 帧连续流); 编码素材: 全分辨率标准噪点源"
     Log "全部实测, 不推断跳过: 共 $($resList.Count) 分辨率 x $($combos.Count) 档位深/色度 x $(@($decKeys).Count + @($encKeys).Count) 个编解码器 = $($resList.Count * $combos.Count * (@($decKeys).Count + @($encKeys).Count)) 项 (串行防重入)"
 
     # ---- 结果矩阵 + 队列 (行=格式×解码/编码, 列=分辨率×位深/色度; 启动骨架也用它) ----
@@ -5038,10 +5080,6 @@ function Test-TinyDecodeProbe([string]$Target, [string]$CodecKey, [string]$PixKe
     } elseif ($vend -eq 'intel') {
         $attempts += @{ Zc = $true;  LegacyNv = $false; ForceD3d = $false; GenericDec = $false }
         $attempts += @{ Zc = $false; LegacyNv = $false; ForceD3d = $false; GenericDec = $false }
-    } elseif ($vend -eq 'amd' -and $d.Amf) {
-        $attempts += @{ Zc = $true;  LegacyNv = $false; ForceD3d = $false; GenericDec = $false }
-        $attempts += @{ Zc = $false; LegacyNv = $false; ForceD3d = $false; GenericDec = $false }
-        $attempts += @{ Zc = $true;  LegacyNv = $false; ForceD3d = $true;  GenericDec = $true  }
     } else {
         $attempts += @{ Zc = $true;  LegacyNv = $false; ForceD3d = $true;  GenericDec = $true  }
     }
@@ -5089,13 +5127,21 @@ function Test-TinyDecodeProbe([string]$Target, [string]$CodecKey, [string]$PixKe
             if ($Script:BenchSpeed -ne 'quick') {
                 $hwRamArgs = Get-HwDecodeRamArgs -Target $Target -CodecKey $CodecKey -LegacyNv:([bool]$att.LegacyNv) -ForceD3d:([bool]$att.ForceD3d)
                 $psnrDb = Measure-PairPsnr -CodedFile $SrcFile -RefLavfi '' -RefFile $SrcFile -HwDecArgs $hwRamArgs -PixFmt (Get-PixFmt $PixKey) -MaxFrames 8
-                if ($null -ne $psnrDb) {
-                    $Script:TinyProbePsnr[$cacheKey] = $psnrDb
-                    if ($psnrDb -lt 28.0) {
-                        $resBad = @{ Ok=$false; Reason="硬解画面失真异常 (PSNR ${psnrDb}dB < 28dB)"; Psnr=$psnrDb; LegacyNv=$att.LegacyNv; ForceD3d=$att.ForceD3d }
-                        $Script:DecodeProbeCache[$cacheKey] = $resBad
-                        return $resBad
-                    }
+                if ($Script:StopGen) { return @{ Ok=$false; Reason='测试已手动停止'; Psnr=$null; LegacyNv=$false; ForceD3d=$false } }
+                if ($null -eq $psnrDb) {
+                    $lastReason = '硬解画质校验失败 (无法读取有效硬解画面或 PSNR 计算异常)'
+                    if ($ai + 1 -lt $attempts.Count) { continue }
+                    $resNull = @{ Ok=$false; Reason=$lastReason; Psnr=$null; LegacyNv=[bool]$att.LegacyNv; ForceD3d=[bool]$att.ForceD3d }
+                    $Script:DecodeProbeCache[$cacheKey] = $resNull
+                    return $resNull
+                }
+                $Script:TinyProbePsnr["$Target|$CodecKey|640x360|$PixKey"] = $psnrDb
+                if ($psnrDb -lt 28.0) {
+                    $lastReason = "硬解画面失真异常 (PSNR ${psnrDb}dB < 28dB)"
+                    if ($ai + 1 -lt $attempts.Count) { continue }
+                    $resBad = @{ Ok=$false; Reason=$lastReason; Psnr=$psnrDb; LegacyNv=[bool]$att.LegacyNv; ForceD3d=[bool]$att.ForceD3d }
+                    $Script:DecodeProbeCache[$cacheKey] = $resBad
+                    return $resBad
                 }
             }
             $resOk = @{ Ok=$true; Reason=''; Psnr=$psnrDb; LegacyNv=[bool]$att.LegacyNv; ForceD3d=[bool]$att.ForceD3d }
@@ -5211,9 +5257,9 @@ function Pre-Generate-Sources {
             $sf = [int]$parts[3]
             $errf = Join-Path $Script:RunDir ("pregen_$($parts[0])_$($parts[1])_$($parts[2]).err")
             Remove-Item -LiteralPath $errf -ErrorAction SilentlyContinue
-            $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$worker,
-                '-Codec',$parts[0],'-W',$wh[0],'-H',$wh[1],'-Fps',$Script:SoloFps,'-Frames',$sf,'-PixKey',$parts[2],
-                '-FFmpeg',$Script:FF,'-SrcDir',$Script:SrcDir,'-LogFile',$errf) -PassThru -WindowStyle Hidden `
+            $p = Start-Process -FilePath 'powershell.exe' -ArgumentList (ArgStr @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$worker,
+                '-Codec',$parts[0],'-W',$wh[0],'-H',$wh[1],'-Fps',"$($Script:SoloFps)",'-Frames',"$sf",'-PixKey',$parts[2],
+                '-FFmpeg',$Script:FF,'-SrcDir',$Script:SrcDir,'-LogFile',$errf)) -PassThru -WindowStyle Hidden `
                 -RedirectStandardOutput ($errf + '.out')
             $Script:SrcProc += $p
         }

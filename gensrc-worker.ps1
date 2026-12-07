@@ -26,10 +26,10 @@ $PixMap = @{
 }
 
 function Get-SourceBitrateSpec([int]$Width, [int]$Height) {
-    if ($Width -gt 3840 -or $Height -gt 2160) { return @{ TargetMbps=120.0; Br='120M'; Max='160M'; Buf='240M'; TargetFrames=180 } }
-    if ($Width -gt 1920 -or $Height -gt 1080) { return @{ TargetMbps=50.0;  Br='50M';  Max='68M';  Buf='100M'; TargetFrames=360 } }
-    if ($Width -le 640  -and $Height -le 384) { return @{ TargetMbps=6.0;   Br='6M';   Max='9M';   Buf='18M';  TargetFrames=0   } }
-    return @{ TargetMbps=15.0; Br='15M'; Max='22M'; Buf='30M'; TargetFrames=600 }
+    if ($Width -gt 3840 -or $Height -gt 2160) { return @{ TargetMbps=120.0; Br='120M'; Max='160M'; Buf='240M'; TargetFrames=360  } }
+    if ($Width -gt 1920 -or $Height -gt 1080) { return @{ TargetMbps=50.0;  Br='50M';  Max='68M';  Buf='100M'; TargetFrames=960  } }
+    if ($Width -le 640  -and $Height -le 384) { return @{ TargetMbps=6.0;   Br='6M';   Max='9M';   Buf='18M';  TargetFrames=0    } }
+    return @{ TargetMbps=15.0; Br='15M'; Max='22M'; Buf='30M'; TargetFrames=1800 }
 }
 
 function Get-SourceEncSpec([string]$CodecKey, [string]$Pk, [double]$ReqMbps) {
