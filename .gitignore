@@ -12,6 +12,7 @@ ffmpeg.exe
 ffprobe.exe
 ffplay.exe
 ffmpeg/
+.ffmpeg-download-*/
 
 # Runtime outputs, benchmark reports, sample caches, and temporary files
 results/

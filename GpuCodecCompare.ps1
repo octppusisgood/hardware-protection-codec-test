@@ -133,97 +133,14 @@ if (-not $Script:FfFrom -and -not $partialFf) {
 #  ffmpeg 8.0 自动获取 (锁定 8.0 GPL full 发行包, 同时补齐 ffmpeg.exe + ffprobe.exe)
 # =====================================================================
 $Script:AutoFFmpegUrls = @(
-    'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-win64-gpl-8.0.zip',
-    'https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.0.1-full_build.7z',
-    'https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.0-full_build.7z'
+    'https://github.com/GyanD/codexffmpeg/releases/download/8.0/ffmpeg-8.0-full_build.zip',
+    'https://api.github.com/repos/GyanD/codexffmpeg/releases/assets/285130352'
 )
+$Script:AutoFFmpegHash = '48ca5e824d2660a94f89fd55287b7c35129b55bbe680c4330efeed5269c4820f'
 # 可用环境变量 AUTO_FFMPEG_URL 覆盖下载源 (分号分隔多个 URL; 供测试/内网镜像使用)
 if ($env:AUTO_FFMPEG_URL) { $Script:AutoFFmpegUrls = @($env:AUTO_FFMPEG_URL -split ';' | Where-Object { $_ }) }
 
-function Test-ConfirmAutoDownload([string]$MissingProbeFor = '') {
-    # CLI 模式直接下载 (缺少 ffprobe 时的 CLI 场景在调用侧快速报错, 不走到这里); GUI 模式弹确认框
-    if ($Script:SoloMode) { return $true }
-    try { Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue } catch { return $true }
-    $prompt = if ($MissingProbeFor) {
-        "检测到 ffmpeg.exe，但同目录缺少可执行的 ffprobe.exe：`n$MissingProbeFor`n`n缺少 ffprobe.exe 会导致像素格式校验与素材生成全部失败（误判为不支持）。`n是否自动下载完整的 FFmpeg 8.0 发行包（含 ffmpeg.exe + ffprobe.exe，约 100-180 MB）到程序目录 ffmpeg\bin？"
-    } else {
-        "未检测到 FFmpeg 8.0。`n`n是否自动下载 FFmpeg 8.0 完整发行包（含 ffmpeg.exe + ffprobe.exe，约 100-180 MB，视网络情况可能需要几分钟）并解压到程序目录 ffmpeg\bin？`n`n下载失败时可手动下载 FFmpeg 8.0（请勿使用 9.x），将 ffmpeg.exe 与 ffprobe.exe 一并放入程序目录 ffmpeg\bin。"
-    }
-    $r = [System.Windows.Forms.MessageBox]::Show(
-        $prompt,
-        '硬件保护协会编解码测试', [System.Windows.Forms.MessageBoxButtons]::YesNo,
-        [System.Windows.Forms.MessageBoxIcon]::Question)
-    return ($r -eq 'Yes')
-}
-
-function Invoke-AutoFFmpegDownload([string]$MissingProbeFor = '') {
-    # 已有缓存: 必须同时验证 ffmpeg.exe 与 ffprobe.exe 都可执行才复用
-    $cachedFf = Join-Path $Script:Base 'ffmpeg\bin\ffmpeg.exe'
-    $cachedFp = Join-Path $Script:Base 'ffmpeg\bin\ffprobe.exe'
-    if ((Test-FFBinary $cachedFf) -and (Test-FFBinary $cachedFp)) {
-        return $cachedFf
-    }
-    if (-not (Test-ConfirmAutoDownload $MissingProbeFor)) {
-        $Script:FFmpegMissing = if ($MissingProbeFor) {
-            "检测到 ffmpeg.exe ($MissingProbeFor)，但同目录缺少可执行的 ffprobe.exe（已取消自动补齐）。请将配套的 ffprobe.exe 放入同一目录，或将完整 FFmpeg 8.0 放入程序目录 ffmpeg\bin。"
-        } else {
-            '已取消自动下载 FFmpeg 8.0（程序目录须同时包含 ffmpeg.exe 与 ffprobe.exe）'
-        }
-        return $null
-    }
-    $dlRoot = Join-Path $env:TEMP 'gpu-codec-compare'
-    $dlFile = Join-Path $dlRoot 'ffmpeg-auto-dl.bin'
-    New-Item -ItemType Directory -Force -Path $dlRoot | Out-Null
-    $ProgressPreference = 'SilentlyContinue'
-    $got = $false
-    foreach ($u in $Script:AutoFFmpegUrls) {
-        Remove-Item -LiteralPath $dlFile -Force -ErrorAction SilentlyContinue
-        try {
-            Invoke-WebRequest -Uri $u -OutFile $dlFile -UseBasicParsing -TimeoutSec 1800 -UserAgent 'Mozilla/5.0' -ErrorAction Stop
-            if ((Get-Item -LiteralPath $dlFile).Length -gt 10MB) { $got = $true; break }
-        } catch { }
-    }
-    if (-not $got) { $Script:FFmpegMissing = '自动下载 FFmpeg 8.0 失败: 所有下载源均不可用 (请手动下载 FFmpeg 8.0 完整包，将 ffmpeg.exe 与 ffprobe.exe 放入程序目录 ffmpeg\bin)'; return $null }
-    # 识别格式: PK = zip (Expand-Archive); 7z 魔数 37 7A BC (用 Win10+ 自带 tar.exe 解)
-    $isZip = $false; $is7z = $false
-    try {
-        $fs = [IO.File]::OpenRead($dlFile)
-        $head = New-Object byte[] 6; [void]$fs.Read($head, 0, 6); $fs.Close()
-        if ($head[0] -eq 0x50 -and $head[1] -eq 0x4B) { $isZip = $true }
-        if ($head[0] -eq 0x37 -and $head[1] -eq 0x7A -and $head[2] -eq 0xBC) { $is7z = $true }
-    } catch { }
-    $dest = Join-Path $Script:Base 'ffmpeg'
-    Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    $ok = $false
-    if ($isZip) {
-        # Expand-Archive 按扩展名判断格式, 需先复制成 .zip
-        $zipPath = Join-Path $dlRoot 'ffmpeg-auto-dl.zip'
-        try { Copy-Item -LiteralPath $dlFile -Destination $zipPath -Force } catch { }
-        try { Expand-Archive -Path $zipPath -DestinationPath $dest -Force; $ok = $true } catch { $ok = $false }
-        Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
-    } elseif ($is7z) {
-        try { & tar.exe -xf $dlFile -C $dest 2>$null; if ($LASTEXITCODE -eq 0) { $ok = $true } } catch { $ok = $false }
-    }
-    Remove-Item -LiteralPath $dlFile -Force -ErrorAction SilentlyContinue
-    if (-not $ok) { $Script:FFmpegMissing = '自动下载完成但解压失败 (请手动解压 FFmpeg 8.0 并将 ffmpeg.exe 与 ffprobe.exe 放入程序目录 ffmpeg\bin)'; return $null }
-    # 定位 ffmpeg.exe 与 ffprobe.exe (解压包通常 1-2 层目录), 统一挪到 ffmpeg\bin\
-    $found = Get-ChildItem -Path $dest -Recurse -Filter 'ffmpeg.exe' -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ffplay' } | Select-Object -First 1
-    if (-not $found) { $Script:FFmpegMissing = '自动下载的包内未找到 ffmpeg.exe (请手动放入程序目录 ffmpeg\bin)'; return $null }
-    $binDir = Join-Path $dest 'bin'
-    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-    if ($found.DirectoryName -ne $binDir) {
-        $fp = Get-ChildItem -Path $found.DirectoryName -Filter 'ffprobe.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $fp) { $fp = Get-ChildItem -Path $dest -Recurse -Filter 'ffprobe.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1 }
-        if ($fp) { try { Move-Item -LiteralPath $fp.FullName -Destination (Join-Path $binDir 'ffprobe.exe') -Force } catch { } }
-        try { Move-Item -LiteralPath $found.FullName -Destination (Join-Path $binDir 'ffmpeg.exe') -Force } catch { $Script:FFmpegMissing = '自动下载完成但移动 ffmpeg.exe 失败'; return $null }
-    }
-    $exePath = Join-Path $binDir 'ffmpeg.exe'
-    $probePath = Join-Path $binDir 'ffprobe.exe'
-    if (-not (Test-FFBinary $exePath)) { $Script:FFmpegMissing = '自动下载的 ffmpeg.exe 无法运行 (版本校验失败)'; return $null }
-    if (-not (Test-FFBinary $probePath)) { $Script:FFmpegMissing = '自动下载的包内缺少可执行的 ffprobe.exe (请手动下载 FFmpeg 8.0 完整包放入程序目录 ffmpeg\bin)'; return $null }
-    return $exePath
-}
+. (Join-Path $Script:Base 'Download-FFmpeg.ps1')
 
 # 缺失 ffmpeg.exe 或同目录缺失可执行 ffprobe.exe 时的自动补齐 / 显式拦截
 if (-not $Script:FfFrom) {
@@ -254,6 +171,8 @@ if (-not $Script:FfFrom) {
         }
     }
 }
+
+if ($Script:FFmpegDownloadCancelled) { return }
 
 # 启动时校验 FFmpeg 可执行性与主版本号 (锁定 8.0 兼容性检查, 检测到 9.x 明确告警)
 if ($FFmpeg -and (Test-Path -LiteralPath $FFmpeg)) {
@@ -2816,7 +2735,12 @@ $FontTitle   = New-Object System.Drawing.Font("Microsoft YaHei UI", 13, [System.
 $FontSection = New-Object System.Drawing.Font("Microsoft YaHei UI", 9.5, [System.Drawing.FontStyle]::Bold)
 $FontMetric  = New-Object System.Drawing.Font("Microsoft YaHei UI", 12, [System.Drawing.FontStyle]::Bold)
 
-$Form = New-Object System.Windows.Forms.Form
+$Form = if ($Script:StartupForm) { $Script:StartupForm } else { New-Object System.Windows.Forms.Form }
+if ($Script:DownloadUi) {
+    $Form.Controls.Remove($Script:DownloadUi.Panel)
+    $Script:DownloadUi.Panel.Dispose()
+    $Script:DownloadUi = $null
+}
 $Form.Text = "GPU 视频编解码测试工具  ($($Script:GpuTitle))"
 $Form.Size = New-Object System.Drawing.Size(920, 740)
 $Form.MinimumSize = New-Object System.Drawing.Size(840, 620)
@@ -5439,7 +5363,7 @@ $Script:Timer.Add_Tick({
     }
 })
 
-$Form.Add_Shown({
+$initializeMainWindow = {
     Start-LiveMonitor
     foreach ($t in $Script:Targets) {
         if ($t.Kind -eq 'sw') { continue }
@@ -5488,7 +5412,8 @@ $Form.Add_Shown({
     $Script:FilterReady = $true
     New-SoloGridSkeleton
     Log "表格已就绪: 未跑分也可直接点击任意格子单独测试该格 (先勾选一张显卡); 或点『开始跑分』一次跑完全部 $($Script:Runs.Count) 格。"
-})
+}
+$Form.Add_Shown($initializeMainWindow)
 $Form.Add_FormClosing({
     $Script:StopGen = $true
     Stop-LiveMonitor
@@ -5635,4 +5560,9 @@ if ($LayoutCheck) {
     exit
 }
 
-[void]$Form.ShowDialog()
+if ($Script:StartupForm) {
+    & $initializeMainWindow
+    [System.Windows.Forms.Application]::Run($Form)
+} else {
+    [void]$Form.ShowDialog()
+}

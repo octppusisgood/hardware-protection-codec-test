@@ -16,3 +16,7 @@ jobs:
       - name: Compile GpuPowerReader.dll and validate PowerShell scripts
         shell: powershell
         run: .\build.ps1
+
+      - name: Verify download progress, cancellation and component installation
+        shell: powershell
+        run: .\tests\Test-FFmpegDownload.ps1

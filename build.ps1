@@ -23,7 +23,7 @@ function Test-PsScript([string]$RelPath) {
     Write-Host "[OK] $RelPath (UTF-8 BOM, 0 语法错误)"
 }
 
-foreach ($scriptFile in @('GpuCodecCompare.ps1', 'gensrc-worker.ps1', 'build.ps1')) {
+foreach ($scriptFile in @('GpuCodecCompare.ps1', 'Download-FFmpeg.ps1', 'gensrc-worker.ps1', 'build.ps1')) {
     Test-PsScript $scriptFile
 }
 

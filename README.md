@@ -40,7 +40,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 由于 `ffmpeg.exe` / `ffprobe.exe` 单个体积超过 GitHub 100 MB 文件上限，未纳入 Git 源码库。获取方式（任选其一）：
 
 1. **手动放置（推荐）**：从 [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) 或 [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) 下载 Windows 64-bit **FFmpeg 8.0** 发行包，将 `ffmpeg.exe` 与 `ffprobe.exe` 放入本仓库根目录（或 `ffmpeg\bin\` 目录）。
-2. **首次运行自动下载**：若同目录和 `PATH` 中未找到 `ffmpeg.exe`，程序会在确认后自动下载官方 FFmpeg 发行包到 `ffmpeg\bin\`。可通过环境变量 `AUTO_FFMPEG_URL`（分号分隔多个镜像 URL）自定义下载源。
+2. **首次运行自动下载**：缺少 `ffmpeg.exe` 或配套的 `ffprobe.exe` 时，图形界面会在程序主窗口显示“准备运行组件”页面并自动下载。页面显示组件用途、下载文件、来源、已下载/总大小与百分比；服务器不提供总大小时显示已下载大小和动态进度条。下载后自动校验、解压并在同一窗口进入测试界面；失败可点“重新下载”，也可取消并退出。固定获取 FFmpeg 8.0 完整版（约 210 MB），保存到 `ffmpeg\bin\`，后续启动直接复用。可通过环境变量 `AUTO_FFMPEG_URL`（分号分隔多个镜像 URL）指定同一个 ZIP 的镜像，文件仍须通过固定 SHA256 校验。
 3. **命令行指定路径**：运行时传入 `-FFmpeg "C:\path\to\ffmpeg.exe"`。
 
 ### 2.3 启动程序
@@ -69,6 +69,7 @@ hardware-protection-codec-test/
 ├── .github/workflows/ci.yml        Windows CI：编译 GpuPowerReader.dll 与脚本语法检查
 ├── build.ps1                       本地一键构建 GpuPowerReader.dll 与脚本校验
 ├── GpuCodecCompare.ps1             主程序（WinForms GUI + CLI 跑分引擎 + 报告/图表生成）
+├── Download-FFmpeg.ps1             主窗口内的组件下载准备页、真实进度与安装校验
 ├── gensrc-worker.ps1               多进程并行解码素材生成脚本（src_v4 标准连续流）
 ├── GpuPowerReader.cs               三家驱动只读功耗 + DXGI/D3DKMT 显卡枚举模块源码
 ├── 硬件保护协会编解码测试.exe       6 KB .NET 薄启动器（无源码，直接拉起同目录 .ps1）
