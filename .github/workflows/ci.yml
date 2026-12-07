@@ -1,4 +1,4 @@
-name: Windows Build & Syntax Check
+name: Windows .NET 10 & Native C++ Build
 
 on:
   push:
@@ -13,10 +13,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile GpuPowerReader.dll and validate PowerShell scripts
-        shell: powershell
-        run: .\build.ps1
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
 
-      - name: Verify download progress, cancellation and component installation
+      - name: Setup MSBuild (MSVC x64)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Native C++20 DLL, .NET 10 WPF App & Tests
         shell: powershell
-        run: .\tests\Test-FFmpegDownload.ps1
+        run: .\build.ps1 -Configuration Release -RunTests

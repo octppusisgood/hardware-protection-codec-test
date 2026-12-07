@@ -1,0 +1,36 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 18
+VisualStudioVersion = 18.0.11222.0
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "GpuCodecCompare.Native", "GpuCodecCompare.Native\GpuCodecCompare.Native.vcxproj", "{8E44C30F-79C5-4D1F-9B01-7D2C5C9A8E11}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "GpuCodecCompare.Core", "GpuCodecCompare.Core\GpuCodecCompare.Core.csproj", "{B4E21C58-3B54-4B9E-8F27-19F5E38B1C22}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "GpuCodecCompare.App", "GpuCodecCompare.App\GpuCodecCompare.App.csproj", "{D1A70A6E-6C91-4E53-A1C9-52F4B2D79A33}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "GpuCodecCompare.Tests", "GpuCodecCompare.Tests\GpuCodecCompare.Tests.csproj", "{F7C3892D-9E02-41A4-B3D8-8A61C4E50B44}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{8E44C30F-79C5-4D1F-9B01-7D2C5C9A8E11}.Debug|x64.ActiveCfg = Debug|x64
+		{8E44C30F-79C5-4D1F-9B01-7D2C5C9A8E11}.Debug|x64.Build.0 = Debug|x64
+		{8E44C30F-79C5-4D1F-9B01-7D2C5C9A8E11}.Release|x64.ActiveCfg = Release|x64
+		{8E44C30F-79C5-4D1F-9B01-7D2C5C9A8E11}.Release|x64.Build.0 = Release|x64
+		{B4E21C58-3B54-4B9E-8F27-19F5E38B1C22}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{B4E21C58-3B54-4B9E-8F27-19F5E38B1C22}.Debug|x64.Build.0 = Debug|Any CPU
+		{B4E21C58-3B54-4B9E-8F27-19F5E38B1C22}.Release|x64.ActiveCfg = Release|Any CPU
+		{B4E21C58-3B54-4B9E-8F27-19F5E38B1C22}.Release|x64.Build.0 = Release|Any CPU
+		{D1A70A6E-6C91-4E53-A1C9-52F4B2D79A33}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{D1A70A6E-6C91-4E53-A1C9-52F4B2D79A33}.Debug|x64.Build.0 = Debug|Any CPU
+		{D1A70A6E-6C91-4E53-A1C9-52F4B2D79A33}.Release|x64.ActiveCfg = Release|Any CPU
+		{D1A70A6E-6C91-4E53-A1C9-52F4B2D79A33}.Release|x64.Build.0 = Release|Any CPU
+		{F7C3892D-9E02-41A4-B3D8-8A61C4E50B44}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{F7C3892D-9E02-41A4-B3D8-8A61C4E50B44}.Debug|x64.Build.0 = Debug|Any CPU
+		{F7C3892D-9E02-41A4-B3D8-8A61C4E50B44}.Release|x64.ActiveCfg = Release|Any CPU
+		{F7C3892D-9E02-41A4-B3D8-8A61C4E50B44}.Release|x64.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal

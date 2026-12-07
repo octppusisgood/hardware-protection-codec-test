@@ -1,0 +1,562 @@
+#include "DxgiD3d11Helper.h"
+#include <cstdio>
+#include <cstring>
+#include <algorithm>
+#include <mferror.h>
+
+std::atomic<bool> g_stopRequested{ false };
+
+// Extended DXVA / D3D11 Video Decoder Profile GUIDs (per Microsoft DXVA 2.0 & AV1/HEVC RExt specs)
+static const GUID kDxvaHevcMain422_8   = { 0xe484dcb8, 0xcac9, 0x4859, { 0x99, 0xf5, 0x5c, 0x0d, 0x45, 0x06, 0x90, 0x89 } };
+// Official Windows SDK d3d11.h D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_422 & MAIN10_444
+static const GUID kDxvaHevcMain10_422  = { 0x0bac4fe5, 0x1532, 0x4429, { 0xa8, 0x54, 0xf8, 0x4d, 0xe0, 0x49, 0x53, 0xdb } };
+static const GUID kDxvaHevcMain444_8   = { 0x4008018f, 0xf537, 0x4b36, { 0x98, 0xcf, 0x61, 0xaf, 0x8a, 0x2c, 0x1a, 0x33 } };
+static const GUID kDxvaHevcMain10_444  = { 0x0dabeffa, 0x4458, 0x4602, { 0xbc, 0x03, 0x07, 0x95, 0x65, 0x9d, 0x61, 0x7c } };
+static const GUID kDxvaAv1Profile0     = { 0xb8be4ccb, 0xcf53, 0x46ba, { 0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a } };
+static const GUID kDxvaAv1Profile1     = { 0x6936ff0f, 0x45b1, 0x4163, { 0x9c, 0xc1, 0x64, 0x6e, 0xf6, 0x94, 0x61, 0x08 } };
+static const GUID kDxvaAv1Profile2     = { 0x0c5f2aa1, 0xe541, 0x4089, { 0xbb, 0x7b, 0x98, 0x11, 0x0a, 0x19, 0xd7, 0xc8 } };
+static const GUID kDxvaVp9Profile0     = { 0x463707f8, 0xa1d0, 0x4585, { 0x87, 0x6d, 0x83, 0xaa, 0x6d, 0x60, 0xb8, 0x9e } };
+static const GUID kDxvaVp9Profile2_10  = { 0xa4c749ef, 0x6ecf, 0x48aa, { 0x84, 0x48, 0x50, 0xa7, 0xa1, 0x16, 0x5f, 0xf7 } };
+static const GUID kDxvaHevcMain        = { 0x5b11d51b, 0x2f4c, 0x4452, { 0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0 } };
+static const GUID kDxvaHevcMain10      = { 0x107af0e0, 0xef1a, 0x4d19, { 0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13 } };
+static const GUID kDxvaH264NoFgt       = { 0x1b81be68, 0xa0c7, 0x11d3, { 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5 } };
+
+// MFVideoFormat_AV1 / MFVideoFormat_VP9 / MFVideoFormat_Y210 / MFVideoFormat_Y410 (defined explicitly for SDK compatibility)
+static const GUID kMfSubAv1  = { 0x31305641, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'AV01'
+static const GUID kMfSubVp9  = { 0x30395056, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'VP90'
+static const GUID kMfSubY210 = { 0x30313259, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'Y210'
+static const GUID kMfSubY410 = { 0x30313459, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'Y410'
+
+ScopedComMf::ScopedComMf() {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) comInit = true;
+    hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    if (SUCCEEDED(hr)) mfInit = true;
+}
+
+ScopedComMf::~ScopedComMf() {
+    if (mfInit) MFShutdown();
+    if (comInit) CoUninitialize();
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(needed, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWide(const char* s) {
+    if (!s || !*s) return {};
+    int len = (int)strlen(s);
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s, len, nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(needed, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, len, out.data(), needed);
+    return out;
+}
+
+void CopyUtf8(char* dst, size_t dstSize, const std::string& src) {
+    if (!dst || dstSize == 0) return;
+    size_t n = std::min(dstSize - 1, src.size());
+    if (n > 0) memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
+std::string FormatHr(HRESULT hr) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "0x%08X", (unsigned int)hr);
+    return buf;
+}
+
+DXGI_FORMAT GetTargetDxgiFormat(int32_t chroma, int32_t bitDepth) {
+    if (chroma == CHROMA_422) return bitDepth >= 10 ? DXGI_FORMAT_Y210 : DXGI_FORMAT_YUY2;
+    if (chroma == CHROMA_444) return bitDepth >= 10 ? DXGI_FORMAT_Y410 : DXGI_FORMAT_AYUV;
+    return bitDepth >= 10 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+}
+
+GUID GetMfVideoSubtypeForPixel(int32_t chroma, int32_t bitDepth) {
+    if (chroma == CHROMA_422) return bitDepth >= 10 ? kMfSubY210 : MFVideoFormat_YUY2;
+    if (chroma == CHROMA_444) return bitDepth >= 10 ? kMfSubY410 : MFVideoFormat_AYUV;
+    return bitDepth >= 10 ? MFVideoFormat_P010 : MFVideoFormat_NV12;
+}
+
+GUID GetMfVideoSubtypeForCodec(int32_t codecId) {
+    switch (codecId) {
+        case CODEC_H264: return MFVideoFormat_H264;
+        case CODEC_HEVC: return MFVideoFormat_HEVC;
+        case CODEC_VP9:  return kMfSubVp9;
+        case CODEC_AV1:  return kMfSubAv1;
+        default:         return GUID_NULL;
+    }
+}
+
+const char* GetCodecShortName(int32_t codecId) {
+    switch (codecId) {
+        case CODEC_H264: return "H.264";
+        case CODEC_HEVC: return "HEVC";
+        case CODEC_VP9:  return "VP9";
+        case CODEC_AV1:  return "AV1";
+        default:         return "Unknown";
+    }
+}
+
+HRESULT CreateD3d11DeviceForAdapter(
+    uint32_t luidLow,
+    int32_t luidHigh,
+    int32_t dxgiIndex,
+    ComPtr<IDXGIAdapter1>& outAdapter,
+    ComPtr<ID3D11Device>& outDevice,
+    ComPtr<ID3D11DeviceContext>& outContext,
+    uint32_t& outVendorId,
+    std::string& outAdapterName,
+    std::string& outError)
+{
+    ComPtr<IDXGIFactory1> factory;
+    HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) {
+        outError = "CreateDXGIFactory1 失败: " + FormatHr(hr);
+        return hr;
+    }
+
+    bool hasLuid = (luidLow != 0 || luidHigh != 0);
+    ComPtr<IDXGIAdapter1> fallbackAdapter;
+    DXGI_ADAPTER_DESC1 chosenDesc{};
+
+    for (UINT i = 0;; ++i) {
+        ComPtr<IDXGIAdapter1> cand;
+        hr = factory->EnumAdapters1(i, &cand);
+        if (hr == DXGI_ERROR_NOT_FOUND) break;
+        if (FAILED(hr)) break;
+
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(cand->GetDesc1(&desc))) continue;
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+
+        if (hasLuid && desc.AdapterLuid.LowPart == luidLow && desc.AdapterLuid.HighPart == luidHigh) {
+            outAdapter = cand;
+            chosenDesc = desc;
+            break;
+        }
+        if ((int32_t)i == dxgiIndex) {
+            fallbackAdapter = cand;
+            if (!hasLuid) chosenDesc = desc;
+        }
+    }
+
+    if (!outAdapter && fallbackAdapter) {
+        outAdapter = fallbackAdapter;
+        outAdapter->GetDesc1(&chosenDesc);
+    }
+
+    if (!outAdapter) {
+        outError = "未能通过 LUID/DXGI 索引匹配到目标物理显卡";
+        return E_FAIL;
+    }
+
+    outVendorId = chosenDesc.VendorId;
+    outAdapterName = WideToUtf8(chosenDesc.Description);
+
+    const D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1
+    };
+    UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    D3D_FEATURE_LEVEL achieved{};
+
+    hr = D3D11CreateDevice(
+        outAdapter.Get(),
+        D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr,
+        flags,
+        levels,
+        (UINT)std::size(levels),
+        D3D11_SDK_VERSION,
+        &outDevice,
+        &achieved,
+        &outContext);
+
+    if (FAILED(hr)) {
+        outError = "D3D11CreateDevice 失败 (" + outAdapterName + "): " + FormatHr(hr);
+        return hr;
+    }
+
+    ComPtr<ID3D11Multithread> mt;
+    if (SUCCEEDED(outDevice.As(&mt)) && mt) {
+        mt->SetMultithreadProtected(TRUE);
+    }
+    return S_OK;
+}
+
+bool QueryD3d11DecodeSupport(
+    ID3D11Device* device,
+    int32_t codecId,
+    int32_t width,
+    int32_t height,
+    int32_t chroma,
+    int32_t bitDepth,
+    std::string& outProfileName,
+    std::string& outDetail)
+{
+    if (!device) { outDetail = "无效的 D3D11 设备"; return false; }
+
+    ComPtr<ID3D11VideoDevice> vdev;
+    HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&vdev));
+    if (FAILED(hr) || !vdev) {
+        outDetail = "该显卡未暴露 ID3D11VideoDevice 接口";
+        return false;
+    }
+
+    GUID wantedProfile = GUID_NULL;
+    std::string wantedName;
+
+    if (codecId == CODEC_H264) {
+        if (chroma == CHROMA_420 && bitDepth == 8) {
+            wantedProfile = kDxvaH264NoFgt;
+            wantedName = "H264_VLD_NOFGT";
+        } else {
+            outDetail = "D3D11 Video 标准规范不支持 H.264 10-bit 或 4:2:2/4:4:4 硬件 Profile";
+            return false;
+        }
+    } else if (codecId == CODEC_HEVC) {
+        if (chroma == CHROMA_420 && bitDepth == 8)       { wantedProfile = kDxvaHevcMain;       wantedName = "HEVC_VLD_MAIN"; }
+        else if (chroma == CHROMA_420 && bitDepth == 10) { wantedProfile = kDxvaHevcMain10;     wantedName = "HEVC_VLD_MAIN10"; }
+        else if (chroma == CHROMA_422 && bitDepth == 8)  { wantedProfile = kDxvaHevcMain422_8;  wantedName = "HEVC_VLD_MAIN422_8"; }
+        else if (chroma == CHROMA_422 && bitDepth == 10) { wantedProfile = kDxvaHevcMain10_422; wantedName = "HEVC_VLD_MAIN10_422"; }
+        else if (chroma == CHROMA_444 && bitDepth == 8)  { wantedProfile = kDxvaHevcMain444_8;  wantedName = "HEVC_VLD_MAIN444_8"; }
+        else if (chroma == CHROMA_444 && bitDepth == 10) { wantedProfile = kDxvaHevcMain10_444; wantedName = "HEVC_VLD_MAIN10_444"; }
+        else { outDetail = "不支持的 HEVC 色度/位深组合"; return false; }
+    } else if (codecId == CODEC_VP9) {
+        if (chroma == CHROMA_420 && bitDepth == 8)       { wantedProfile = kDxvaVp9Profile0;    wantedName = "VP9_VLD_PROFILE0"; }
+        else if (chroma == CHROMA_420 && bitDepth == 10) { wantedProfile = kDxvaVp9Profile2_10; wantedName = "VP9_VLD_10BIT_PROFILE2"; }
+        else { outDetail = "D3D11 Video 无 VP9 4:2:2/4:4:4 硬件解码 Profile"; return false; }
+    } else if (codecId == CODEC_AV1) {
+        if (chroma == CHROMA_420)      { wantedProfile = kDxvaAv1Profile0; wantedName = "AV1_VLD_PROFILE0"; }
+        else if (chroma == CHROMA_444) { wantedProfile = kDxvaAv1Profile1; wantedName = "AV1_VLD_PROFILE1"; }
+        else if (chroma == CHROMA_422) { wantedProfile = kDxvaAv1Profile2; wantedName = "AV1_VLD_PROFILE2"; }
+        else { outDetail = "不支持的 AV1 色度组合"; return false; }
+    } else {
+        outDetail = "未知编码格式";
+        return false;
+    }
+
+    UINT profileCount = vdev->GetVideoDecoderProfileCount();
+    bool hasProfile = false;
+    for (UINT i = 0; i < profileCount; ++i) {
+        GUID g{};
+        if (SUCCEEDED(vdev->GetVideoDecoderProfile(i, &g)) && IsEqualGUID(g, wantedProfile)) {
+            hasProfile = true;
+            break;
+        }
+    }
+
+    if (!hasProfile) {
+        outDetail = "驱动未暴露 D3D11 解码 Profile (" + wantedName + ")";
+        return false;
+    }
+
+    DXGI_FORMAT fmt = GetTargetDxgiFormat(chroma, bitDepth);
+    BOOL fmtOk = FALSE;
+    hr = vdev->CheckVideoDecoderFormat(&wantedProfile, fmt, &fmtOk);
+    if (FAILED(hr) || !fmtOk) {
+        outDetail = "Profile " + wantedName + " 不支持目标输出表面格式";
+        return false;
+    }
+
+    // Check decoder config at requested resolution (filters out H.264 8K where driver caps at 4096x4096)
+    D3D11_VIDEO_DECODER_DESC desc{};
+    desc.Guid = wantedProfile;
+    desc.SampleWidth = (UINT)width;
+    desc.SampleHeight = (UINT)height;
+    desc.OutputFormat = fmt;
+
+    UINT cfgCount = 0;
+    hr = vdev->GetVideoDecoderConfigCount(&desc, &cfgCount);
+    if (FAILED(hr) || cfgCount == 0) {
+        outDetail = "Profile " + wantedName + " 不支持 " + std::to_string(width) + "x" + std::to_string(height);
+        return false;
+    }
+
+    // H.264 hardware decoder max dimension guard (DXVA drivers occasionally return cfgCount>0 for 8K H.264 before failing at CreateVideoDecoder)
+    if (codecId == CODEC_H264 && (width > 4096 || height > 4096)) {
+        D3D11_VIDEO_DECODER_CONFIG cfg{};
+        if (SUCCEEDED(vdev->GetVideoDecoderConfig(&desc, 0, &cfg))) {
+            ComPtr<ID3D11VideoDecoder> testDec;
+            if (FAILED(vdev->CreateVideoDecoder(&desc, &cfg, &testDec)) || !testDec) {
+                outDetail = "CreateVideoDecoder 拒绝 8K H.264 (" + std::to_string(width) + "x" + std::to_string(height) + ")";
+                return false;
+            }
+        }
+    }
+
+    outProfileName = wantedName;
+    outDetail = "D3D11 Video 原生硬件解码支持 (" + wantedName + ", 配置数=" + std::to_string(cfgCount) + ")";
+    return true;
+}
+
+static bool VendorNameMatches(uint32_t vendorId, const std::string& mftName, const std::string& vendorAttr) {
+    auto containsCi = [](const std::string& hay, const char* needle) {
+        std::string a = hay;
+        std::string b = needle;
+        std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return (char)tolower(c); });
+        std::transform(b.begin(), b.end(), b.begin(), [](unsigned char c) { return (char)tolower(c); });
+        return a.find(b) != std::string::npos;
+    };
+
+    if (vendorId == 0x10DE) {
+        return containsCi(vendorAttr, "VEN_10DE") || containsCi(mftName, "NVIDIA") || containsCi(mftName, "NVENC");
+    }
+    if (vendorId == 0x8086) {
+        return containsCi(vendorAttr, "VEN_8086") || containsCi(mftName, "Intel") || containsCi(mftName, "QSV") || containsCi(mftName, "Quick Sync");
+    }
+    if (vendorId == 0x1002 || vendorId == 0x1022) {
+        return containsCi(vendorAttr, "VEN_1002") || containsCi(vendorAttr, "VEN_1022") || containsCi(mftName, "AMD") || containsCi(mftName, "AMF");
+    }
+    return false;
+}
+
+static std::string GetActivateString(IMFActivate* act, REFGUID key) {
+    UINT32 len = 0;
+    if (FAILED(act->GetStringLength(key, &len)) || len == 0) return {};
+    std::wstring buf(len + 1, L'\0');
+    if (FAILED(act->GetString(key, buf.data(), len + 1, &len))) return {};
+    buf.resize(len);
+    return WideToUtf8(buf);
+}
+
+HRESULT FindAndActivateHwEncoderMft(
+    uint32_t targetVendorId,
+    IMFDXGIDeviceManager* dxgiMgr,
+    int32_t codecId,
+    ComPtr<IMFTransform>& outMft,
+    std::string& outMftName,
+    bool& outIsAsync,
+    std::string& outError)
+{
+    GUID subtype = GetMfVideoSubtypeForCodec(codecId);
+    if (IsEqualGUID(subtype, GUID_NULL)) {
+        outError = "不支持的编码格式 ID";
+        return E_INVALIDARG;
+    }
+
+    MFT_REGISTER_TYPE_INFO outInfo{ MFMediaType_Video, subtype };
+    IMFActivate** ppActivates = nullptr;
+    UINT32 count = 0;
+
+    HRESULT hr = MFTEnumEx(
+        MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+        nullptr,
+        &outInfo,
+        &ppActivates,
+        &count);
+
+    if (FAILED(hr) || count == 0) {
+        if (ppActivates) CoTaskMemFree(ppActivates);
+        outError = std::string("系统未注册 ") + GetCodecShortName(codecId) + " 硬件编码器 MFT";
+        return E_FAIL;
+    }
+
+    // Order candidates: exact vendor match first
+    std::vector<UINT32> ordered;
+    for (UINT32 i = 0; i < count; ++i) {
+        std::string name = GetActivateString(ppActivates[i], MFT_FRIENDLY_NAME_Attribute);
+        std::string ven  = GetActivateString(ppActivates[i], MFT_ENUM_HARDWARE_VENDOR_ID_Attribute);
+        if (VendorNameMatches(targetVendorId, name, ven)) ordered.push_back(i);
+    }
+
+    HRESULT lastHr = E_FAIL;
+    std::string lastErr = "未找到匹配目标显卡厂商的硬件编码器 MFT";
+
+    for (UINT32 idx : ordered) {
+        IMFActivate* act = ppActivates[idx];
+        std::string name = GetActivateString(act, MFT_FRIENDLY_NAME_Attribute);
+        ComPtr<IMFTransform> mft;
+        hr = act->ActivateObject(IID_PPV_ARGS(&mft));
+        if (FAILED(hr) || !mft) {
+            lastHr = hr;
+            lastErr = "激活 MFT (" + name + ") 失败: " + FormatHr(hr);
+            continue;
+        }
+
+        // Unlock Async MFT if required (standard for almost all Windows hardware video encoder MFTs)
+        ComPtr<IMFAttributes> attrs;
+        bool isAsync = false;
+        if (SUCCEEDED(mft->GetAttributes(&attrs)) && attrs) {
+            UINT32 asyncFlag = 0;
+            if (SUCCEEDED(attrs->GetUINT32(MF_TRANSFORM_ASYNC, &asyncFlag)) && asyncFlag != 0) {
+                isAsync = true;
+                attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+            }
+        }
+
+        // Bind to our exact target GPU's IMFDXGIDeviceManager
+        if (dxgiMgr) {
+            hr = mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiMgr));
+            if (FAILED(hr)) {
+                act->ShutdownObject();
+                lastHr = hr;
+                lastErr = "MFT (" + name + ") 绑定目标显卡 D3D11 设备失败: " + FormatHr(hr);
+                continue;
+            }
+        }
+
+        outMft = mft;
+        outMftName = name.empty() ? "Hardware MFT" : name;
+        outIsAsync = isAsync;
+        for (UINT32 i = 0; i < count; ++i) ppActivates[i]->Release();
+        CoTaskMemFree(ppActivates);
+        return S_OK;
+    }
+
+    for (UINT32 i = 0; i < count; ++i) ppActivates[i]->Release();
+    CoTaskMemFree(ppActivates);
+    outError = lastErr;
+    return lastHr;
+}
+
+void FillDynamicTestFrame(
+    int32_t width,
+    int32_t height,
+    int32_t chroma,
+    int32_t bitDepth,
+    int32_t frameIdx,
+    std::vector<uint8_t>& buffer,
+    uint32_t& outRowPitch)
+{
+    uint32_t shift = (uint32_t)(frameIdx * 17);
+    uint32_t seed = 0x9E3779B9u ^ (uint32_t)(frameIdx * 2654435761u);
+
+    auto nextNoise = [&seed]() -> int32_t {
+        seed = seed * 1664525u + 1013904223u;
+        return (int32_t)((seed >> 24) & 0x1F) - 16; // [-16, +15]
+    };
+
+    if (chroma == CHROMA_420 && bitDepth == 8) {
+        // NV12: Y plane (W*H bytes) + interleaved UV plane (W*(H/2) bytes)
+        outRowPitch = (uint32_t)width;
+        buffer.resize((size_t)width * height * 3 / 2);
+        uint8_t* yPlane = buffer.data();
+        uint8_t* uvPlane = buffer.data() + (size_t)width * height;
+
+        for (int y = 0; y < height; ++y) {
+            uint8_t* row = yPlane + (size_t)y * width;
+            int barBase = ((y + (int)shift) >> 4) & 0x7;
+            for (int x = 0; x < width; ++x) {
+                int v = 32 + (((x + (int)shift) * 180) / width) + (barBase * 8) + nextNoise();
+                row[x] = (uint8_t)std::clamp(v, 16, 235);
+            }
+        }
+        int uvH = height / 2;
+        for (int y = 0; y < uvH; ++y) {
+            uint8_t* row = uvPlane + (size_t)y * width;
+            for (int x = 0; x < width; x += 2) {
+                int u = 80 + (((x + (int)shift) * 96) / width) + (nextNoise() >> 1);
+                int v = 80 + (((y * 2 + (int)shift) * 96) / height) + (nextNoise() >> 1);
+                row[x]     = (uint8_t)std::clamp(u, 16, 240);
+                row[x + 1] = (uint8_t)std::clamp(v, 16, 240);
+            }
+        }
+        return;
+    }
+
+    if (chroma == CHROMA_420 && bitDepth >= 10) {
+        // P010: 16-bit per sample (10-bit MSB aligned, << 6)
+        outRowPitch = (uint32_t)(width * 2);
+        buffer.resize((size_t)width * height * 3);
+        uint16_t* yPlane = reinterpret_cast<uint16_t*>(buffer.data());
+        uint16_t* uvPlane = yPlane + (size_t)width * height;
+
+        for (int y = 0; y < height; ++y) {
+            uint16_t* row = yPlane + (size_t)y * width;
+            int barBase = ((y + (int)shift) >> 4) & 0x7;
+            for (int x = 0; x < width; ++x) {
+                int v10 = 128 + (((x + (int)shift) * 720) / width) + (barBase * 32) + (nextNoise() * 3);
+                row[x] = (uint16_t)(std::clamp(v10, 64, 940) << 6);
+            }
+        }
+        int uvH = height / 2;
+        for (int y = 0; y < uvH; ++y) {
+            uint16_t* row = uvPlane + (size_t)y * width;
+            for (int x = 0; x < width; x += 2) {
+                int u10 = 320 + (((x + (int)shift) * 384) / width) + (nextNoise() * 2);
+                int v10 = 320 + (((y * 2 + (int)shift) * 384) / height) + (nextNoise() * 2);
+                row[x]     = (uint16_t)(std::clamp(u10, 64, 960) << 6);
+                row[x + 1] = (uint16_t)(std::clamp(v10, 64, 960) << 6);
+            }
+        }
+        return;
+    }
+
+    if (chroma == CHROMA_422 && bitDepth == 8) {
+        // YUY2: Y0 U0 Y1 V0 (2 bytes per pixel)
+        outRowPitch = (uint32_t)(width * 2);
+        buffer.resize((size_t)width * height * 2);
+        for (int y = 0; y < height; ++y) {
+            uint8_t* row = buffer.data() + (size_t)y * outRowPitch;
+            for (int x = 0; x < width; x += 2) {
+                int y0 = std::clamp(32 + (((x + (int)shift) * 180) / width) + nextNoise(), 16, 235);
+                int y1 = std::clamp(y0 + (nextNoise() >> 2), 16, 235);
+                int u  = std::clamp(80 + (((x + (int)shift) * 96) / width), 16, 240);
+                int v  = std::clamp(80 + (((y + (int)shift) * 96) / height), 16, 240);
+                row[x * 2 + 0] = (uint8_t)y0;
+                row[x * 2 + 1] = (uint8_t)u;
+                row[x * 2 + 2] = (uint8_t)y1;
+                row[x * 2 + 3] = (uint8_t)v;
+            }
+        }
+        return;
+    }
+
+    if (chroma == CHROMA_422 && bitDepth >= 10) {
+        // Y210: Y0 U0 Y1 V0 as 16-bit MSB aligned (4 bytes per pixel)
+        outRowPitch = (uint32_t)(width * 4);
+        buffer.resize((size_t)width * height * 4);
+        for (int y = 0; y < height; ++y) {
+            uint16_t* row = reinterpret_cast<uint16_t*>(buffer.data() + (size_t)y * outRowPitch);
+            for (int x = 0; x < width; x += 2) {
+                int y0 = std::clamp(128 + (((x + (int)shift) * 720) / width) + nextNoise() * 3, 64, 940);
+                int y1 = std::clamp(y0 + nextNoise(), 64, 940);
+                int u  = std::clamp(320 + (((x + (int)shift) * 384) / width), 64, 960);
+                int v  = std::clamp(320 + (((y + (int)shift) * 384) / height), 64, 960);
+                row[x * 2 + 0] = (uint16_t)(y0 << 6);
+                row[x * 2 + 1] = (uint16_t)(u << 6);
+                row[x * 2 + 2] = (uint16_t)(y1 << 6);
+                row[x * 2 + 3] = (uint16_t)(v << 6);
+            }
+        }
+        return;
+    }
+
+    if (chroma == CHROMA_444 && bitDepth == 8) {
+        // AYUV: V, U, Y, A (4 bytes per pixel)
+        outRowPitch = (uint32_t)(width * 4);
+        buffer.resize((size_t)width * height * 4);
+        for (int y = 0; y < height; ++y) {
+            uint8_t* row = buffer.data() + (size_t)y * outRowPitch;
+            for (int x = 0; x < width; ++x) {
+                row[x * 4 + 0] = (uint8_t)std::clamp(80 + (((y + (int)shift) * 96) / height), 16, 240);
+                row[x * 4 + 1] = (uint8_t)std::clamp(80 + (((x + (int)shift) * 96) / width), 16, 240);
+                row[x * 4 + 2] = (uint8_t)std::clamp(32 + (((x + (int)shift) * 180) / width) + nextNoise(), 16, 235);
+                row[x * 4 + 3] = 255;
+            }
+        }
+        return;
+    }
+
+    // Y410: packed 10-bit U(0..9), Y(10..19), V(20..29), A(30..31) (4 bytes per pixel)
+    outRowPitch = (uint32_t)(width * 4);
+    buffer.resize((size_t)width * height * 4);
+    for (int y = 0; y < height; ++y) {
+        uint32_t* row = reinterpret_cast<uint32_t*>(buffer.data() + (size_t)y * outRowPitch);
+        for (int x = 0; x < width; ++x) {
+            uint32_t u = (uint32_t)std::clamp(320 + (((x + (int)shift) * 384) / width), 64, 960);
+            uint32_t l = (uint32_t)std::clamp(128 + (((x + (int)shift) * 720) / width) + nextNoise() * 3, 64, 940);
+            uint32_t v = (uint32_t)std::clamp(320 + (((y + (int)shift) * 384) / height), 64, 960);
+            row[x] = (3u << 30) | (v << 20) | (l << 10) | u;
+        }
+    }
+}

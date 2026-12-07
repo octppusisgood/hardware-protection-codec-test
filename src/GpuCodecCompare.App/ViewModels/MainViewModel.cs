@@ -1,0 +1,688 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Windows;
+using System.Windows.Threading;
+using GpuCodecCompare.Core.Engines;
+using GpuCodecCompare.Core.Hardware;
+using GpuCodecCompare.Core.Models;
+using GpuCodecCompare.Core.Orchestration;
+using GpuCodecCompare.Core.Reporting;
+
+namespace GpuCodecCompare.App.ViewModels;
+
+public sealed class ToggleOptionItem : INotifyPropertyChanged
+{
+    private bool _isChecked;
+    public string Key { get; init; } = "";
+    public string Label { get; init; } = "";
+    public bool IsChecked
+    {
+        get => _isChecked;
+        set { if (_isChecked != value) { _isChecked = value; OnPropertyChanged(); Changed?.Invoke(); } }
+    }
+    public event Action? Changed;
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? n = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(n));
+}
+
+public sealed record MatrixColumnSpec(string Key, string ResolutionName, string ComboKey)
+{
+    public string HeaderText => $"{ResolutionName}\n{ComboKey}";
+}
+
+public sealed class MatrixRowViewModel
+{
+    public string RowHeader { get; init; } = "";
+    public CodecDirection Direction { get; init; }
+    public string CodecKey { get; init; } = "";
+    public Dictionary<string, BenchCellRowViewModel> CellsByColKey { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public BenchCellRowViewModel? this[string colKey] =>
+        CellsByColKey.TryGetValue(colKey, out var vm) ? vm : null;
+}
+
+public sealed class BenchCellRowViewModel : INotifyPropertyChanged
+{
+    public BenchCellResult Model { get; }
+    public BenchCellRowViewModel(BenchCellResult model) => Model = model;
+
+    public string Direction => Model.DirectionLabel;
+    public string Codec => Model.CodecTitle;
+    public string Resolution => Model.ResolutionName;
+    public string Spec => $"{Model.BitLabel} {Model.ChromaLabel}";
+    public string ToolName => Model.ToolName;
+    public string Official => string.IsNullOrEmpty(Model.OfficialStatus) ? "—" : Model.OfficialStatus;
+    public CellRunState State => Model.State;
+
+    public string StatusText => Model.State switch
+    {
+        CellRunState.Pending => "未测",
+        CellRunState.Running => "测试中",
+        CellRunState.Supported => "支持",
+        CellRunState.Unsupported => "不支持",
+        CellRunState.Skipped => "已跳过",
+        CellRunState.Error => "异常",
+        _ => "—"
+    };
+
+    public string MatrixCellText => Model.State switch
+    {
+        CellRunState.Pending => "未测",
+        CellRunState.Running => "测试中",
+        CellRunState.Supported => Model.Fps.HasValue ? $"{Model.Fps:F1}\nFPS" : "支持",
+        CellRunState.Unsupported => "不支持",
+        CellRunState.Skipped => "跳过",
+        CellRunState.Error => "异常",
+        _ => "—"
+    };
+
+    public string CellTooltip
+    {
+        get
+        {
+            string head = $"{Model.CodecTitle} {Model.DirectionLabel} · {Model.ResolutionName} {Model.BitLabel} {Model.ChromaLabel}";
+            if (Model.State == CellRunState.Pending)
+                return $"{head}\n状态: 未测\n点击此格可单独测试这一项";
+            var lines = new List<string> { head, $"状态: {StatusText} | 编解码器: {Model.ToolName}" };
+            if (Model.Fps.HasValue) lines.Add($"速度: {Model.Fps:F1} FPS ({Model.MegapixelsPerSec:F1} MPix/s · {Model.WeightedBandwidthMBps:F1} MB/s)");
+            if (Model.BitrateMbps.HasValue) lines.Add($"码率: {Model.BitrateMbps:F2} Mbps");
+            if (Model.PsnrDb.HasValue) lines.Add($"PSNR: {Model.PsnrDb:F1} dB");
+            if (Model.PowerAvgW.HasValue) lines.Add($"功耗: {Model.PowerAvgW:F1} W (能效 {Model.EfficiencyFpsPerW:F2} FPS/W)");
+            if (!string.IsNullOrWhiteSpace(Model.Note)) lines.Add($"备注: {Model.Note}");
+            lines.Add("(点击此格可单独重测)");
+            return string.Join("\n", lines);
+        }
+    }
+
+    public string FpsText => Model.Fps.HasValue ? $"{Model.Fps:F1}" : "—";
+    public string MpixText => Model.MegapixelsPerSec.HasValue ? $"{Model.MegapixelsPerSec:F1}" : "—";
+    public string BwText => Model.WeightedBandwidthMBps.HasValue ? $"{Model.WeightedBandwidthMBps:F1}" : "—";
+    public string BitrateText => Model.BitrateMbps.HasValue ? $"{Model.BitrateMbps:F2}" : "—";
+    public string PsnrText => Model.PsnrDb.HasValue ? $"{Model.PsnrDb:F1}" : "—";
+    public string PowerText => Model.PowerAvgW.HasValue ? $"{Model.PowerAvgW:F1}" : "—";
+    public string EffText => Model.EfficiencyFpsPerW.HasValue ? $"{Model.EfficiencyFpsPerW:F2}" : "—";
+    public string Note => Model.Note;
+
+    public void Refresh() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty));
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
+public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
+{
+    private readonly FfmpegLocator _ffmpegLocator;
+    private readonly SourceMediaManager _sourceManager;
+    private readonly PowerTelemetryService _powerService;
+    private readonly BenchmarkRunner _runner;
+    private readonly DispatcherTimer _liveTimer;
+    private CancellationTokenSource? _runCts;
+
+    private GpuTargetInfo? _selectedGpu;
+    private bool _isNativeEngine;
+    private bool _isPlatformMode;
+    private bool _uniformBitrate;
+    private bool _enablePower = true;
+    private bool _includeDecode = true;
+    private bool _includeEncode = true;
+    private BenchSpeedTier _speedTier = BenchSpeedTier.Standard;
+    private bool _isRunning;
+    private bool _isDarkTheme = true;
+    private double _progressPercent;
+    private string _statusText = "就绪 — 可直接点击【开始跑分】或点击矩阵任意格子单独测试";
+    private string _selectionSummary = "";
+    private string _engineStatusBadge = "";
+    private string _livePowerText = "--";
+    private double _livePowerPercent;
+    private string _liveDecodeText = "--";
+    private double _liveDecodePercent;
+    private string _liveEncodeText = "--";
+    private double _liveEncodePercent;
+    private string _liveNote = "正在等待实时遥测采样...";
+    private string _decodeSummaryText = "—";
+    private string _encodeSummaryText = "—";
+    private BenchmarkSessionReport? _lastReport;
+
+    public ObservableCollection<GpuTargetInfo> Gpus { get; } = [];
+    public ObservableCollection<ToggleOptionItem> CodecItems { get; } = [];
+    public ObservableCollection<ToggleOptionItem> ResolutionItems { get; } = [];
+    public ObservableCollection<ToggleOptionItem> ChromaItems { get; } = [];
+    public ObservableCollection<ToggleOptionItem> BitDepthItems { get; } = [];
+    public ObservableCollection<BenchCellRowViewModel> MatrixRows { get; } = [];
+    public ObservableCollection<MatrixRowViewModel> Matrix2DRows { get; } = [];
+    public List<MatrixColumnSpec> Matrix2DColumns { get; private set; } = [];
+    public ObservableCollection<NativeCapabilityEntry> NativeCaps { get; } = [];
+    public ObservableCollection<string> Logs { get; } = [];
+
+    public event Action? MatrixStructureChanged;
+
+    public MainViewModel()
+    {
+        _ffmpegLocator = new FfmpegLocator();
+        _sourceManager = new SourceMediaManager(_ffmpegLocator);
+        _powerService = new PowerTelemetryService();
+        _runner = new BenchmarkRunner(_ffmpegLocator, _sourceManager, _powerService);
+
+        foreach (string k in CodecCatalog.DefaultSoloCodecs)
+        {
+            var item = new ToggleOptionItem { Key = k, Label = CodecCatalog.Codecs[k].DisplayName, IsChecked = true };
+            item.Changed += OnOptionsChanged;
+            CodecItems.Add(item);
+        }
+        foreach (var kv in CodecCatalog.Resolutions)
+        {
+            var item = new ToggleOptionItem { Key = kv.Key, Label = kv.Key, IsChecked = true };
+            item.Changed += OnOptionsChanged;
+            ResolutionItems.Add(item);
+        }
+        foreach (var (k, lbl) in new[] { ("420", "4:2:0"), ("422", "4:2:2"), ("444", "4:4:4") })
+        {
+            var item = new ToggleOptionItem { Key = k, Label = lbl, IsChecked = true };
+            item.Changed += OnOptionsChanged;
+            ChromaItems.Add(item);
+        }
+        foreach (var (k, lbl) in new[] { ("8", "8-bit"), ("10", "10-bit") })
+        {
+            var item = new ToggleOptionItem { Key = k, Label = lbl, IsChecked = true };
+            item.Changed += OnOptionsChanged;
+            BitDepthItems.Add(item);
+        }
+
+        LoadGpus();
+        RefreshEngineBadge();
+        OnOptionsChanged();
+
+        _liveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
+        _liveTimer.Tick += (_, _) => PollLiveTelemetry();
+        _liveTimer.Start();
+    }
+
+    public GpuTargetInfo? SelectedGpu
+    {
+        get => _selectedGpu;
+        set
+        {
+            if (_selectedGpu != value)
+            {
+                _selectedGpu = value;
+                OnPropertyChanged();
+                _powerService.SetLiveTarget(value, _enablePower);
+                if (value?.IsSoftware == true && IsNativeEngine)
+                    IsNativeEngine = false;
+                OnOptionsChanged();
+            }
+        }
+    }
+
+    public bool IsNativeEngine
+    {
+        get => _isNativeEngine;
+        set
+        {
+            if (_isNativeEngine != value)
+            {
+                _isNativeEngine = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(IsFfmpegEngine));
+                RefreshEngineBadge();
+                OnOptionsChanged();
+            }
+        }
+    }
+
+    public bool IsFfmpegEngine
+    {
+        get => !_isNativeEngine;
+        set => IsNativeEngine = !value;
+    }
+
+    public bool IsPlatformMode
+    {
+        get => _isPlatformMode;
+        set { if (_isPlatformMode != value) { _isPlatformMode = value; OnPropertyChanged(); OnPropertyChanged(nameof(IsGpuOnlyMode)); } }
+    }
+
+    public bool IsGpuOnlyMode
+    {
+        get => !_isPlatformMode;
+        set => IsPlatformMode = !value;
+    }
+
+    public bool UniformBitrate
+    {
+        get => _uniformBitrate;
+        set { if (_uniformBitrate != value) { _uniformBitrate = value; OnPropertyChanged(); } }
+    }
+
+    public bool EnablePower
+    {
+        get => _enablePower;
+        set { if (_enablePower != value) { _enablePower = value; OnPropertyChanged(); _powerService.SetLiveTarget(_selectedGpu, value); } }
+    }
+
+    public bool IncludeDecode
+    {
+        get => _includeDecode;
+        set { if (_includeDecode != value) { _includeDecode = value; OnPropertyChanged(); OnOptionsChanged(); } }
+    }
+
+    public bool IncludeEncode
+    {
+        get => _includeEncode;
+        set { if (_includeEncode != value) { _includeEncode = value; OnPropertyChanged(); OnOptionsChanged(); } }
+    }
+
+    public bool IsSpeedQuick { get => _speedTier == BenchSpeedTier.Quick; set { if (value) SetSpeedTier(BenchSpeedTier.Quick); } }
+    public bool IsSpeedStd { get => _speedTier == BenchSpeedTier.Standard; set { if (value) SetSpeedTier(BenchSpeedTier.Standard); } }
+    public bool IsSpeedPrec { get => _speedTier == BenchSpeedTier.Precision; set { if (value) SetSpeedTier(BenchSpeedTier.Precision); } }
+
+    private void SetSpeedTier(BenchSpeedTier tier)
+    {
+        _speedTier = tier;
+        OnPropertyChanged(nameof(IsSpeedQuick));
+        OnPropertyChanged(nameof(IsSpeedStd));
+        OnPropertyChanged(nameof(IsSpeedPrec));
+    }
+
+    public bool IsRunning
+    {
+        get => _isRunning;
+        private set { if (_isRunning != value) { _isRunning = value; OnPropertyChanged(); OnPropertyChanged(nameof(CanEditOptions)); OnPropertyChanged(nameof(CanExport)); } }
+    }
+
+    public bool CanEditOptions => !_isRunning;
+    public bool CanExport => !_isRunning && _lastReport != null;
+
+    public bool IsDarkTheme
+    {
+        get => _isDarkTheme;
+        set { if (_isDarkTheme != value) { _isDarkTheme = value; OnPropertyChanged(); OnPropertyChanged(nameof(ThemeToggleLabel)); } }
+    }
+    public string ThemeToggleLabel => _isDarkTheme ? "☀ 浅色模式" : "🌙 深色模式";
+
+    public double ProgressPercent { get => _progressPercent; private set { _progressPercent = value; OnPropertyChanged(); } }
+    public string StatusText { get => _statusText; private set { _statusText = value; OnPropertyChanged(); } }
+    public string SelectionSummary { get => _selectionSummary; private set { _selectionSummary = value; OnPropertyChanged(); } }
+    public string EngineStatusBadge { get => _engineStatusBadge; private set { _engineStatusBadge = value; OnPropertyChanged(); } }
+    public string LivePowerText { get => _livePowerText; private set { _livePowerText = value; OnPropertyChanged(); } }
+    public double LivePowerPercent { get => _livePowerPercent; private set { _livePowerPercent = value; OnPropertyChanged(); } }
+    public string LiveDecodeText { get => _liveDecodeText; private set { _liveDecodeText = value; OnPropertyChanged(); } }
+    public double LiveDecodePercent { get => _liveDecodePercent; private set { _liveDecodePercent = value; OnPropertyChanged(); } }
+    public string LiveEncodeText { get => _liveEncodeText; private set { _liveEncodeText = value; OnPropertyChanged(); } }
+    public double LiveEncodePercent { get => _liveEncodePercent; private set { _liveEncodePercent = value; OnPropertyChanged(); } }
+    public string LiveNote { get => _liveNote; private set { _liveNote = value; OnPropertyChanged(); } }
+    public string DecodeSummaryText { get => _decodeSummaryText; private set { _decodeSummaryText = value; OnPropertyChanged(); } }
+    public string EncodeSummaryText { get => _encodeSummaryText; private set { _encodeSummaryText = value; OnPropertyChanged(); } }
+
+    public BenchOptions BuildCurrentOptions()
+    {
+        var combos = new List<string>();
+        foreach (var c in ChromaItems.Where(i => i.IsChecked))
+        {
+            foreach (var b in BitDepthItems.Where(i => i.IsChecked))
+            {
+                string key = $"{c.Key}-{b.Key}";
+                if (CodecCatalog.Combos.ContainsKey(key)) combos.Add(key);
+            }
+        }
+        return new BenchOptions
+        {
+            EngineMode = _isNativeEngine ? BenchEngineMode.NativeD3d11Mf : BenchEngineMode.Ffmpeg,
+            PipelineMode = _isPlatformMode ? BenchPipelineMode.Platform : BenchPipelineMode.GpuOnly,
+            SpeedTier = _speedTier,
+            UniformBitrate = _uniformBitrate,
+            EnablePowerSampling = _enablePower,
+            IncludeDecode = _includeDecode,
+            IncludeEncode = _includeEncode,
+            Codecs = CodecItems.Where(i => i.IsChecked).Select(i => i.Key).ToList(),
+            Resolutions = ResolutionItems.Where(i => i.IsChecked).Select(i => i.Key).ToList(),
+            Combos = combos
+        };
+    }
+
+    private void LoadGpus()
+    {
+        Gpus.Clear();
+        foreach (var g in GpuDiscoveryService.DiscoverTargets(includeSoftwareFallback: true))
+            Gpus.Add(g);
+        SelectedGpu = Gpus.FirstOrDefault(g => !g.IsSoftware) ?? Gpus.FirstOrDefault();
+    }
+
+    private void RefreshEngineBadge()
+    {
+        string nativeInfo = _runner.GetEngine(BenchEngineMode.NativeD3d11Mf).GetVersionInfo();
+        string ffInfo = _ffmpegLocator.VersionSummary;
+        EngineStatusBadge = _isNativeEngine
+            ? $"当前: 原生引擎 ({nativeInfo})"
+            : $"当前: FFmpeg 引擎 ({ffInfo})";
+    }
+
+    private void OnOptionsChanged()
+    {
+        UpdateSelectionSummary();
+        if (!IsRunning) RebuildMatrixSkeleton();
+    }
+
+    private void UpdateSelectionSummary()
+    {
+        var opts = BuildCurrentOptions();
+        int dirs = (opts.IncludeDecode ? 1 : 0) + (opts.IncludeEncode ? 1 : 0);
+        int total = dirs * opts.Codecs.Count * opts.Resolutions.Count * opts.Combos.Count;
+        string eng = opts.EngineMode == BenchEngineMode.NativeD3d11Mf ? "原生 D3D11/MF" : "FFmpeg";
+        SelectionSummary = $"已选 {total} 项 ({opts.Codecs.Count} 格式 × {opts.Resolutions.Count} 分辨率 × {opts.Combos.Count} 规格 × {dirs} 方向) · 引擎: {eng} · 点击矩阵格可单独测试";
+    }
+
+    public void RebuildMatrixSkeleton()
+    {
+        if (SelectedGpu == null) return;
+        var opts = BuildCurrentOptions();
+        var plan = _runner.BuildMatrixPlan(SelectedGpu, opts);
+        PopulateMatrixFromPlan(opts, plan);
+    }
+
+    private Dictionary<string, BenchCellRowViewModel> PopulateMatrixFromPlan(BenchOptions opts, List<BenchCellResult> plan)
+    {
+        MatrixRows.Clear();
+        Matrix2DRows.Clear();
+        var cols = new List<MatrixColumnSpec>();
+        foreach (string res in opts.Resolutions)
+        {
+            foreach (string cb in opts.Combos)
+            {
+                cols.Add(new MatrixColumnSpec($"{res}|{cb}", res, cb));
+            }
+        }
+        Matrix2DColumns = cols;
+
+        var vmById = new Dictionary<string, BenchCellRowViewModel>(plan.Count);
+        var rowMap = new Dictionary<string, MatrixRowViewModel>(StringComparer.OrdinalIgnoreCase);
+
+        // Preserve exact row order: Decode rows (H.264/HEVC/VP9/AV1) then Encode rows
+        var dirs = new List<CodecDirection>();
+        if (opts.IncludeDecode) dirs.Add(CodecDirection.Decode);
+        if (opts.IncludeEncode) dirs.Add(CodecDirection.Encode);
+
+        foreach (var dir in dirs)
+        {
+            string dirText = dir == CodecDirection.Decode ? "解码" : "编码";
+            foreach (string ck in opts.Codecs)
+            {
+                if (!CodecCatalog.Codecs.TryGetValue(ck, out var desc)) continue;
+                string rk = $"{dir}|{ck}";
+                var r = new MatrixRowViewModel { RowHeader = $"{desc.DisplayName} {dirText}", Direction = dir, CodecKey = ck };
+                rowMap[rk] = r;
+                Matrix2DRows.Add(r);
+            }
+        }
+
+        foreach (var cell in plan)
+        {
+            var vm = new BenchCellRowViewModel(cell);
+            MatrixRows.Add(vm);
+            vmById[cell.Id] = vm;
+            string rk = $"{cell.Direction}|{cell.CodecKey}";
+            string colKey = $"{cell.ResolutionName}|{cell.ComboKey}";
+            if (rowMap.TryGetValue(rk, out var mRow))
+                mRow.CellsByColKey[colKey] = vm;
+        }
+
+        MatrixStructureChanged?.Invoke();
+        return vmById;
+    }
+
+    public async Task RunSingleCellAsync(BenchCellRowViewModel cellVm)
+    {
+        if (SelectedGpu == null || IsRunning) return;
+        var opts = BuildCurrentOptions();
+        _runCts = new CancellationTokenSource();
+        IsRunning = true;
+        StatusText = $"单格测试: {cellVm.Codec} {cellVm.Direction} {cellVm.Resolution} {cellVm.Spec}...";
+
+        try
+        {
+            await _runner.RunSingleCellAsync(
+                SelectedGpu,
+                opts,
+                cellVm.Model,
+                onCellUpdated: _ => Application.Current.Dispatcher.Invoke(cellVm.Refresh),
+                onLog: msg => Application.Current.Dispatcher.Invoke(() => AppendLog(msg)),
+                _runCts.Token);
+
+            RefreshSummariesFromCurrentRows();
+            StatusText = $"单格测试完成: {cellVm.Codec} {cellVm.Direction} {cellVm.Resolution} {cellVm.Spec} -> {cellVm.StatusText} {(cellVm.Model.Fps.HasValue ? $"{cellVm.Model.Fps:F1} FPS" : "")}";
+        }
+        catch (OperationCanceledException)
+        {
+            StatusText = "单格测试已取消";
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"单格测试失败: {ex.Message}";
+            AppendLog($"单格测试异常: {ex}");
+        }
+        finally
+        {
+            IsRunning = false;
+            _runCts?.Dispose();
+            _runCts = null;
+        }
+    }
+
+    private void RefreshSummariesFromCurrentRows()
+    {
+        var all = MatrixRows.Select(r => r.Model).ToList();
+        var decSum = SummaryCalculator.SummarizeDirection(all.Where(r => r.Direction == CodecDirection.Decode));
+        var encSum = SummaryCalculator.SummarizeDirection(all.Where(r => r.Direction == CodecDirection.Encode));
+        DecodeSummaryText = decSum.CompactText;
+        EncodeSummaryText = encSum.CompactText;
+    }
+
+    public async Task ProbeNativeCapabilitiesOnlyAsync()
+    {
+        if (SelectedGpu == null || IsRunning) return;
+        if (SelectedGpu.IsSoftware)
+        {
+            AppendLog("CPU 软解模式无 D3D11/MF 硬件驱动能力，请选择物理 GPU。");
+            return;
+        }
+        IsRunning = true;
+        StatusText = "正在查询 Windows 原生 D3D11 Video + MF 硬件驱动能力...";
+        try
+        {
+            var opts = BuildCurrentOptions();
+            var caps = await _runner.ProbeNativeCapabilitiesAsync(SelectedGpu, opts, CancellationToken.None);
+            NativeCaps.Clear();
+            foreach (var c in caps) NativeCaps.Add(c);
+            int dOk = caps.Count(c => c.D3d11DecodeSupported);
+            int eOk = caps.Count(c => c.MfHwEncodeSupported);
+            StatusText = $"原生能力探针完成: D3D11 解码支持 {dOk}/{caps.Count} · MF 硬件编码支持 {eOk}/{caps.Count}";
+            AppendLog(StatusText);
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"原生能力探针失败: {ex.Message}";
+            AppendLog(StatusText);
+        }
+        finally
+        {
+            IsRunning = false;
+        }
+    }
+
+    public async Task StartBenchmarkAsync()
+    {
+        if (SelectedGpu == null || IsRunning) return;
+        var opts = BuildCurrentOptions();
+        if (opts.Codecs.Count == 0 || opts.Resolutions.Count == 0 || opts.Combos.Count == 0 || (!opts.IncludeDecode && !opts.IncludeEncode))
+        {
+            MessageBox.Show("请至少勾选 1 个格式、1 个分辨率、1 个位深/色度规格和 1 个测试方向。", "参数不完整", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        var plan = _runner.BuildMatrixPlan(SelectedGpu, opts);
+        var vmById = PopulateMatrixFromPlan(opts, plan);
+
+        _runCts = new CancellationTokenSource();
+        IsRunning = true;
+        ProgressPercent = 0;
+        DecodeSummaryText = "测试进行中...";
+        EncodeSummaryText = "测试进行中...";
+
+        try
+        {
+            var report = await _runner.RunSuiteAsync(
+                SelectedGpu,
+                opts,
+                plan,
+                onCellUpdated: cell => Application.Current.Dispatcher.Invoke(() =>
+                {
+                    if (vmById.TryGetValue(cell.Id, out var rvm)) rvm.Refresh();
+                }),
+                onProgress: (done, total, msg) => Application.Current.Dispatcher.Invoke(() =>
+                {
+                    ProgressPercent = total > 0 ? (done * 100.0 / total) : 0;
+                    StatusText = msg;
+                }),
+                onLog: msg => Application.Current.Dispatcher.Invoke(() => AppendLog(msg)),
+                _runCts.Token);
+
+            _lastReport = report;
+            NativeCaps.Clear();
+            foreach (var c in report.NativeCapabilities) NativeCaps.Add(c);
+
+            RefreshSummariesFromCurrentRows();
+
+            string outDir = Path.Combine(AppContext.BaseDirectory, "results");
+            var exported = ReportExportService.ExportAll(outDir, report);
+            AppendLog($"报告已自动导出至: {exported.HtmlPath}");
+            StatusText = $"测试完成！报告已导出: {Path.GetFileName(exported.HtmlPath)}";
+        }
+        catch (OperationCanceledException)
+        {
+            RefreshSummariesFromCurrentRows();
+            StatusText = "测试已手动停止";
+            AppendLog("测试已由用户取消。");
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"测试出错: {ex.Message}";
+            AppendLog($"测试异常: {ex}");
+        }
+        finally
+        {
+            IsRunning = false;
+            _runCts?.Dispose();
+            _runCts = null;
+        }
+    }
+
+    public void StopBenchmark()
+    {
+        _runner.RequestNativeStop(true);
+        _runCts?.Cancel();
+        StatusText = "正在停止当前测试...";
+    }
+
+    public void ExportLastReportAndOpen()
+    {
+        if (_lastReport == null) return;
+        string outDir = Path.Combine(AppContext.BaseDirectory, "results");
+        var exported = ReportExportService.ExportAll(outDir, _lastReport);
+        AppendLog($"手动导出完成: {exported.HtmlPath}");
+        try
+        {
+            Process.Start(new ProcessStartInfo { FileName = exported.HtmlPath, UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    public void OpenSourcesFolder()
+    {
+        Directory.CreateDirectory(_sourceManager.SrcDir);
+        try { Process.Start(new ProcessStartInfo { FileName = _sourceManager.SrcDir, UseShellExecute = true }); } catch { }
+    }
+
+    public void ClearSourceCache()
+    {
+        if (IsRunning) return;
+        int n = _sourceManager.ClearSourceCache();
+        AppendLog($"已清除 {n} 个缓存测试素材文件。");
+        StatusText = $"已清除 {n} 个缓存测试素材";
+    }
+
+    private void PollLiveTelemetry()
+    {
+        var snap = _powerService.GetLiveSnapshot();
+        if (SelectedGpu == null || SelectedGpu.IsSoftware)
+        {
+            LivePowerText = "N/A"; LivePowerPercent = 0;
+            LiveDecodeText = "N/A"; LiveDecodePercent = 0;
+            LiveEncodeText = "N/A"; LiveEncodePercent = 0;
+            LiveNote = "当前选择 CPU 软件模式（无 GPU 遥测）";
+            return;
+        }
+
+        if (snap.PowerAvailable)
+        {
+            LivePowerText = $"{snap.Watts:F1} W";
+            LivePowerPercent = Math.Clamp(snap.Watts / 300.0 * 100.0, 2, 100);
+        }
+        else
+        {
+            LivePowerText = "N/A";
+            LivePowerPercent = 0;
+        }
+
+        if (snap.DecodeAvailable)
+        {
+            LiveDecodeText = $"{snap.DecodePercent:0.#}%";
+            LiveDecodePercent = Math.Clamp(snap.DecodePercent, 0, 100);
+        }
+        else if (snap.SharedAvailable)
+        {
+            LiveDecodeText = $"{snap.SharedPercent:0.#}%";
+            LiveDecodePercent = Math.Clamp(snap.SharedPercent, 0, 100);
+        }
+        else
+        {
+            LiveDecodeText = "--";
+            LiveDecodePercent = 0;
+        }
+
+        if (snap.EncodeAvailable)
+        {
+            LiveEncodeText = $"{snap.EncodePercent:0.#}%";
+            LiveEncodePercent = Math.Clamp(snap.EncodePercent, 0, 100);
+        }
+        else if (snap.SharedAvailable)
+        {
+            LiveEncodeText = $"{snap.SharedPercent:0.#}%";
+            LiveEncodePercent = Math.Clamp(snap.SharedPercent, 0, 100);
+        }
+        else
+        {
+            LiveEncodeText = "--";
+            LiveEncodePercent = 0;
+        }
+
+        string pNote = snap.PowerAvailable ? snap.PowerSource : snap.PowerReason;
+        LiveNote = $"功耗来源: {pNote}  |  LUID: {(string.IsNullOrEmpty(snap.AdapterLuid) ? SelectedGpu.LuidString : snap.AdapterLuid)}";
+    }
+
+    public void AppendLog(string message)
+    {
+        Logs.Add($"[{DateTime.Now:HH:mm:ss}] {message}");
+        if (Logs.Count > 500) Logs.RemoveAt(0);
+    }
+
+    public void Dispose()
+    {
+        _liveTimer.Stop();
+        _runCts?.Cancel();
+        _powerService.Dispose();
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? n = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(n));
+}

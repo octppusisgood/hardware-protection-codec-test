@@ -1,0 +1,105 @@
+#pragma once
+#include <cstdint>
+
+#ifdef GPUCODECNATIVE_EXPORTS
+#define NATIVE_API extern "C" __declspec(dllexport)
+#else
+#define NATIVE_API extern "C" __declspec(dllimport)
+#endif
+
+// Codec IDs matching C# NativeCodecId
+enum NativeCodecId : int32_t {
+    CODEC_H264 = 1,
+    CODEC_HEVC = 2,
+    CODEC_VP9  = 3,
+    CODEC_AV1  = 4
+};
+
+// Chroma IDs
+enum NativeChromaId : int32_t {
+    CHROMA_420 = 420,
+    CHROMA_422 = 422,
+    CHROMA_444 = 444
+};
+
+#pragma pack(push, 8)
+struct NativeCapQuery {
+    uint32_t luidLow;
+    int32_t  luidHigh;
+    int32_t  dxgiIndex;
+    int32_t  codecId;
+    int32_t  width;
+    int32_t  height;
+    int32_t  chroma;
+    int32_t  bitDepth;
+};
+
+struct NativeCapResult {
+    int32_t d3d11DecodeSupported;
+    int32_t mfHwEncodeSupported;
+    char    d3d11ProfileName[128];
+    char    mfEncoderName[128];
+    char    decodeDetail[256];
+    char    encodeDetail[256];
+};
+
+struct NativeDecodeRequest {
+    uint32_t luidLow;
+    int32_t  luidHigh;
+    int32_t  dxgiIndex;
+    int32_t  codecId;
+    int32_t  width;
+    int32_t  height;
+    int32_t  chroma;
+    int32_t  bitDepth;
+    int32_t  zeroCopy;
+    int32_t  quickCheckOnly;
+    int32_t  dumpRawFrames;
+    double   durationSec;
+    double   warmupSec;
+    char     inputPathUtf8[1024];
+    char     dumpOutPathUtf8[1024];
+};
+
+struct NativeEncodeRequest {
+    uint32_t luidLow;
+    int32_t  luidHigh;
+    int32_t  dxgiIndex;
+    int32_t  codecId;
+    int32_t  width;
+    int32_t  height;
+    int32_t  fps;
+    int32_t  chroma;
+    int32_t  bitDepth;
+    int32_t  zeroCopy;
+    int32_t  uniformBitrate;
+    int32_t  targetBitrateBps;
+    int32_t  quality;
+    int32_t  qualityVsSpeed;
+    int32_t  quickCheckOnly;
+    int32_t  probeFrames;
+    double   durationSec;
+    double   warmupSec;
+    char     probeOutPathUtf8[1024];
+    char     refRawOutPathUtf8[1024];
+};
+
+struct NativeBenchResult {
+    int32_t supported;
+    int32_t hardwareVerified;
+    int32_t frames;
+    int32_t probeFramesWritten;
+    double  elapsedSec;
+    double  fps;
+    double  bitrateMbps;
+    char    toolName[128];
+    char    note[512];
+    char    errorMessage[512];
+};
+#pragma pack(pop)
+
+NATIVE_API void    NativeGetEngineVersion(char* buf, int32_t bufLen);
+NATIVE_API void    NativeRequestStop(int32_t stop);
+NATIVE_API int32_t NativeProbeCapability(const NativeCapQuery* req, NativeCapResult* res);
+NATIVE_API int32_t NativeRunDecodeBench(const NativeDecodeRequest* req, NativeBenchResult* res);
+NATIVE_API int32_t NativeRunEncodeBench(const NativeEncodeRequest* req, NativeBenchResult* res);

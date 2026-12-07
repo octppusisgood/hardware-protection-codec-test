@@ -86,6 +86,7 @@ Governing law. All disputes will be governed by the laws of the United States of
 Severability. The parties intend that if a court holds that any provision of this agreement is invalid or unenforceable under applicable law, the court will modify the provision to the minimum extent necessary to make it valid and enforceable or sever and delete the provision from this agreement. Any change to or deletion of a provision of this agreement under this Section will not affect the validity or enforceability of the remainder of this agreement, which will continue in full force and effect.
 
 */
+#nullable disable
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -115,18 +116,24 @@ namespace GpuCodecCompare.Power
     {
         public int Index { get; internal set; }
         public string Vendor { get; internal set; }
+        public uint VendorId { get; internal set; }
         public string Name { get; internal set; }
         public int DeviceId { get; internal set; }
         public long VideoMemory { get; internal set; }
         public int Bus { get; internal set; }
         public int Slot { get; internal set; }
         public int Function { get; internal set; }
+        public uint LuidLow { get; internal set; }
+        public int LuidHigh { get; internal set; }
+        public string LuidString { get; internal set; }
     }
 
     internal sealed class Device
     {
         internal IntPtr Handle;
         internal int Index, DeviceId, Bus = -1, Slot = -1, Function = -1;
+        internal uint VendorId, LuidLow;
+        internal int LuidHigh;
         internal long VideoMemory;
         internal bool IsIntegrated;
         internal string Pnp = "", Name = "", Luid = "";
@@ -542,8 +549,9 @@ namespace GpuCodecCompare.Power
                     {
                         all.Add(new DxgiAdapterInfo
                         {
-                            Index = d.Index, Vendor = kv.Key, Name = d.Name, DeviceId = d.DeviceId,
-                            VideoMemory = d.VideoMemory, Bus = d.Bus, Slot = d.Slot, Function = d.Function
+                            Index = d.Index, Vendor = kv.Key, VendorId = d.VendorId, Name = d.Name, DeviceId = d.DeviceId,
+                            VideoMemory = d.VideoMemory, Bus = d.Bus, Slot = d.Slot, Function = d.Function,
+                            LuidLow = d.LuidLow, LuidHigh = d.LuidHigh, LuidString = d.Luid
                         });
                     }
                 }
@@ -637,7 +645,7 @@ namespace GpuCodecCompare.Power
                         rc = Method<Describe>(adapter, 10)(adapter, out description);
                         if (rc < 0 || (description.Flags & 2) != 0) continue;
                         string vendor = description.Vendor == 0x8086 ? "intel" : description.Vendor == 0x10de ? "nv" : (description.Vendor == 0x1002 || description.Vendor == 0x1022) ? "amd" : (description.Vendor == 0x1ed5 || description.Vendor == 0x1ed2) ? "meta" : "other";
-                        var device = new Device { Index = (int)index, Name = description.Name, DeviceId = (int)description.Device, VideoMemory = unchecked((long)description.VideoMemory.ToUInt64()), Luid = FormatLuid(description.Luid) };
+                        var device = new Device { Index = (int)index, VendorId = description.Vendor, Name = description.Name, DeviceId = (int)description.Device, VideoMemory = unchecked((long)description.VideoMemory.ToUInt64()), LuidLow = description.Luid.Low, LuidHigh = description.Luid.High, Luid = FormatLuid(description.Luid) };
                         var opened = new OpenAdapter { Luid = description.Luid };
                         if (D3DKMTOpenAdapterFromLuid(ref opened) == 0)
                         {

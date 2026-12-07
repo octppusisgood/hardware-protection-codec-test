@@ -1,0 +1,368 @@
+using System.Diagnostics;
+using System.Text.RegularExpressions;
+using GpuCodecCompare.Core.Models;
+
+namespace GpuCodecCompare.Core.Engines;
+
+public sealed record SourceBitrateSpec(double TargetMbps, string Br, string Max, string Buf, int TargetFrames);
+public sealed record ProbedVideoInfo(string? PixFmt, int Width, int Height);
+
+public sealed class SourceMediaManager
+{
+    private readonly FfmpegLocator _locator;
+
+    public string WorkDir { get; }
+    public string SrcDir { get; }
+    public string NativeSrcDir { get; }
+    public string RunDir { get; }
+    public string SharedSamplesDir { get; }
+
+    public SourceMediaManager(FfmpegLocator locator, string? workRoot = null)
+    {
+        _locator = locator;
+        WorkDir = workRoot ?? Path.Combine(Path.GetTempPath(), "gpu-codec-compare");
+        SrcDir = Path.Combine(WorkDir, "src");
+        NativeSrcDir = Path.Combine(WorkDir, "native_src");
+        RunDir = Path.Combine(WorkDir, "run");
+        SharedSamplesDir = Path.Combine(AppContext.BaseDirectory, "samples");
+
+        Directory.CreateDirectory(SrcDir);
+        Directory.CreateDirectory(NativeSrcDir);
+        ResetRunDir();
+    }
+
+    public void ResetRunDir()
+    {
+        try
+        {
+            if (Directory.Exists(RunDir))
+                Directory.Delete(RunDir, recursive: true);
+        }
+        catch { }
+        Directory.CreateDirectory(RunDir);
+    }
+
+    public int ClearSourceCache()
+    {
+        int removed = 0;
+        foreach (string dir in new[] { SrcDir, NativeSrcDir })
+        {
+            if (!Directory.Exists(dir)) continue;
+            foreach (string f in Directory.EnumerateFiles(dir))
+            {
+                try { File.Delete(f); removed++; } catch { }
+            }
+        }
+        return removed;
+    }
+
+    public static int GetSeedFrames(int w, int h) => (w > 3840 || h > 2160) ? 45 : 60;
+
+    public static SourceBitrateSpec GetSourceBitrateSpec(int w, int h)
+    {
+        if (w > 3840 || h > 2160) return new(120.0, "120M", "160M", "240M", 360);
+        if (w > 1920 || h > 1080) return new(50.0, "50M", "68M", "100M", 960);
+        if (w <= 640 && h <= 384) return new(6.0, "6M", "9M", "18M", 0);
+        return new(15.0, "15M", "22M", "30M", 1800);
+    }
+
+    public static int GetTotalFrames(int w, int h, int seedFrames = 0)
+    {
+        if (seedFrames <= 0) seedFrames = GetSeedFrames(w, h);
+        var spec = GetSourceBitrateSpec(w, h);
+        if (spec.TargetFrames <= seedFrames) return seedFrames;
+        return (int)(Math.Ceiling(spec.TargetFrames / (double)seedFrames) * seedFrames);
+    }
+
+    public async Task<ProbedVideoInfo> ProbeVideoInfoAsync(string path, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(path) || !File.Exists(path) || string.IsNullOrEmpty(_locator.FfprobePath))
+            return new(null, 0, 0);
+
+        var (exitCode, stdout, _) = await RunProcessAsync(
+            _locator.FfprobePath!,
+            ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt,width,height", "-of", "default=nw=1", path],
+            timeoutMs: 10_000, ct);
+
+        if (exitCode != 0 && string.IsNullOrWhiteSpace(stdout))
+            return new(null, 0, 0);
+
+        string? pix = null;
+        int w = 0, h = 0;
+        foreach (string line in stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (line.StartsWith("pix_fmt=", StringComparison.OrdinalIgnoreCase))
+                pix = line["pix_fmt=".Length..].Trim();
+            else if (line.StartsWith("width=", StringComparison.OrdinalIgnoreCase))
+                int.TryParse(line["width=".Length..].Trim(), out w);
+            else if (line.StartsWith("height=", StringComparison.OrdinalIgnoreCase))
+                int.TryParse(line["height=".Length..].Trim(), out h);
+        }
+        return new(pix, w, h);
+    }
+
+    public async Task<string> EnsureSourceAsync(
+        string codecKey,
+        int w,
+        int h,
+        int fps,
+        string comboKey,
+        int customFrames = 0,
+        Action<string>? log = null,
+        CancellationToken ct = default)
+    {
+        if (!_locator.IsAvailable)
+            throw new InvalidOperationException("缺少 FFmpeg，无法自动生成测试源素材（可先放置预生成素材到 samples\\ 目录）");
+
+        var codec = CodecCatalog.Codecs[codecKey];
+        var combo = CodecCatalog.Combos[comboKey];
+        int seedFrames = customFrames > 0 ? customFrames : GetSeedFrames(w, h);
+        var spec = GetSourceBitrateSpec(w, h);
+        int totalFrames = (customFrames > 0 || spec.TargetFrames <= seedFrames)
+            ? seedFrames
+            : (int)(Math.Ceiling(spec.TargetFrames / (double)seedFrames) * seedFrames);
+        int loopCount = Math.Max(0, (totalFrames / Math.Max(1, seedFrames)) - 1);
+
+        string fileName = $"src_v5_{codecKey}_{w}x{h}_{fps}_{totalFrames}_{comboKey}.{codec.ContainerExt}";
+
+        // Check shared samples folder first
+        if (Directory.Exists(SharedSamplesDir))
+        {
+            string shared = Path.Combine(SharedSamplesDir, fileName);
+            if (File.Exists(shared) && new FileInfo(shared).Length > 4096)
+            {
+                var info = await ProbeVideoInfoAsync(shared, ct);
+                if (combo.MatchesProbeFormat(info.PixFmt) && info.Width == w && info.Height == h)
+                    return shared;
+            }
+        }
+
+        string file = Path.Combine(SrcDir, fileName);
+        if (File.Exists(file) && new FileInfo(file).Length > 4096)
+        {
+            var info = await ProbeVideoInfoAsync(file, ct);
+            if (combo.MatchesProbeFormat(info.PixFmt) && info.Width == w && info.Height == h)
+                return file;
+            try { File.Delete(file); } catch { }
+        }
+
+        log?.Invoke($"正在生成测试源: {codec.DisplayName} {w}x{h} {combo.DisplayName} ({totalFrames}帧)...");
+
+        string mux = codec.ContainerExt == "webm" ? "webm" : "matroska";
+        double reqMbps = spec.TargetMbps;
+        var (enc, extra, altEnc, altExtra) = GetSourceEncPlan(codecKey, comboKey, reqMbps);
+        string seedFile = loopCount > 0 ? $"{file}.seed.{Environment.ProcessId}.{codec.ContainerExt}" : file;
+        string lavfi = $"testsrc2=s={w}x{h}:r={fps},format={combo.FfmpegPixFmt},noise=alls=6:allf=t:all_seed=42,trim=end_frame={seedFrames}";
+        bool doCalib = seedFrames >= 30 && codecKey is "h264" or "hevc" or "vp9" or "av1" && spec.TargetMbps > 0;
+        double seedDurSec = seedFrames / (double)Math.Max(1, fps);
+
+        string lastErr = "";
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            TryDelete(seedFile);
+            TryDelete(file);
+
+            var args = new List<string>
+            {
+                "-hide_banner", "-y", "-nostdin", "-nostats",
+                "-f", "lavfi", "-i", lavfi,
+                "-frames:v", seedFrames.ToString(),
+                "-pix_fmt", combo.FfmpegPixFmt,
+                "-g", seedFrames.ToString(),
+                "-c:v", enc
+            };
+            args.AddRange(extra);
+            args.AddRange(["-f", mux, seedFile]);
+
+            var (_, _, stderr) = await RunProcessAsync(_locator.FfmpegPath!, args, timeoutMs: 180_000, ct);
+            lastErr = stderr;
+
+            bool ok = File.Exists(seedFile) && new FileInfo(seedFile).Length > 2048;
+            var probed = ok ? await ProbeVideoInfoAsync(seedFile, ct) : new ProbedVideoInfo(null, 0, 0);
+
+            if (ok && combo.MatchesProbeFormat(probed.PixFmt))
+            {
+                // Closed-loop bitrate calibration if first pass drifts > 15% from target
+                if (doCalib)
+                {
+                    double actualMbps = (new FileInfo(seedFile).Length * 8.0) / seedDurSec / 1_000_000.0;
+                    if (Math.Abs(actualMbps - spec.TargetMbps) / spec.TargetMbps > 0.15)
+                    {
+                        double calMbps = Math.Clamp(reqMbps * (spec.TargetMbps / Math.Max(0.5, actualMbps)),
+                            spec.TargetMbps * 0.35, spec.TargetMbps * 2.2);
+                        var calPlan = GetSourceEncPlan(codecKey, comboKey, calMbps);
+                        string[] calExtra = (enc == calPlan.AltEnc && calPlan.AltExtra.Length > 0) ? calPlan.AltExtra : calPlan.Extra;
+                        string calSeed = $"{seedFile}.cal.{codec.ContainerExt}";
+                        TryDelete(calSeed);
+
+                        var calArgs = new List<string>
+                        {
+                            "-hide_banner", "-y", "-nostdin", "-nostats",
+                            "-f", "lavfi", "-i", lavfi,
+                            "-frames:v", seedFrames.ToString(),
+                            "-pix_fmt", combo.FfmpegPixFmt,
+                            "-g", seedFrames.ToString(),
+                            "-c:v", enc
+                        };
+                        calArgs.AddRange(calExtra);
+                        calArgs.AddRange(["-f", mux, calSeed]);
+
+                        await RunProcessAsync(_locator.FfmpegPath!, calArgs, timeoutMs: 180_000, ct);
+                        if (File.Exists(calSeed) && new FileInfo(calSeed).Length > 2048)
+                        {
+                            var calProbe = await ProbeVideoInfoAsync(calSeed, ct);
+                            if (combo.MatchesProbeFormat(calProbe.PixFmt))
+                                File.Move(calSeed, seedFile, overwrite: true);
+                            else
+                                TryDelete(calSeed);
+                        }
+                        else
+                        {
+                            TryDelete(calSeed);
+                        }
+                    }
+                }
+
+                if (loopCount > 0)
+                {
+                    string tmpOut = $"{file}.tmp.{Environment.ProcessId}.{codec.ContainerExt}";
+                    TryDelete(tmpOut);
+                    await RunProcessAsync(_locator.FfmpegPath!,
+                        ["-hide_banner", "-y", "-nostdin", "-nostats", "-stream_loop", loopCount.ToString(), "-i", seedFile, "-c", "copy", "-f", mux, tmpOut],
+                        timeoutMs: 60_000, ct);
+                    TryDelete(seedFile);
+                    if (File.Exists(tmpOut) && new FileInfo(tmpOut).Length > 4096)
+                    {
+                        File.Move(tmpOut, file, overwrite: true);
+                        return file;
+                    }
+                    TryDelete(tmpOut);
+                    throw new InvalidOperationException($"素材流零重编码扩展失败 ({codecKey} {w}x{h})");
+                }
+                return file;
+            }
+
+            TryDelete(seedFile);
+            if (ok && !combo.MatchesProbeFormat(probed.PixFmt))
+                throw new InvalidOperationException($"编码器 {enc} 无法生成 {combo.FfmpegPixFmt} 样本 (实际输出 {probed.PixFmt})");
+
+            if (attempt == 0 && !string.IsNullOrEmpty(altEnc) && altEnc != enc)
+            {
+                enc = altEnc;
+                extra = altExtra;
+                continue;
+            }
+            break;
+        }
+
+        string tail = string.Join(" | ", lastErr.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).TakeLast(3));
+        throw new InvalidOperationException($"素材生成失败 ({codecKey} {w}x{h} {combo.DisplayName}): {tail}");
+    }
+
+    public async Task<string> EnsureMp4ForNativeDecodeAsync(string sourcePath, string codecKey, CancellationToken ct)
+    {
+        if (sourcePath.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase))
+            return sourcePath;
+
+        string mp4Name = Path.GetFileNameWithoutExtension(sourcePath) + ".mp4";
+        string mp4Path = Path.Combine(NativeSrcDir, mp4Name);
+        if (File.Exists(mp4Path) && new FileInfo(mp4Path).Length > 4096)
+            return mp4Path;
+
+        if (!_locator.IsAvailable)
+            return "";
+
+        string tmpMp4 = $"{mp4Path}.tmp.{Environment.ProcessId}.mp4";
+        TryDelete(tmpMp4);
+
+        var args = new List<string>
+        {
+            "-hide_banner", "-y", "-nostdin", "-nostats",
+            "-i", sourcePath, "-an", "-c:v", "copy"
+        };
+        if (codecKey.Equals("hevc", StringComparison.OrdinalIgnoreCase))
+            args.AddRange(["-tag:v", "hvc1"]);
+        args.AddRange(["-movflags", "+faststart", "-f", "mp4", tmpMp4]);
+
+        await RunProcessAsync(_locator.FfmpegPath!, args, timeoutMs: 45_000, ct);
+        if (File.Exists(tmpMp4) && new FileInfo(tmpMp4).Length > 4096)
+        {
+            File.Move(tmpMp4, mp4Path, overwrite: true);
+            return mp4Path;
+        }
+        TryDelete(tmpMp4);
+        return "";
+    }
+
+    public string CreateConcatLoopFile(string srcFile, int repeat = 80)
+    {
+        string hash = Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(System.Text.Encoding.UTF8.GetBytes(srcFile)))[..12];
+        string listPath = Path.Combine(RunDir, $"concat_{hash}_{repeat}.txt");
+        if (!File.Exists(listPath))
+        {
+            string escaped = srcFile.Replace("\\", "/").Replace("'", "'\\''");
+            string line = $"file '{escaped}'";
+            File.WriteAllLines(listPath, Enumerable.Repeat(line, Math.Max(2, repeat)));
+        }
+        return listPath;
+    }
+
+    private static (string Enc, string[] Extra, string AltEnc, string[] AltExtra) GetSourceEncPlan(string codecKey, string comboKey, double reqMbps)
+    {
+        int brK = Math.Max(500, (int)Math.Round(reqMbps * 1000.0));
+        int mxK = (int)Math.Round(brK * 1.35);
+        int bfK = (int)Math.Round(brK * 2.0);
+        int aomMxK = (int)Math.Round(brK * 1.20);
+
+        return codecKey.ToLowerInvariant() switch
+        {
+            "h264" => ("libx264", ["-preset", "superfast", "-b:v", $"{brK}k", "-maxrate", $"{mxK}k", "-bufsize", $"{bfK}k"], "", []),
+            "hevc" => ("libx265", ["-preset", "ultrafast", "-b:v", $"{brK}k", "-maxrate", $"{mxK}k", "-bufsize", $"{bfK}k"], "", []),
+            "vp9"  => ("libvpx-vp9", ["-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1", "-tile-columns", "2", "-b:v", $"{brK}k", "-maxrate", $"{mxK}k", "-bufsize", $"{bfK}k"], "", []),
+            "av1"  => comboKey is "420-8" or "420-10"
+                ? ("libsvtav1", ["-preset", "12", "-rc", "1", "-b:v", $"{brK}k", "-svtav1-params", "tile-columns=1:tile-rows=1"],
+                   "libaom-av1", ["-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-tiles", "2x2", "-b:v", $"{brK}k", "-maxrate", $"{aomMxK}k", "-bufsize", $"{brK}k"])
+                : ("libaom-av1", ["-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-tiles", "2x2", "-b:v", $"{brK}k", "-maxrate", $"{aomMxK}k", "-bufsize", $"{brK}k"], "", []),
+            _ => ("libx264", ["-preset", "superfast", "-crf", "22"], "", [])
+        };
+    }
+
+    internal static async Task<(int ExitCode, string StdOut, string StdErr)> RunProcessAsync(
+        string exe, IReadOnlyList<string> args, int timeoutMs, CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = exe,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        foreach (string a in args) psi.ArgumentList.Add(a);
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"无法启动进程: {exe}");
+        var outTask = proc.StandardOutput.ReadToEndAsync(ct);
+        var errTask = proc.StandardError.ReadToEndAsync(ct);
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        linked.CancelAfter(timeoutMs);
+        try
+        {
+            await proc.WaitForExitAsync(linked.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            if (ct.IsCancellationRequested) throw;
+        }
+
+        string stdout = outTask.IsCompletedSuccessfully ? outTask.Result : "";
+        string stderr = errTask.IsCompletedSuccessfully ? errTask.Result : "";
+        return (proc.HasExited ? proc.ExitCode : -1, stdout, stderr);
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
+    }
+}
