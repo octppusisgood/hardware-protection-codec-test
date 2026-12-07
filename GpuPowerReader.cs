@@ -450,20 +450,30 @@ namespace GpuCodecCompare.Power
                 finally { Marshal.FreeHGlobal(id); }
             }
         }
-        internal static Reading Energy(Device device, double time, double energy, double mediaActive, string scope, bool isCard)
+        private static int ResolveDeviceId(Device d, string pnp)
+        {
+            if (d != null && d.DeviceId > 0) return d.DeviceId;
+            var m = Regex.Match(pnp ?? "", @"DEV_([0-9A-F]{4})", RegexOptions.IgnoreCase);
+            if (m.Success) return Convert.ToInt32(m.Groups[1].Value, 16);
+            return 0;
+        }
+        private static bool HasSeparateSocMediaTile(int deviceId)
+        {
+            // Meteor Lake (0x7D40-0x7D67 / 0x7DD0-0x7DDF) 与 Arrow Lake 核显 (0x7D41/0x7D51/0x7D67 等):
+            // 媒体引擎位于独立 SoC Tile，IGCL GpuEnergy 仅统计 3D Graphics Tile，不包含硬件编解码功耗。
+            return (deviceId >= 0x7D40 && deviceId <= 0x7D67) || (deviceId >= 0x7DD0 && deviceId <= 0x7DDF);
+        }
+        internal static Reading Energy(Device device, double time, double energy, string scope)
         {
             if (double.IsNaN(time) || double.IsInfinity(time) || double.IsNaN(energy) || double.IsInfinity(energy) || energy < 0) { device.Reset(); return Reading.Missing("Intel 能量计数器无效"); }
-            double previousTime = device.LastTime, previousEnergy = device.LastEnergy, previousMedia = device.LastMediaTime;
+            double previousTime = device.LastTime, previousEnergy = device.LastEnergy;
             string previousScope = device.LastScope;
             if (time == previousTime) return Reading.Missing("等待 Intel 能量计数器更新");
-            device.LastTime = time; device.LastEnergy = energy; device.LastMediaTime = mediaActive; device.LastScope = scope;
+            device.LastTime = time; device.LastEnergy = energy; device.LastScope = scope;
             if (double.IsNaN(previousTime) || scope != previousScope || time <= previousTime || energy < previousEnergy || time - previousTime > 5)
                 return Reading.Missing("Intel 能量计数器采样预热中");
             double dt = time - previousTime;
             double watts = (energy - previousEnergy) / dt;
-            double mediaDuty = (!double.IsNaN(mediaActive) && !double.IsNaN(previousMedia) && mediaActive >= previousMedia) ? (mediaActive - previousMedia) / dt : 0.0;
-            if (!isCard && mediaDuty > 0.05 && watts < 1.2)
-                return Reading.Missing("核显媒体引擎位于独立 SoC 模块，IGCL 芯片计数器不含编解码功耗");
             return Reading.Value(watts, "Intel IGCL · " + scope);
         }
         public Reading Read(string pnp, int bus, int slot, int function)
@@ -476,11 +486,13 @@ namespace GpuCodecCompare.Power
             if (rc != 0) { d.Reset(); return Reading.Missing(Native.Error("ctlPowerTelemetryGet", rc)); }
             if (data.Time.Supported == 0 || data.Time.Units != 7) return Reading.Missing("Intel 驱动未提供有效的采样时间戳");
             bool card = data.CardEnergy.Supported != 0 && data.CardEnergy.Units == 6;
+            int devId = ResolveDeviceId(d, pnp);
+            if (d.IsIntegrated && !card && HasSeparateSocMediaTile(devId))
+                return Reading.Missing(string.Format("核显媒体引擎位于独立 SoC 模块 (DEV_{0:X4})，IGCL 芯片计数器不含编解码功耗", devId));
             Item energy = card ? data.CardEnergy : data.GpuEnergy;
             if (energy.Supported == 0 || energy.Units != 6) return Reading.Missing("Intel 驱动未提供 GPU 能量计数器");
-            double mediaSec = (data.MediaActivity.Supported != 0 && data.MediaActivity.Units == 7) ? data.MediaActivity.AsDouble() : double.NaN;
             string scope = card ? "整卡" : (d.IsIntegrated ? "核显芯片/共享封装域" : "GPU芯片");
-            return Energy(d, data.Time.AsDouble(), energy.AsDouble(), mediaSec, scope, card);
+            return Energy(d, data.Time.AsDouble(), energy.AsDouble(), scope);
         }
         public void Reset() { foreach (var d in devices) d.Reset(); }
         public void Dispose() { if (api != IntPtr.Zero && close != null) { close(api); api = IntPtr.Zero; } if (module != IntPtr.Zero) { Native.FreeLibrary(module); module = IntPtr.Zero; } }

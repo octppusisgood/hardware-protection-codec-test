@@ -39,54 +39,138 @@ if (-not $Script:Base) {
 if ($BaseDir) { try { $Script:Base = (Resolve-Path -LiteralPath $BaseDir -ErrorAction Stop).Path } catch { } }
 if (-not $Script:Base) { $Script:Base = (Get-Location).Path }
 
-# FFmpeg 路径: 便携版优先用 exe/脚本目录里自带的 ffmpeg.exe (保证版本固定 8.0),
-#             没有才退回 -FFmpeg 参数显式指定的路径, 再没有就找 PATH
+# FFmpeg / ffprobe 路径与版本校验工具:
+#   便携版优先用 exe/脚本目录里自带的完整 ffmpeg.exe + ffprobe.exe (锁定 8.0 发行版),
+#   没有才退回 -FFmpeg 参数显式指定的路径, 再没有就找 PATH
+function Get-FFprobePath([string]$ffPath) {
+    if (-not $ffPath) { return '' }
+    try {
+        $dir = Split-Path -Parent $ffPath
+        if ($dir) { return (Join-Path $dir 'ffprobe.exe') }
+    } catch { }
+    return ''
+}
+function Test-FFBinary([string]$exePath) {
+    if (-not $exePath -or -not (Test-Path -LiteralPath $exePath)) { return $false }
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $null = & $exePath -hide_banner -version 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch { return $false } finally { $ErrorActionPreference = $old }
+}
+function Get-FFmpegVersionInfo([string]$ffPath) {
+    $res = @{ Ok = $false; Raw = ''; Short = ''; Major = -1; Minor = -1; IsGit = $false }
+    if (-not $ffPath -or -not (Test-Path -LiteralPath $ffPath)) { return $res }
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $lines = @(& $ffPath -hide_banner -version 2>$null)
+        if ($LASTEXITCODE -ne 0 -or -not $lines.Count) { return $res }
+        $first = ([string]$lines[0]).Trim()
+        if ($first -match '(?i)^ffmpeg\s+version\s+(\S+)') {
+            $raw = $Matches[1]
+            $res.Ok = $true
+            $res.Raw = $raw
+            if ($raw -match '(?i)^n?(\d+)\.(\d+)') {
+                $res.Major = [int]$Matches[1]
+                $res.Minor = [int]$Matches[2]
+                $res.Short = "$($res.Major).$($res.Minor)"
+            } else {
+                $res.Short = $raw
+                if ($raw -match '(?i)^N-\d+|git') { $res.IsGit = $true }
+            }
+        }
+    } catch { } finally { $ErrorActionPreference = $old }
+    return $res
+}
+
 $Script:FfFrom = ''
+$Script:FFprobe = ''
+$Script:FFmpegOk = $false
+$Script:FFprobeOk = $false
+$Script:FFmpegMissing = $null
+$Script:FFmpegVersionWarn = ''
+$Script:FfVersionText = '未知'
+$Script:FfVersionInfo = $null
+$partialFf = ''; $partialFrom = ''
+
 foreach ($c in @((Join-Path $Script:Base 'ffmpeg.exe'),
                  (Join-Path $Script:Base 'ffmpeg\bin\ffmpeg.exe'),
                  (Join-Path $Script:Base 'bin\ffmpeg.exe'),
                  (Join-Path $Script:Base 'tools\ffmpeg\bin\ffmpeg.exe'))) {
-    if (Test-Path -LiteralPath $c) { $FFmpeg = $c; $Script:FfFrom = '程序目录'; break }
+    if (Test-Path -LiteralPath $c) {
+        $fpCand = Get-FFprobePath $c
+        if (Test-FFBinary $fpCand) {
+            $FFmpeg = $c; $Script:FFprobe = $fpCand; $Script:FFprobeOk = $true; $Script:FfFrom = '程序目录'; break
+        } elseif (-not $partialFf) {
+            $partialFf = $c; $partialFrom = '程序目录'
+        }
+    }
 }
-if (-not $Script:FfFrom) {
-    if ($FFmpeg -and (Test-Path -LiteralPath $FFmpeg)) { $Script:FfFrom = '指定路径' }
-    else {
+if (-not $Script:FfFrom -and -not $partialFf) {
+    if ($FFmpeg -and (Test-Path -LiteralPath $FFmpeg)) {
+        $fpCand = Get-FFprobePath $FFmpeg
+        if (Test-FFBinary $fpCand) {
+            $Script:FFprobe = $fpCand; $Script:FFprobeOk = $true; $Script:FfFrom = '指定路径'
+        } else {
+            $partialFf = $FFmpeg; $partialFrom = '指定路径'
+        }
+    } else {
         $gff = Get-Command ffmpeg.exe -ErrorAction SilentlyContinue
-        if ($gff) { $FFmpeg = $gff.Source; $Script:FfFrom = 'PATH' }
+        if ($gff) {
+            $fpCand = Get-FFprobePath $gff.Source
+            if (Test-FFBinary $fpCand) {
+                $FFmpeg = $gff.Source; $Script:FFprobe = $fpCand; $Script:FFprobeOk = $true; $Script:FfFrom = 'PATH'
+            } else {
+                $partialFf = $gff.Source; $partialFrom = 'PATH'
+            }
+        }
     }
 }
 
 # =====================================================================
-#  ffmpeg 自动获取 (轻量版: 找不到 ffmpeg 时自动下载解压到程序目录 ffmpeg\bin)
+#  ffmpeg 8.0 自动获取 (锁定 8.0 GPL full 发行包, 同时补齐 ffmpeg.exe + ffprobe.exe)
 # =====================================================================
 $Script:AutoFFmpegUrls = @(
-    'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip',
-    'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z',
-    'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-win64-gpl-8.0.zip'
+    'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-win64-gpl-8.0.zip',
+    'https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.0.1-full_build.7z',
+    'https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.0-full_build.7z'
 )
 # 可用环境变量 AUTO_FFMPEG_URL 覆盖下载源 (分号分隔多个 URL; 供测试/内网镜像使用)
 if ($env:AUTO_FFMPEG_URL) { $Script:AutoFFmpegUrls = @($env:AUTO_FFMPEG_URL -split ';' | Where-Object { $_ }) }
-$Script:FFmpegMissing = $null
 
-function Test-ConfirmAutoDownload {
-    # CLI 模式直接下载; GUI 模式弹确认框
+function Test-ConfirmAutoDownload([string]$MissingProbeFor = '') {
+    # CLI 模式直接下载 (缺少 ffprobe 时的 CLI 场景在调用侧快速报错, 不走到这里); GUI 模式弹确认框
     if ($Script:SoloMode) { return $true }
     try { Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue } catch { return $true }
+    $prompt = if ($MissingProbeFor) {
+        "检测到 ffmpeg.exe，但同目录缺少可执行的 ffprobe.exe：`n$MissingProbeFor`n`n缺少 ffprobe.exe 会导致像素格式校验与素材生成全部失败（误判为不支持）。`n是否自动下载完整的 FFmpeg 8.0 发行包（含 ffmpeg.exe + ffprobe.exe，约 100-180 MB）到程序目录 ffmpeg\bin？"
+    } else {
+        "未检测到 FFmpeg 8.0。`n`n是否自动下载 FFmpeg 8.0 完整发行包（含 ffmpeg.exe + ffprobe.exe，约 100-180 MB，视网络情况可能需要几分钟）并解压到程序目录 ffmpeg\bin？`n`n下载失败时可手动下载 FFmpeg 8.0（请勿使用 9.x），将 ffmpeg.exe 与 ffprobe.exe 一并放入程序目录 ffmpeg\bin。"
+    }
     $r = [System.Windows.Forms.MessageBox]::Show(
-        "未检测到 ffmpeg。`n`n是否自动下载 ffmpeg (约 90-200 MB, 视网络情况可能需要几分钟) 并解压到程序目录?`n`n下载失败时可到官网 https://www.gyan.dev/ffmpeg/builds/ 手动下载, 放入程序目录 ffmpeg\bin 文件夹即可。",
+        $prompt,
         '硬件保护协会编解码测试', [System.Windows.Forms.MessageBoxButtons]::YesNo,
         [System.Windows.Forms.MessageBoxIcon]::Question)
     return ($r -eq 'Yes')
 }
 
-function Invoke-AutoFFmpegDownload {
-    # 已有缓存: 验证可用直接返回
-    $cached = Join-Path $Script:Base 'ffmpeg\bin\ffmpeg.exe'
-    if (Test-Path -LiteralPath $cached) {
-        try { & $cached -hide_banner -version 2>$null | Out-Null; if ($LASTEXITCODE -eq 0) { return $cached } } catch { }
-        Remove-Item -LiteralPath $cached -Force -ErrorAction SilentlyContinue
+function Invoke-AutoFFmpegDownload([string]$MissingProbeFor = '') {
+    # 已有缓存: 必须同时验证 ffmpeg.exe 与 ffprobe.exe 都可执行才复用
+    $cachedFf = Join-Path $Script:Base 'ffmpeg\bin\ffmpeg.exe'
+    $cachedFp = Join-Path $Script:Base 'ffmpeg\bin\ffprobe.exe'
+    if ((Test-FFBinary $cachedFf) -and (Test-FFBinary $cachedFp)) {
+        return $cachedFf
     }
-    if (-not (Test-ConfirmAutoDownload)) { $Script:FFmpegMissing = '已取消自动下载 ffmpeg'; return $null }
+    if (-not (Test-ConfirmAutoDownload $MissingProbeFor)) {
+        $Script:FFmpegMissing = if ($MissingProbeFor) {
+            "检测到 ffmpeg.exe ($MissingProbeFor)，但同目录缺少可执行的 ffprobe.exe（已取消自动补齐）。请将配套的 ffprobe.exe 放入同一目录，或将完整 FFmpeg 8.0 放入程序目录 ffmpeg\bin。"
+        } else {
+            '已取消自动下载 FFmpeg 8.0（程序目录须同时包含 ffmpeg.exe 与 ffprobe.exe）'
+        }
+        return $null
+    }
     $dlRoot = Join-Path $env:TEMP 'gpu-codec-compare'
     $dlFile = Join-Path $dlRoot 'ffmpeg-auto-dl.bin'
     New-Item -ItemType Directory -Force -Path $dlRoot | Out-Null
@@ -99,7 +183,7 @@ function Invoke-AutoFFmpegDownload {
             if ((Get-Item -LiteralPath $dlFile).Length -gt 10MB) { $got = $true; break }
         } catch { }
     }
-    if (-not $got) { $Script:FFmpegMissing = '自动下载失败: 所有下载源均不可用 (可到 https://www.gyan.dev/ffmpeg/builds/ 手动下载后放入程序目录 ffmpeg\bin)'; return $null }
+    if (-not $got) { $Script:FFmpegMissing = '自动下载 FFmpeg 8.0 失败: 所有下载源均不可用 (请手动下载 FFmpeg 8.0 完整包，将 ffmpeg.exe 与 ffprobe.exe 放入程序目录 ffmpeg\bin)'; return $null }
     # 识别格式: PK = zip (Expand-Archive); 7z 魔数 37 7A BC (用 Win10+ 自带 tar.exe 解)
     $isZip = $false; $is7z = $false
     try {
@@ -117,28 +201,79 @@ function Invoke-AutoFFmpegDownload {
         $zipPath = Join-Path $dlRoot 'ffmpeg-auto-dl.zip'
         try { Copy-Item -LiteralPath $dlFile -Destination $zipPath -Force } catch { }
         try { Expand-Archive -Path $zipPath -DestinationPath $dest -Force; $ok = $true } catch { $ok = $false }
+        Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
     } elseif ($is7z) {
         try { & tar.exe -xf $dlFile -C $dest 2>$null; if ($LASTEXITCODE -eq 0) { $ok = $true } } catch { $ok = $false }
     }
-    if (-not $ok) { $Script:FFmpegMissing = '自动下载完成但解压失败 (请手动解压 ffmpeg 后放入程序目录 ffmpeg\bin)'; return $null }
-    # 定位 ffmpeg.exe (解压包通常 1-2 层目录), 统一挪到 ffmpeg\bin\
+    Remove-Item -LiteralPath $dlFile -Force -ErrorAction SilentlyContinue
+    if (-not $ok) { $Script:FFmpegMissing = '自动下载完成但解压失败 (请手动解压 FFmpeg 8.0 并将 ffmpeg.exe 与 ffprobe.exe 放入程序目录 ffmpeg\bin)'; return $null }
+    # 定位 ffmpeg.exe 与 ffprobe.exe (解压包通常 1-2 层目录), 统一挪到 ffmpeg\bin\
     $found = Get-ChildItem -Path $dest -Recurse -Filter 'ffmpeg.exe' -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ffplay' } | Select-Object -First 1
     if (-not $found) { $Script:FFmpegMissing = '自动下载的包内未找到 ffmpeg.exe (请手动放入程序目录 ffmpeg\bin)'; return $null }
-    New-Item -ItemType Directory -Force -Path (Join-Path $dest 'bin') | Out-Null
-    if ($found.DirectoryName -ne (Join-Path $dest 'bin')) {
+    $binDir = Join-Path $dest 'bin'
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    if ($found.DirectoryName -ne $binDir) {
         $fp = Get-ChildItem -Path $found.DirectoryName -Filter 'ffprobe.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($fp) { try { Move-Item -LiteralPath $fp.FullName -Destination (Join-Path $dest 'bin\ffprobe.exe') -Force } catch { } }
-        try { Move-Item -LiteralPath $found.FullName -Destination (Join-Path $dest 'bin\ffmpeg.exe') -Force } catch { $Script:FFmpegMissing = '自动下载完成但移动 ffmpeg.exe 失败'; return $null }
+        if (-not $fp) { $fp = Get-ChildItem -Path $dest -Recurse -Filter 'ffprobe.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1 }
+        if ($fp) { try { Move-Item -LiteralPath $fp.FullName -Destination (Join-Path $binDir 'ffprobe.exe') -Force } catch { } }
+        try { Move-Item -LiteralPath $found.FullName -Destination (Join-Path $binDir 'ffmpeg.exe') -Force } catch { $Script:FFmpegMissing = '自动下载完成但移动 ffmpeg.exe 失败'; return $null }
     }
-    $exePath = Join-Path $dest 'bin\ffmpeg.exe'
-    try { & $exePath -hide_banner -version 2>$null | Out-Null; if ($LASTEXITCODE -ne 0) { $Script:FFmpegMissing = '自动下载的 ffmpeg 无法运行 (版本校验失败)'; return $null } } catch { $Script:FFmpegMissing = '自动下载的 ffmpeg 无法运行'; return $null }
+    $exePath = Join-Path $binDir 'ffmpeg.exe'
+    $probePath = Join-Path $binDir 'ffprobe.exe'
+    if (-not (Test-FFBinary $exePath)) { $Script:FFmpegMissing = '自动下载的 ffmpeg.exe 无法运行 (版本校验失败)'; return $null }
+    if (-not (Test-FFBinary $probePath)) { $Script:FFmpegMissing = '自动下载的包内缺少可执行的 ffprobe.exe (请手动下载 FFmpeg 8.0 完整包放入程序目录 ffmpeg\bin)'; return $null }
     return $exePath
 }
 
-# 找不到 ffmpeg 时自动下载
+# 缺失 ffmpeg.exe 或同目录缺失可执行 ffprobe.exe 时的自动补齐 / 显式拦截
 if (-not $Script:FfFrom) {
-    $Script:AutoDl = Invoke-AutoFFmpegDownload
-    if ($Script:AutoDl) { $FFmpeg = $Script:AutoDl; $Script:FfFrom = '自动下载' }
+    if ($partialFf) {
+        $FFmpeg = $partialFf
+        $Script:FfFrom = $partialFrom
+        $Script:FFprobe = Get-FFprobePath $partialFf
+        $Script:FFprobeOk = $false
+        if (-not $Script:SoloMode -and -not $PowerProbe -and -not $LayoutCheck) {
+            $Script:AutoDl = Invoke-AutoFFmpegDownload -MissingProbeFor $partialFf
+            if ($Script:AutoDl) {
+                $FFmpeg = $Script:AutoDl
+                $Script:FFprobe = Get-FFprobePath $FFmpeg
+                $Script:FFprobeOk = $true
+                $Script:FfFrom = '自动下载 (补齐 ffprobe)'
+                $Script:FFmpegMissing = $null
+            }
+        } else {
+            $Script:FFmpegMissing = "检测到 ffmpeg.exe ($partialFf)，但同目录缺少可执行的 ffprobe.exe（$($Script:FFprobe)）。缺少 ffprobe.exe 会导致编码像素校验与素材生成全部失败，请将同版本 ffprobe.exe 放入同一目录或使用完整的 FFmpeg 8.0 发行包。"
+        }
+    } elseif (-not $PowerProbe -and -not $LayoutCheck) {
+        $Script:AutoDl = Invoke-AutoFFmpegDownload
+        if ($Script:AutoDl) {
+            $FFmpeg = $Script:AutoDl
+            $Script:FFprobe = Get-FFprobePath $FFmpeg
+            $Script:FFprobeOk = $true
+            $Script:FfFrom = '自动下载'
+        }
+    }
+}
+
+# 启动时校验 FFmpeg 可执行性与主版本号 (锁定 8.0 兼容性检查, 检测到 9.x 明确告警)
+if ($FFmpeg -and (Test-Path -LiteralPath $FFmpeg)) {
+    $Script:FfVersionInfo = Get-FFmpegVersionInfo $FFmpeg
+    if ($Script:FfVersionInfo.Ok) {
+        $Script:FFmpegOk = $true
+        $Script:FfVersionText = $Script:FfVersionInfo.Raw
+        if ($Script:FfVersionInfo.Major -ge 9) {
+            $Script:FFmpegVersionWarn = "检测到当前 FFmpeg 版本为 $($Script:FfVersionInfo.Short)（$($Script:FfVersionInfo.Raw)，来源: $($Script:FfFrom)），本工具要求 FFmpeg 8.0。FFmpeg 9.x 需要更高版本显卡驱动，在旧版 NVIDIA 驱动等环境下会导致 NVENC/NVDEC 全部误判为『不支持』！建议将 FFmpeg 8.0 完整包（ffmpeg.exe 与 ffprobe.exe）放入程序目录 ffmpeg\bin。"
+        } elseif ($Script:FfVersionInfo.IsGit) {
+            $Script:FFmpegVersionWarn = "检测到当前 FFmpeg 为 Git 开发版（$($Script:FfVersionInfo.Raw)，来源: $($Script:FfFrom)），并非固定 8.0 发行版，在旧版驱动上可能存在编解码接口兼容风险。建议改用 FFmpeg 8.0 发行版。"
+        } elseif ($Script:FfVersionInfo.Major -gt 0 -and $Script:FfVersionInfo.Major -lt 8) {
+            $Script:FFmpegVersionWarn = "检测到当前 FFmpeg 版本为 $($Script:FfVersionInfo.Short)（低于推荐的 8.0），部分硬件编解码器与参数（如 AMF/AV1/VVC）可能异常，建议升级至 FFmpeg 8.0。"
+        }
+    } else {
+        $Script:FFmpegOk = $false
+        if (-not $Script:FFmpegMissing) {
+            $Script:FFmpegMissing = "检测到 ffmpeg.exe ($FFmpeg)，但无法正常执行 -version 校验，请检查文件完整性或替换为 FFmpeg 8.0 64 位完整包。"
+        }
+    }
 }
 
 # =====================================================================
@@ -250,6 +385,38 @@ function Get-RegVram([string]$pnp) {
     } catch { }
     return $null
 }
+# 加载内置功耗与 DXGI/D3DKMT 模块: 若缺少 GpuPowerReader.dll 但同目录存在 GpuPowerReader.cs, 自动编译并加载
+$Script:PowerAutoBuilt = $false
+$Script:PowerAutoBuildNote = ''
+function Initialize-GpuPowerReaderType {
+    if ('GpuCodecCompare.Power.Reader' -as [type]) { return $true }
+    $dllPath = Join-Path $Script:Base 'GpuPowerReader.dll'
+    $csPath  = Join-Path $Script:Base 'GpuPowerReader.cs'
+    if (Test-Path -LiteralPath $dllPath) {
+        Add-Type -Path $dllPath -ErrorAction Stop
+        return [bool]('GpuCodecCompare.Power.Reader' -as [type])
+    }
+    if (Test-Path -LiteralPath $csPath) {
+        $builtToDisk = $false
+        try {
+            Add-Type -Path $csPath -OutputAssembly $dllPath -ErrorAction Stop
+            if (Test-Path -LiteralPath $dllPath) {
+                Add-Type -Path $dllPath -ErrorAction Stop
+                $builtToDisk = $true
+            }
+        } catch {
+            try { Remove-Item -LiteralPath $dllPath -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        if (-not ('GpuCodecCompare.Power.Reader' -as [type])) {
+            Add-Type -Path $csPath -ErrorAction Stop
+        }
+        $Script:PowerAutoBuilt = $true
+        $Script:PowerAutoBuildNote = if ($builtToDisk) { "已从 GpuPowerReader.cs 自动编译并加载 GpuPowerReader.dll" } else { "已从 GpuPowerReader.cs 内存动态编译加载（目录只读）" }
+        return [bool]('GpuCodecCompare.Power.Reader' -as [type])
+    }
+    throw "未找到 $dllPath（且同目录缺少 GpuPowerReader.cs 无法自动编译）"
+}
+
 # 枚举在位的显示适配器。PnP 能列出驱动没起来的卡, WMI 只列驱动正常的; 两边并起来按名字去重。
 # PnP Status 不是 OK 的 = 换卡后残留的幽灵设备 (未在位), 不计入测试对象, 只在自检里提示。
 function Get-GpuAdapters {
@@ -293,10 +460,7 @@ function Get-GpuAdapters {
     }
     # DXGI + D3DKMT 底层适配器枚举兜底与精确补全: 即使精简版系统禁用/损坏 WMI/CIM 服务, 仍能 100% 识别显卡及精确 PCI/DXGI 索引
     try {
-        $dllPath = Join-Path $Script:Base 'GpuPowerReader.dll'
-        if (-not ('GpuCodecCompare.Power.Reader' -as [type]) -and (Test-Path -LiteralPath $dllPath)) {
-            Add-Type -Path $dllPath -ErrorAction SilentlyContinue
-        }
+        [void](Initialize-GpuPowerReaderType)
         if ('GpuCodecCompare.Power.Reader' -as [type]) {
             foreach ($dx in @([GpuCodecCompare.Power.Reader]::ListDxgiAdapters())) {
                 if (-not $dx -or -not $dx.Name) { continue }
@@ -761,14 +925,23 @@ function Get-Official([string]$Target,[string]$Kind,[string]$CodecKey,[string]$P
     if ($m -and $m.ContainsKey($PixKey)) { return $m[$PixKey] }
     return '未列出'
 }
-function Get-FilePixFmt([string]$path) {
-    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $null }
-    $ffp = Join-Path (Split-Path $Script:FF -Parent) 'ffprobe.exe'
-    if (-not (Test-Path -LiteralPath $ffp)) { return $null }
+function Get-FileVideoInfo([string]$path) {
+    $res = @{ PixFmt = $null; Width = 0; Height = 0 }
+    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $res }
+    $ffp = Get-FFprobePath $Script:FF
+    if (-not $ffp -or -not (Test-Path -LiteralPath $ffp)) { return $res }
     try {
-        $o = & $ffp -v error -select_streams v:0 -show_entries stream=pix_fmt -of default=nw=1:nk=1 $path 2>$null
-        return ([string]($o | Select-Object -First 1)).Trim()
-    } catch { return $null }
+        $o = @(& $ffp -v error -select_streams v:0 -show_entries stream=pix_fmt,width,height -of default=nw=1 $path 2>$null)
+        foreach ($ln in $o) {
+            if ($ln -match '^pix_fmt=(.+)$') { $res.PixFmt = $Matches[1].Trim() }
+            elseif ($ln -match '^width=(\d+)$') { $res.Width = [int]$Matches[1] }
+            elseif ($ln -match '^height=(\d+)$') { $res.Height = [int]$Matches[1] }
+        }
+    } catch { }
+    return $res
+}
+function Get-FilePixFmt([string]$path) {
+    return (Get-FileVideoInfo $path).PixFmt
 }
 
 $Script:Runs = @()
@@ -784,8 +957,19 @@ function ArgStr($arr) { return (($arr | ForEach-Object { Q $_ }) -join ' ') }
 function Test-FFmpeg {
     $f = $Script:FF
     if (-not $f) { $f = $FFmpeg }
-    if (-not $f) { return $false }
-    return (Test-Path -LiteralPath $f)
+    if (-not $f -or -not (Test-Path -LiteralPath $f)) { return $false }
+    if (-not $Script:FFmpegOk) {
+        if (-not (Test-FFBinary $f)) { return $false }
+        $Script:FFmpegOk = $true
+    }
+    $fp = Get-FFprobePath $f
+    if (-not $fp -or -not (Test-Path -LiteralPath $fp)) { return $false }
+    if (-not $Script:FFprobeOk) {
+        if (-not (Test-FFBinary $fp)) { return $false }
+        $Script:FFprobe = $fp
+        $Script:FFprobeOk = $true
+    }
+    return $true
 }
 
 # ---------------- 内置显卡驱动功耗读取 ----------------
@@ -794,11 +978,10 @@ $Script:PowerLoadError = ''
 $Script:PowerPci = @{}
 $Script:PowerSources = @{}
 $Script:PowerReasons = @{}
+$Script:PowerDisabled = @{}
 $Script:IdleWatts = $null
 try {
-    if (-not ('GpuCodecCompare.Power.Reader' -as [type])) {
-        Add-Type -Path (Join-Path $Script:Base 'GpuPowerReader.dll') -ErrorAction Stop
-    }
+    [void](Initialize-GpuPowerReaderType)
     $Script:PowerReader = New-Object GpuCodecCompare.Power.Reader
     foreach ($tg in $Script:GpuList) {
         try {
@@ -836,16 +1019,18 @@ function Set-LiveMonitorPaused([bool]$Paused) {
 function Measure-TargetIdlePower([string]$Key) {
     $Script:IdleWatts = $null
     if (-not $Key -or (Get-TargetVendor $Key) -eq 'sw' -or -not $Script:PowerReader) { return $null }
+    if ($Script:PowerDisabled.ContainsKey($Key)) { return $null }
     # 须在预筛/多路素材预生成之前(系统静置态)采样, 取 5 次稳态读数的中位数以剔除后台偶发尖峰
     Reset-PowerSamples
     [void](Get-TargetPower -Key $Key)
+    if ($Script:PowerDisabled.ContainsKey($Key)) { return $null }
     $vals = @()
     for ($i = 0; $i -lt 5; $i++) {
-        if ($Script:StopGen) { return $null }
+        if ($Script:StopGen -or $Script:PowerDisabled.ContainsKey($Key)) { return $null }
         [System.Windows.Forms.Application]::DoEvents()
         Start-Sleep -Milliseconds 400
         $w = Get-TargetPower -Key $Key
-        if ($null -ne $w -and $w -gt 0.2) { $vals += [double]$w }
+        if ($null -ne $w -and $w -ge 0.0) { $vals += [double]$w }
     }
     if ($vals.Count -gt 0) {
         $sorted = @($vals | Sort-Object)
@@ -858,12 +1043,18 @@ function Get-TargetPower {
     param([string]$Key, [int]$NvIndex = -1)
     $vendor = Get-TargetVendor $Key
     if ($vendor -eq 'sw') { return $null }
+    if ($Script:PowerDisabled.ContainsKey($Key)) {
+        $Script:PowerReasons[$Key] = [string]$Script:PowerDisabled[$Key]
+        return $null
+    }
     if (-not $Script:PowerReader) { $Script:PowerReasons[$Key] = $Script:PowerLoadError; return $null }
     $pci = Get-TargetPciInfo $Key
     $reading = $Script:PowerReader.Read($vendor, $pci.Pnp, $pci.Bus, $pci.Slot, $pci.Function)
     $Script:PowerReasons[$Key] = [string]$reading.Reason
     if (-not $reading.Available) {
         if ($reading.Reason -like '*独立 SoC 模块*') {
+            # 一旦确认为独立 SoC 媒体模块，整轮测试永久锁定该卡功耗不可用，杜绝逐格横跳与中途清空基线
+            $Script:PowerDisabled[$Key] = [string]$reading.Reason
             [void]$Script:PowerSources.Remove($Key)
             $Script:IdleWatts = $null
         }
@@ -910,6 +1101,8 @@ if ($PowerProbe) {
 $Script:BenchMode       = 'gpu'      # 'gpu' = 纯显卡性能 | 'platform' = 平台综合性能
 $Script:BenchSpeed      = 'std'      # 'quick' = 快速体检 | 'std' = 2秒标准 | 'prec' = 5秒精准
 $Script:UniformBitrate  = $false     # $true = 跨厂商固定码率对齐 (1080p 15M / 4K 50M / 8K 120M)
+$Script:EncProbeFrames  = 24         # 编码校验探针帧数 (覆盖完整 GOP 内 P/B 帧与码控稳态)
+$Script:EncMinPsnrDb    = 24.0       # 编码客观画质 PSNR 最低合格阈值 (低于此值或校验失败判异常/不支持)
 $Script:SamplesDir      = Join-Path $Script:Base "samples"
 
 function Get-CpuModelName {
@@ -940,16 +1133,35 @@ function Get-BenchSpeedLabel {
     }
 }
 function Get-SourceFrames([int]$W, [int]$H) {
-    # 种子编码帧数: 1080p=30帧(1.0s), 4K=24帧(0.8s), 8K=15帧(0.5s), 随后零重编码扩展为 600/360/180 帧连续流单文件
-    if ($W -gt 3840 -or $H -gt 2160) { return 15 }
-    if ($W -gt 1920 -or $H -gt 1080) { return 24 }
-    return 30
+    # 种子编码帧数: 1080p/4K=60帧(2.0s), 8K=45帧(1.5s), 兼顾单遍码控收敛与真实 GOP 间距, 随后零重编码扩展为 600/360/180 帧连续流单文件
+    if ($W -gt 3840 -or $H -gt 2160) { return 45 }
+    if ($W -gt 1920 -or $H -gt 1080) { return 60 }
+    return 60
 }
 function Get-SourceBitrateSpec([int]$W, [int]$H) {
-    if ($W -gt 3840 -or $H -gt 2160) { return @{ Br='120M'; Max='160M'; Buf='240M'; TargetFrames=180 } }
-    if ($W -gt 1920 -or $H -gt 1080) { return @{ Br='50M';  Max='70M';  Buf='100M'; TargetFrames=360 } }
-    if ($W -le 640  -and $H -le 384) { return @{ Br='6M';   Max='9M';   Buf='18M';  TargetFrames=0   } }
-    return @{ Br='15M'; Max='22M'; Buf='30M'; TargetFrames=600 }
+    if ($W -gt 3840 -or $H -gt 2160) { return @{ TargetMbps=120.0; Br='120M'; Max='160M'; Buf='240M'; TargetFrames=180 } }
+    if ($W -gt 1920 -or $H -gt 1080) { return @{ TargetMbps=50.0;  Br='50M';  Max='68M';  Buf='100M'; TargetFrames=360 } }
+    if ($W -le 640  -and $H -le 384) { return @{ TargetMbps=6.0;   Br='6M';   Max='9M';   Buf='18M';  TargetFrames=0   } }
+    return @{ TargetMbps=15.0; Br='15M'; Max='22M'; Buf='30M'; TargetFrames=600 }
+}
+function Get-SourceEncPlan([string]$Codec, [string]$PixKey, [double]$ReqMbps) {
+    $brK = [int][math]::Max(500, [math]::Round($ReqMbps * 1000.0))
+    $mxK = [int][math]::Round($brK * 1.35)
+    $bfK = [int][math]::Round($brK * 2.0)
+    $aomMxK = [int][math]::Round($brK * 1.20)
+    switch ($Codec) {
+        'h264' { return @{ Enc='libx264';    Extra=@('-preset','superfast','-b:v',"${brK}k",'-maxrate',"${mxK}k",'-bufsize',"${bfK}k"); Alt=''; AltExtra=@() } }
+        'hevc' { return @{ Enc='libx265';    Extra=@('-preset','ultrafast','-b:v',"${brK}k",'-maxrate',"${mxK}k",'-bufsize',"${bfK}k"); Alt=''; AltExtra=@() } }
+        'vp9'  { return @{ Enc='libvpx-vp9'; Extra=@('-deadline','realtime','-cpu-used','8','-row-mt','1','-tile-columns','2','-b:v',"${brK}k",'-maxrate',"${mxK}k",'-bufsize',"${bfK}k"); Alt=''; AltExtra=@() } }
+        'av1'  {
+            $svtArgs = @('-preset','12','-rc','1','-b:v',"${brK}k",'-svtav1-params','tile-columns=1:tile-rows=1')
+            $aomArgs = @('-usage','realtime','-cpu-used','8','-row-mt','1','-tiles','2x2','-b:v',"${brK}k",'-maxrate',"${aomMxK}k",'-bufsize',"${brK}k")
+            if ($PixKey -notin @('420-8','420-10')) { return @{ Enc='libaom-av1'; Extra=$aomArgs; Alt=''; AltExtra=@() } }
+            return @{ Enc='libsvtav1'; Extra=$svtArgs; Alt='libaom-av1'; AltExtra=$aomArgs }
+        }
+    }
+    $g = $SrcGen[$Codec]
+    return @{ Enc=[string]$g.Enc; Extra=@($g.Extra); Alt=[string]$g.Alt; AltExtra=@($g.AltExtra) }
 }
 function Get-SourceTotalFrames([int]$W, [int]$H, [int]$SeedFrames = 0) {
     if ($SeedFrames -le 0) { $SeedFrames = Get-SourceFrames $W $H }
@@ -969,66 +1181,90 @@ function New-Source {
     $g = $SrcGen[$Codec]
     $pix = Get-PixFmt $PixKey
     if (-not $pix) { $pix = 'yuv420p'; $PixKey = '420-8' }
-    if ($g.URL -and $PixKey -ne '420-8') {
-        throw "该格式只有现成的 4:2:0 8-bit 样本, 无法测 $(Get-ComboName $PixKey)"
+    if ($g.URL) {
+        if ($PixKey -ne '420-8') {
+            throw "无法测试 (素材位深/色度不匹配): 该格式仅有外部固定 4:2:0 8-bit 样本，无法测 $(Get-ComboName $PixKey)"
+        }
+        # 外部固定分辨率样本 (如 VC-1): 使用独立真实缓存名, 禁止按请求分辨率伪装重命名
+        $extFname = "src_ext_${Codec}.$($g.Ext)"
+        $extFile = ''
+        if (Test-Path -LiteralPath $Script:SamplesDir -PathType Container) {
+            $sharedExt = Join-Path $Script:SamplesDir $extFname
+            if ((Test-Path -LiteralPath $sharedExt) -and ((Get-Item -LiteralPath $sharedExt).Length -gt 100KB)) {
+                $extFile = $sharedExt
+            }
+        }
+        if (-not $extFile) {
+            $extFile = Join-Path $SrcDir $extFname
+            $needDl = $true
+            if ((Test-Path -LiteralPath $extFile) -and ((Get-Item -LiteralPath $extFile).Length -gt 100KB)) {
+                $viCached = Get-FileVideoInfo $extFile
+                if ($viCached.PixFmt -and $viCached.Width -gt 0 -and $viCached.Height -gt 0) { $needDl = $false }
+            }
+            if ($needDl) {
+                Remove-Item -LiteralPath $extFile -ErrorAction SilentlyContinue
+                try { & curl.exe -L --retry 3 -s -o $extFile $g.URL 2>$null } catch { }
+                $okDl = $false
+                if (Test-Path -LiteralPath $extFile) {
+                    if ((Get-Item -LiteralPath $extFile).Length -gt 100KB) {
+                        $b0 = -1
+                        try {
+                            $fs = [System.IO.File]::Open($extFile, 'Open', 'Read', 'ReadWrite')
+                            try { $b0 = $fs.ReadByte() } finally { $fs.Close() }
+                        } catch { }
+                        if ($b0 -ge 0 -and $b0 -ne 0x3C) { $okDl = $true }
+                    }
+                }
+                if (-not $okDl) {
+                    Remove-Item -LiteralPath $extFile -ErrorAction SilentlyContinue
+                    throw "无法测试 (素材缺失): 下载失败或被拦截 $($g.URL)"
+                }
+            }
+        }
+        # 用 ffprobe 核验外部样本真实分辨率与像素格式, 严禁将标清/低分辨率样本挂载到 1080p/4K/8K 矩阵列虚标支持与吞吐率
+        $vi = Get-FileVideoInfo $extFile
+        if (-not $vi.PixFmt -or $vi.Width -le 0 -or $vi.Height -le 0) {
+            if ($extFile.StartsWith($SrcDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Remove-Item -LiteralPath $extFile -ErrorAction SilentlyContinue
+            }
+            throw "无法测试 (素材损坏): 外部样本无法被 ffprobe 解析 ($($g.URL))"
+        }
+        if (-not (Test-PixOk $PixKey $vi.PixFmt)) {
+            throw "无法测试 (素材位深/色度不匹配): 外部固定样本实际为 $($vi.PixFmt)，无法测 $(Get-ComboName $PixKey)"
+        }
+        if (-not $CustomFile -and ($vi.Width -ne $W -or $vi.Height -ne $H)) {
+            throw "无法测试 (素材分辨率不匹配): 外部固定样本实际为 $($vi.Width)x$($vi.Height)，拒绝伪装为 ${W}x${H} 测试 (请用 -SoloW $($vi.Width) -SoloH $($vi.Height) 实测真实分辨率)"
+        }
+        return $extFile
     }
     if ($Frames -le 0) { $Frames = Get-SourceFrames $W $H }
-    $dur = [math]::Round($Frames / [math]::Max(1, $Fps), 3)
     $brSpec = Get-SourceBitrateSpec $W $H
-    $totalFrames = if ($CustomFile -or $g.URL -or $brSpec.TargetFrames -le $Frames) { $Frames } else { [int]([math]::Ceiling($brSpec.TargetFrames / [double]$Frames) * $Frames) }
+    $totalFrames = if ($CustomFile -or $brSpec.TargetFrames -le $Frames) { $Frames } else { [int]([math]::Ceiling($brSpec.TargetFrames / [double]$Frames) * $Frames) }
     $loopCount = [int]([math]::Max(0, ($totalFrames / [math]::Max(1, $Frames)) - 1))
-    $fname = "src_v4_${Codec}_${W}x${H}_${Fps}_${totalFrames}_${PixKey}.$($g.Ext)"
+    $fname = "src_v5_${Codec}_${W}x${H}_${Fps}_${totalFrames}_${PixKey}.$($g.Ext)"
     if (-not $CustomFile -and (Test-Path -LiteralPath $Script:SamplesDir -PathType Container)) {
         $shared = Join-Path $Script:SamplesDir $fname
         if ((Test-Path -LiteralPath $shared) -and ((Get-Item -LiteralPath $shared).Length -gt 4096)) {
-            $realShared = Get-FilePixFmt $shared
-            if ($realShared -and (Test-PixOk $PixKey $realShared)) { return $shared }
+            $viShared = Get-FileVideoInfo $shared
+            if ($viShared.PixFmt -and (Test-PixOk $PixKey $viShared.PixFmt) -and $viShared.Width -eq $W -and $viShared.Height -eq $H) { return $shared }
         }
     }
     $file = if ($CustomFile) { $CustomFile } else { Join-Path $SrcDir $fname }
     if ((Test-Path -LiteralPath $file) -and ((Get-Item -LiteralPath $file).Length -gt 4096)) {
-        $real = Get-FilePixFmt $file
-        if ($real -and (Test-PixOk $PixKey $real)) { return $file }
+        $viLocal = Get-FileVideoInfo $file
+        if ($viLocal.PixFmt -and (Test-PixOk $PixKey $viLocal.PixFmt) -and $viLocal.Width -eq $W -and $viLocal.Height -eq $H) { return $file }
         Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
-    }
-    if ($g.URL) {
-        Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
-        try { & curl.exe -L --retry 3 -s -o $file $g.URL 2>$null } catch { }
-        $okDl = $false
-        if (Test-Path -LiteralPath $file) {
-            if ((Get-Item -LiteralPath $file).Length -gt 100KB) {
-                $b0 = -1
-                try {
-                    $fs = [System.IO.File]::Open($file, 'Open', 'Read', 'ReadWrite')
-                    try { $b0 = $fs.ReadByte() } finally { $fs.Close() }
-                } catch { }
-                if ($b0 -ge 0 -and $b0 -ne 0x3C) { $okDl = $true }
-            }
-        }
-        if (-not $okDl) {
-            Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
-            throw "无法测试 (素材缺失): 下载失败或被拦截 $($g.URL)"
-        }
-        return $file
     }
     $mux = if ($g.Ext -eq 'webm') { 'webm' } else { 'matroska' }
-    $br = $brSpec.Br; $mx = $brSpec.Max; $bf = $brSpec.Buf
-    $enc = $g.Enc; $extra = @($g.Extra); $altEnc = $g.Alt; $altExtra = @($g.AltExtra)
-    switch ($Codec) {
-        'h264' { $enc = 'libx264';    $extra = @('-preset','superfast','-b:v',$br,'-maxrate',$mx,'-bufsize',$bf) }
-        'hevc' { $enc = 'libx265';    $extra = @('-preset','ultrafast','-b:v',$br,'-maxrate',$mx,'-bufsize',$bf) }
-        'vp9'  { $enc = 'libvpx-vp9'; $extra = @('-deadline','realtime','-cpu-used','8','-row-mt','1','-tile-columns','2','-b:v',$br,'-maxrate',$mx,'-bufsize',$bf) }
-        'av1'  {
-            $svtArgs = @('-preset','12','-rc','1','-b:v',$br,'-svtav1-params','tile-columns=1:tile-rows=1')
-            $aomArgs = @('-cpu-used','8','-row-mt','1','-tiles','2x2','-b:v',$br,'-maxrate',$mx,'-bufsize',$bf)
-            if ($PixKey -notin @('420-8','420-10')) { $enc = 'libaom-av1'; $extra = $aomArgs; $altEnc = '' }
-            else { $enc = 'libsvtav1'; $extra = $svtArgs; $altEnc = 'libaom-av1'; $altExtra = $aomArgs }
-        }
-    }
+    $reqMbps = [double]$brSpec.TargetMbps
+    $plan = Get-SourceEncPlan $Codec $PixKey $reqMbps
+    $enc = $plan.Enc; $extra = @($plan.Extra); $altEnc = $plan.Alt; $altExtra = @($plan.AltExtra)
     $errf = Join-Path $RunDir "sourcegen.err"
     $seedFile = if ($loopCount -gt 0) { "$file.seed.$PID.$($g.Ext)" } else { $file }
-    # 在 lavfi 内显式指定 format=$pix, 保证真实 10/12-bit 与 4:2:2/4:4:4 信号进入噪点与编码器
-    $lavfi = "testsrc2=s=${W}x${H}:r=${Fps}:d=${dur},format=${pix},noise=alls=6:allf=t:all_seed=42"
+    # 在 lavfi 内显式指定 format=$pix 并用 trim=end_frame 精确限定帧数, 保证真实位深/色度信号进入编码器
+    $lavfi = "testsrc2=s=${W}x${H}:r=${Fps},format=${pix},noise=alls=6:allf=t:all_seed=42,trim=end_frame=${Frames}"
+    $doCalib = (-not $CustomFile -and $Frames -ge 30 -and $Codec -in @('h264','hevc','vp9','av1') -and $brSpec.TargetMbps -gt 0)
+    $seedDurSec = $Frames / [double][math]::Max(1, $Fps)
     for ($try = 0; $try -lt 2; $try++) {
         Remove-Item -LiteralPath $seedFile, $file, $errf -ErrorAction SilentlyContinue
         $a = @('-hide_banner','-y','-nostdin','-nostats','-f','lavfi',
@@ -1040,6 +1276,34 @@ function New-Source {
         $ok = (Test-Path -LiteralPath $seedFile) -and ((Get-Item -LiteralPath $seedFile).Length -gt 2048)
         $real = if ($ok) { Get-FilePixFmt $seedFile } else { $null }
         if ($ok -and (Test-PixOk $PixKey $real)) {
+            # 闭环码率校正: 若首遍种子实测码率偏离目标 > ±15% (如 SVT-AV1 单遍 VBR 过冲), 按比例校正目标码率重编一遍收敛至目标 ±15% 内
+            if ($doCalib) {
+                $actualMbps = (((Get-Item -LiteralPath $seedFile).Length) * 8.0) / $seedDurSec / 1000000.0
+                if ([math]::Abs($actualMbps - $brSpec.TargetMbps) / $brSpec.TargetMbps -gt 0.15) {
+                    $calMbps = [math]::Max($brSpec.TargetMbps * 0.35, [math]::Min($brSpec.TargetMbps * 2.2, $reqMbps * ($brSpec.TargetMbps / [math]::Max(0.5, $actualMbps))))
+                    $calPlan = Get-SourceEncPlan $Codec $PixKey $calMbps
+                    $calExtra = if ($enc -eq $calPlan.Alt -and $calPlan.AltExtra.Count) { @($calPlan.AltExtra) } else { @($calPlan.Extra) }
+                    $calSeed = "$seedFile.cal.$($g.Ext)"
+                    Remove-Item -LiteralPath $calSeed -ErrorAction SilentlyContinue
+                    $aCal = @('-hide_banner','-y','-nostdin','-nostats','-f','lavfi',
+                              '-i',$lavfi,'-frames:v',"$Frames",
+                              '-pix_fmt',$pix,'-g',"$Frames",
+                              '-c:v',$enc) + $calExtra + @('-f',$mux,$calSeed)
+                    $null = Start-Process -FilePath $Script:FF -ArgumentList (ArgStr $aCal) -NoNewWindow -Wait -PassThru `
+                        -RedirectStandardError ($errf + '.cal') -RedirectStandardOutput (Join-Path $RunDir "sourcegen.out")
+                    Remove-Item -LiteralPath ($errf + '.cal') -ErrorAction SilentlyContinue
+                    if ((Test-Path -LiteralPath $calSeed) -and ((Get-Item -LiteralPath $calSeed).Length -gt 2048)) {
+                        $calReal = Get-FilePixFmt $calSeed
+                        if (Test-PixOk $PixKey $calReal) {
+                            Move-Item -LiteralPath $calSeed -Destination $seedFile -Force
+                        } else {
+                            Remove-Item -LiteralPath $calSeed -ErrorAction SilentlyContinue
+                        }
+                    } else {
+                        Remove-Item -LiteralPath $calSeed -ErrorAction SilentlyContinue
+                    }
+                }
+            }
             if ($loopCount -gt 0) {
                 $tmpOut = "$file.tmp.$PID.$($g.Ext)"
                 Remove-Item -LiteralPath $tmpOut -ErrorAction SilentlyContinue
@@ -1189,7 +1453,7 @@ function Get-EncodeArgs {
     $e = $EncMap[$Codec]
     $vend = Get-TargetVendor $Target
     $enc = Get-EncoderName $Target $Codec $PixKey
-    if (-not $enc) { return @{ Args=$null; Out=$null; ProbeArgs=$null; ProbeOut=$null; SeedFrames=0; FeedLabel='' } }
+    if (-not $enc) { return @{ Args=$null; Out=$null; ProbeArgs=$null; ProbeOut=$null; ProbeFrames=0; ProbeLavfi=''; SeedFrames=0; FeedLabel='' } }
     $pix = Get-PixFmt $PixKey
     $probeExt = if ($Codec -in @('vp8','vp9')) { 'webm' } else { 'mkv' }
     $probeMux = if ($Codec -in @('vp8','vp9')) { 'webm' } else { 'matroska' }
@@ -1259,11 +1523,12 @@ function Get-EncodeArgs {
         }
     }
 
-    # 8 帧能力校验探针: 原生全分辨率 + 真位深/色度 + 标准动态噪点, 不使用循环缓冲以降低探针耗时与内存峰值
-    $probeDur = [math]::Round(8.0 / [math]::Max(1, $Fps), 3)
-    $probeLavfi = "testsrc2=s=${W}x${H}:r=${Fps}:d=${probeDur},format=${pix},noise=alls=6:allf=t:all_seed=42"
+    # 24 帧能力与客观画质校验探针: 原生全分辨率 + 真位深/色度 + 标准动态噪点, 覆盖完整 GOP 内 P/B 帧;
+    # 在 lavfi 内用 trim=end_frame 精确限定帧数, 避免 d=Round(N/Fps) 四舍五入多出尾部帧
+    $probeFrames = $Script:EncProbeFrames
+    $probeLavfi = "testsrc2=s=${W}x${H}:r=${Fps},format=${pix},noise=alls=6:allf=t:all_seed=42,trim=end_frame=${probeFrames}"
     $probeOut = Join-Path $RunDir ("probe_$Target`_$Codec`_${PixKey}_$W`x$H`_$Preset.$probeExt")
-    $probeArgs = @('-hide_banner','-y','-nostdin','-nostats') + $hwDevArgs + @('-f','lavfi','-i',$probeLavfi,'-frames:v','8')
+    $probeArgs = @('-hide_banner','-y','-nostdin','-nostats') + $hwDevArgs + @('-f','lavfi','-i',$probeLavfi,'-frames:v',"$probeFrames")
     if ($pix) { $probeArgs += @('-pix_fmt', $pix) }
     $probeArgs += $encArgs + @('-f', $probeMux, $probeOut)
 
@@ -1323,10 +1588,10 @@ function Get-EncodeArgs {
         } else {
             $benchArgs = @($a) + $encArgs + @('-flush_packets', '1', '-cluster_size_limit', '32768', '-cluster_time_limit', '100', '-f', $probeMux, 'NUL')
         }
-        return @{ Args=$benchArgs; Out=$null; ProbeArgs=$probeArgs; ProbeOut=$probeOut; SeedFrames=$useSeedFrames; FeedLabel=$feedLabel; ProbeLavfi=$probeLavfi }
+        return @{ Args=$benchArgs; Out=$null; ProbeArgs=$probeArgs; ProbeOut=$probeOut; ProbeFrames=$probeFrames; SeedFrames=$useSeedFrames; FeedLabel=$feedLabel; ProbeLavfi=$probeLavfi }
     }
     $a += $encArgs + @('-f', $probeMux, $out)
-    return @{ Args=$a; Out=$out; ProbeArgs=$probeArgs; ProbeOut=$probeOut; SeedFrames=$useSeedFrames; FeedLabel=$feedLabel; ProbeLavfi=$probeLavfi }
+    return @{ Args=$a; Out=$out; ProbeArgs=$probeArgs; ProbeOut=$probeOut; ProbeFrames=$probeFrames; SeedFrames=$useSeedFrames; FeedLabel=$feedLabel; ProbeLavfi=$probeLavfi }
 }
 
 # 硬件解码防静默回退软解检测:
@@ -1346,7 +1611,15 @@ function Test-DecodeSwFallback([string]$ErrText, [bool]$ExpectHwSurface = $false
     return $false
 }
 
-function Measure-PairPsnr([string]$CodedFile, [string]$RefLavfi, [string]$RefFile, [string[]]$HwDecArgs) {
+function Measure-PairPsnr(
+    [string]$CodedFile,
+    [string]$RefLavfi,
+    [string]$RefFile,
+    [string[]]$HwDecArgs,
+    [string]$PixFmt = '',
+    [int]$MaxFrames = 0,
+    [int]$TimeoutSec = 30
+) {
     $psnrErr = Join-Path $Script:RunDir ("psnr_" + [guid]::NewGuid().ToString("N").Substring(0,8) + ".err")
     try {
         $pa = @('-hide_banner','-nostdin')
@@ -1357,16 +1630,28 @@ function Measure-PairPsnr([string]$CodedFile, [string]$RefLavfi, [string]$RefFil
         } else {
             return $null
         }
-        $pa += @('-filter_complex','[0:v]format=yuv444p16le[a];[1:v]format=yuv444p16le[b];[a][b]psnr','-frames:v','2','-f','null','-')
+        # 强制按帧序号对齐 (消除容器 1/1000 与 lavfi 1/30 时基错位), 并在目标平面像素格式下比对以避免色度位置重采样污染
+        $cmpPix = if ($PixFmt) { $PixFmt } else { 'yuv444p16le' }
+        $fc = "[0:v]settb=AVTB,setpts=N,format=${cmpPix}[a];[1:v]settb=AVTB,setpts=N,format=${cmpPix}[b];[a][b]psnr=shortest=1"
+        $pa += @('-filter_complex', $fc)
+        if ($MaxFrames -gt 0) { $pa += @('-frames:v', "$MaxFrames") }
+        $pa += @('-f','null','-')
         $p = Start-Process -FilePath $Script:FF -ArgumentList (ArgStr $pa) -NoNewWindow -PassThru `
             -RedirectStandardError $psnrErr -RedirectStandardOutput ($psnrErr + '.out')
         try { $null = $p.Handle } catch { }
         $sw = [Diagnostics.Stopwatch]::StartNew()
+        $waitSec = [math]::Max(6, $TimeoutSec)
+        $timedOut = $false
         while (-not $p.HasExited) {
+            if ('System.Windows.Forms.Application' -as [type]) {
+                try { [System.Windows.Forms.Application]::DoEvents() } catch { }
+            }
             Start-Sleep -Milliseconds 15
-            if ($Script:StopGen -or $sw.Elapsed.TotalSeconds -gt 6) { try { $p.Kill() } catch { }; break }
+            if ($Script:StopGen) { try { $p.Kill() } catch { }; break }
+            if ($sw.Elapsed.TotalSeconds -gt $waitSec) { $timedOut = $true; try { $p.Kill() } catch { }; break }
         }
         try { $p.WaitForExit() } catch { }
+        if ($Script:StopGen -or $timedOut) { return $null }
         $txt = Read-ErrText $psnrErr 32768
         if ($txt -match 'PSNR\s+y:\S+.*?\baverage:([0-9\.]+|inf)') {
             $v = $Matches[1]
@@ -1381,7 +1666,7 @@ function Measure-PairPsnr([string]$CodedFile, [string]$RefLavfi, [string]$RefFil
     finally { Remove-Item -LiteralPath $psnrErr, ($psnrErr + '.out') -Force -ErrorAction SilentlyContinue }
 }
 
-# 编码实测校验探针: 实际编出 8 帧完整码流并用 ffprobe 校验真实像素格式 + 计算成片客观画质 PSNR (dB)
+# 编码实测校验探针: 实际编出完整 GOP 探针码流, 用 ffprobe 校验真实像素格式 + 全帧客观画质 PSNR (dB) 阈值拦截
 function Invoke-EncodePixProbe($Run) {
     if (-not $Run.ProbeArgs -or -not $Run.ProbeOut) { return @{ Ok=$false; Pix=$null; Psnr=$null; Reason='缺少编码探针参数'; Sec=0 } }
     $probeErr = $Run.ErrFile + '.probe'
@@ -1394,7 +1679,7 @@ function Invoke-EncodePixProbe($Run) {
         while (-not $p.HasExited) {
             [System.Windows.Forms.Application]::DoEvents()
             Start-Sleep -Milliseconds 20
-            if ($Script:StopGen -or $swp.Elapsed.TotalSeconds -gt 25) { try { $p.Kill() } catch { }; break }
+            if ($Script:StopGen -or $swp.Elapsed.TotalSeconds -gt 45) { try { $p.Kill() } catch { }; break }
         }
         try { $p.WaitForExit() } catch { }
         $swp.Stop()
@@ -1413,12 +1698,23 @@ function Invoke-EncodePixProbe($Run) {
         }
         $psnrDb = $null
         if ($Script:BenchSpeed -ne 'quick' -and $Run.PSObject.Properties['ProbeLavfi'] -and $Run.ProbeLavfi) {
-            $psnrDb = Measure-PairPsnr -CodedFile $Run.ProbeOut -RefLavfi $Run.ProbeLavfi -RefFile '' -HwDecArgs @()
+            $targetPix = Get-PixFmt $Run.Combo
+            $psnrDb = Measure-PairPsnr -CodedFile $Run.ProbeOut -RefLavfi $Run.ProbeLavfi -RefFile '' -HwDecArgs @() -PixFmt $targetPix -MaxFrames 0 -TimeoutSec 30
+            if ($Script:StopGen) {
+                return @{ Ok=$false; Pix=$real; Psnr=$null; Reason='测试已手动停止'; Sec=[math]::Round($swp.Elapsed.TotalSeconds, 2) }
+            }
+            if ($null -eq $psnrDb) {
+                return @{ Ok=$false; Pix=$real; Psnr=$null; Reason='编码画质校验失败 (PSNR 计算异常或解码超时)'; Sec=[math]::Round($swp.Elapsed.TotalSeconds, 2) }
+            }
+            if ($psnrDb -lt $Script:EncMinPsnrDb) {
+                return @{ Ok=$false; Pix=$real; Psnr=$psnrDb; Reason="编码画面失真异常 (PSNR ${psnrDb}dB < $($Script:EncMinPsnrDb)dB)"; Sec=[math]::Round($swp.Elapsed.TotalSeconds, 2) }
+            }
         }
         $probeMbps = $null
         try {
             $pLen = (Get-Item -LiteralPath $Run.ProbeOut -ErrorAction Stop).Length
-            $pDur = 8.0 / [double][math]::Max(1, $Script:SoloFps)
+            $probeN = if ($Run.PSObject.Properties['ProbeFrames'] -and $Run.ProbeFrames -gt 0) { [double]$Run.ProbeFrames } else { [double]$Script:EncProbeFrames }
+            $pDur = $probeN / [double][math]::Max(1, $Script:SoloFps)
             if ($pLen -gt 256 -and $pDur -gt 0.01) {
                 $probeMbps = [math]::Round(($pLen * 8.0) / $pDur / 1000000.0, 2)
             }
@@ -1450,12 +1746,16 @@ function Start-FFRun {
     try { $null = $Run.Proc.Handle } catch { }
     # ---- 稳态差值编解码窗口 (快速体检 0.4s / 标准 2.0s / 精准 5.0s) ----
     # 1) 在循环内直接完成 UI 帧率刷新与固定周期功耗采样, 彻底解除对 Timer_Tick 重入的依赖
-    # 2) 对环状缓冲编码跳过前 SeedFrames 帧的生成/上传阶段, 确保稳态窗口 100% 反映纯编码吞吐
+    # 2) 将超时与稳态窗口脱钩: 只要帧数仍在正常推进, 必须等 frame >= $minWarmFrames (越过全部种子帧上传与 Lookahead) 锁定 $baseLocked 后再计 $win 秒稳态窗口
+    # 3) 极慢任务优先在“新帧刚产出”的帧边界截断; 若确需在两帧之间强杀, 分母必须取实际截止时间 $killSec 而不是旧帧时间戳 $lastSec
     $win = Get-BenchDuration
     $isQuick = ($Script:BenchSpeed -eq 'quick')
     $warmup = if ($isQuick) { 0.0 } else { 0.30 }
     $seedWarm = if ($Run.PSObject.Properties['SeedFrames'] -and $Run.SeedFrames -gt 0) { [int]$Run.SeedFrames } else { 0 }
     $minWarmFrames = if ($seedWarm -gt 0) { $seedWarm + 2 } else { 2 }
+    $stallLimit = 20.0                                          # 出帧后连续无新帧推进的卡死保护阈值 (兼容长 Lookahead 缓冲)
+    $maxWarmSec = [math]::Max(45.0, $win + 30.0)                # 极慢任务预热上限 (仍推进帧数时不因 $win 提前强杀)
+    $maxSlowSteadyGrace = [math]::Max(15.0, $win + 12.0)        # 极慢任务稳态窗口等待下一帧边界的宽限上限
     $measSw = [Diagnostics.Stopwatch]::StartNew()
     $powSw  = [Diagnostics.Stopwatch]::StartNew()
     $uiSw   = [Diagnostics.Stopwatch]::StartNew()
@@ -1464,6 +1764,14 @@ function Start-FFRun {
     $lastFrames = 0; $lastSec = 0.0; $lastBytes = [int64]0
     $powPrimed = $false
     $killedByUs = $false
+    $stoppedOnFrameEdge = $false
+    $sampler = $null
+    if ('GpuCodecCompare.ProgressSampler' -as [type]) {
+        try {
+            $sampler = New-Object GpuCodecCompare.ProgressSampler($Run.ProgFile, $measSw, $warmup, $minWarmFrames)
+        } catch { $sampler = $null }
+    }
+    try {
     while ($true) {
         [System.Windows.Forms.Application]::DoEvents()
         if ($Script:StopGen) {
@@ -1473,30 +1781,69 @@ function Start-FFRun {
         }
         Start-Sleep -Milliseconds 20
         $exitedNow = $Run.Proc.HasExited
-        $prog = Read-Progress -Run $Run
-        $f = [int]$prog.Frames
-        $b = [int64]$prog.Bytes
-        if ($f -gt $lastFrames) {
-            $nowSec = $measSw.Elapsed.TotalSeconds
-            $lastFrames = $f; $lastSec = $nowSec; if ($b -gt $lastBytes) { $lastBytes = $b }
-            if (-not $started) {
-                $started = $true; $firstFrames = $f; $firstSec = $nowSec; $firstBytes = $b
+        if ($sampler) {
+            $snap = $sampler.GetSnapshot()
+            $f = [int]$snap.LatestFrames
+            $b = [int64]$snap.LatestBytes
+            $frameAdvanced = ($f -gt $lastFrames)
+            if ($snap.Started -and -not $started) {
+                $started = $true
+                $firstFrames = [int]$snap.FirstFrames
+                $firstSec    = [double]$snap.FirstSec
+                $firstBytes  = [int64]$snap.FirstBytes
+                if ($frameAdvanced) {
+                    $lastFrames = $f; $lastSec = [double]$snap.LatestSec; if ($b -gt $lastBytes) { $lastBytes = $b }
+                }
                 if ($isQuick) {
                     $killedByUs = $true
+                    $stoppedOnFrameEdge = $true
                     try { $Run.Proc.Kill() } catch { }
                     break
                 }
-            } elseif (-not $baseLocked) {
-                $elWarm = $nowSec - $firstSec
-                if (($elWarm -ge $warmup -and $f -ge $minWarmFrames) -or ($elWarm -ge 0.90 -and $f -gt $seedWarm)) {
-                    $baseLocked = $true; $baseFrames = $f; $baseSec = $nowSec; $baseBytes = $b
-                    # 锁定稳态窗口(种子帧全部上传显存、CPU 预热回落)后再重置并预热能量计数器基线, 彻底杜绝 CPU 种子生成瞬时尖峰污染显卡功耗
-                    if ($ckPow.Checked) {
-                        $Run.Power = @()
-                        Reset-PowerSamples
-                        [void](Get-TargetPower -Key $Run.Target -NvIndex $Run.SmiIndex)
-                        $powSw.Restart()
-                        $powPrimed = $true
+            } elseif ($frameAdvanced) {
+                $lastFrames = $f; $lastSec = [double]$snap.LatestSec; if ($b -gt $lastBytes) { $lastBytes = $b }
+            }
+            if ($snap.BaseLocked -and -not $baseLocked) {
+                $baseLocked = $true
+                $baseFrames = [int]$snap.BaseFrames
+                $baseSec    = [double]$snap.BaseSec
+                $baseBytes  = [int64]$snap.BaseBytes
+                # 锁定稳态窗口(种子帧全部上传显存、CPU 预热回落)后再重置并预热能量计数器基线, 彻底杜绝 CPU 种子生成瞬时尖峰污染显卡功耗
+                if ($ckPow.Checked) {
+                    $Run.Power = @()
+                    Reset-PowerSamples
+                    [void](Get-TargetPower -Key $Run.Target -NvIndex $Run.SmiIndex)
+                    $powSw.Restart()
+                    $powPrimed = $true
+                }
+            }
+        } else {
+            $prog = Read-Progress -Run $Run
+            $f = [int]$prog.Frames
+            $b = [int64]$prog.Bytes
+            $frameAdvanced = ($f -gt $lastFrames)
+            if ($frameAdvanced) {
+                $nowSec = $measSw.Elapsed.TotalSeconds
+                $lastFrames = $f; $lastSec = $nowSec; if ($b -gt $lastBytes) { $lastBytes = $b }
+                if (-not $started) {
+                    $started = $true; $firstFrames = $f; $firstSec = $nowSec; $firstBytes = $b
+                    if ($isQuick) {
+                        $killedByUs = $true
+                        $stoppedOnFrameEdge = $true
+                        try { $Run.Proc.Kill() } catch { }
+                        break
+                    }
+                } elseif (-not $baseLocked) {
+                    $elWarm = $nowSec - $firstSec
+                    if ($elWarm -ge $warmup -and $f -ge $minWarmFrames) {
+                        $baseLocked = $true; $baseFrames = $f; $baseSec = $nowSec; $baseBytes = $b
+                        if ($ckPow.Checked) {
+                            $Run.Power = @()
+                            Reset-PowerSamples
+                            [void](Get-TargetPower -Key $Run.Target -NvIndex $Run.SmiIndex)
+                            $powSw.Restart()
+                            $powPrimed = $true
+                        }
                     }
                 }
             }
@@ -1531,17 +1878,27 @@ function Start-FFRun {
         }
 
         $now = $measSw.Elapsed.TotalSeconds
-        if ($baseLocked -and ($now - $baseSec) -ge $win) {
-            if (($lastFrames -gt $baseFrames -and (($lastSec - $baseSec) -ge ($win - 0.12) -or ($now - $baseSec) -ge ($win + 0.25))) -or ($now - $baseSec) -ge ($win + 3.0)) {
+        if ($baseLocked) {
+            # 稳态窗口已达标: 优先在刚产出新帧的帧边界截断; 若处于两帧之间则等待下一帧落地 (不超过宽限或卡死阈值)
+            if ($frameAdvanced -and $lastFrames -gt $baseFrames -and ($lastSec - $baseSec) -ge ($win - 0.05)) {
+                $killedByUs = $true
+                $stoppedOnFrameEdge = $true
+                try { $Run.Proc.Kill() } catch { }
+                break
+            }
+            if (($now - $baseSec) -ge $maxSlowSteadyGrace -or ($now - $lastSec) -ge $stallLimit) {
                 $killedByUs = $true
                 try { $Run.Proc.Kill() } catch { }
                 break
             }
-        } elseif ($started -and -not $baseLocked -and ($now - $firstSec) -ge ($win + 0.95)) {
-            $killedByUs = $true
-            try { $Run.Proc.Kill() } catch { }
-            break
-        } elseif (-not $started) {
+        } elseif ($started) {
+            # 预热阶段与 $win 脱钩: 只要帧数在推进就不强杀, 等待越过 $minWarmFrames 锁定 $baseLocked; 仅在长时无新帧卡死或超过预热硬上限时中止
+            if (($now - $lastSec) -ge $stallLimit -or ($now - $firstSec) -ge $maxWarmSec) {
+                $killedByUs = $true
+                try { $Run.Proc.Kill() } catch { }
+                break
+            }
+        } else {
             if ($Run.Sw.Elapsed.TotalSeconds -gt 60) {
                 try { $Run.Proc.Kill() } catch { }
                 break
@@ -1557,12 +1914,31 @@ function Start-FFRun {
     if (-not $Run.Proc.HasExited) { try { $Run.Proc.WaitForExit(3000) } catch { } }
     $Run.Sw.Stop()
     if (-not $killedByUs) {
-        $pFinal = Read-Progress -Run $Run
-        if ($pFinal.Frames -gt $lastFrames) {
-            $lastFrames = [int]$pFinal.Frames
-            $lastSec = $killSec
-            if ($pFinal.Bytes -gt $lastBytes) { $lastBytes = [int64]$pFinal.Bytes }
+        if ($sampler) {
+            $sampler.PollOnce()
+            $snapEnd = $sampler.GetSnapshot()
+            if ($snapEnd.Started -and -not $started) {
+                $started = $true; $firstFrames = [int]$snapEnd.FirstFrames; $firstSec = [double]$snapEnd.FirstSec; $firstBytes = [int64]$snapEnd.FirstBytes
+            }
+            if ($snapEnd.BaseLocked -and -not $baseLocked) {
+                $baseLocked = $true; $baseFrames = [int]$snapEnd.BaseFrames; $baseSec = [double]$snapEnd.BaseSec; $baseBytes = [int64]$snapEnd.BaseBytes
+            }
+            if ([int]$snapEnd.LatestFrames -gt $lastFrames) {
+                $lastFrames = [int]$snapEnd.LatestFrames
+                $lastSec    = [double]$snapEnd.LatestSec
+                if ([int64]$snapEnd.LatestBytes -gt $lastBytes) { $lastBytes = [int64]$snapEnd.LatestBytes }
+            }
+        } else {
+            $pFinal = Read-Progress -Run $Run
+            if ($pFinal.Frames -gt $lastFrames) {
+                $lastFrames = [int]$pFinal.Frames
+                $lastSec = $killSec
+                if ($pFinal.Bytes -gt $lastBytes) { $lastBytes = [int64]$pFinal.Bytes }
+            }
         }
+    }
+    } finally {
+        if ($sampler) { try { $sampler.Dispose() } catch { } }
     }
     if ($ckPow.Checked -and $Run.Power.Count -eq 0 -and $started -and ($Script:PowerReasons[$Run.Target] -notlike '*独立 SoC 模块*')) {
         $pwLast = Get-TargetPower -Key $Run.Target -NvIndex $Run.SmiIndex
@@ -1571,6 +1947,9 @@ function Start-FFRun {
 
     $timingNote = ''
     $usedDF = 0; $usedBytes = [int64]0
+    # 若并非在帧边界截断 (两帧之间被迫超时强杀), 用实际截止时间 $killSec 作为窗口末端, 严禁用旧帧时间戳 $lastSec 虚高 FPS
+    $midFrameKilled = ($killedByUs -and -not $stoppedOnFrameEdge -and (($killSec - $lastSec) -gt 0.20))
+    $effEndSec = if ($midFrameKilled) { $killSec } else { $lastSec }
     if ($Script:StopGen) {
         $Run.Frames = 0; $Run.RTime = 0; $Run.FPS = $null
         $timingNote = '已手动停止'
@@ -1579,27 +1958,30 @@ function Start-FFRun {
         $Run.RTime = [math]::Round($Run.Sw.Elapsed.TotalSeconds, 2)
         $Run.FPS = $null
         $timingNote = "快速体检 (已确认出帧: $lastFrames 帧)"
-    } elseif ($baseLocked -and $lastFrames -gt $baseFrames -and ($lastSec - $baseSec) -ge 0.25) {
+    } elseif ($baseLocked -and $lastFrames -gt $baseFrames -and ($effEndSec - $baseSec) -ge 0.25) {
         $dF = $lastFrames - $baseFrames
-        $dT = $lastSec - $baseSec
-        $fps = [math]::Round($dF / $dT, 1)
+        $dT = $effEndSec - $baseSec
+        $rawFps = $dF / $dT
+        $fps = [math]::Round($rawFps, $(if ($rawFps -lt 1.0) { 2 } else { 1 }))
         $Run.Frames = [int][math]::Max(1, [math]::Round($fps * 2.0))
         $Run.RTime = [math]::Round($dT, 2)
         $Run.FPS = $fps
         $usedDF = $dF; $usedBytes = [math]::Max([int64]0, ($lastBytes - $baseBytes))
         $timingNote = "稳态差值 +$dF 帧 / $([math]::Round($dT, 2))s"
-    } elseif ($started -and $lastFrames -gt $firstFrames -and ($lastSec - $firstSec) -ge 0.25) {
+    } elseif ($started -and $lastFrames -gt $firstFrames -and ($effEndSec - $firstSec) -ge 0.25) {
         $dF = $lastFrames - $firstFrames
-        $dT = $lastSec - $firstSec
-        $fps = [math]::Round($dF / $dT, 1)
+        $dT = $effEndSec - $firstSec
+        $rawFps = $dF / $dT
+        $fps = [math]::Round($rawFps, $(if ($rawFps -lt 1.0) { 2 } else { 1 }))
         $Run.Frames = [int][math]::Max(1, [math]::Round($fps * 2.0))
         $Run.RTime = [math]::Round($dT, 2)
         $Run.FPS = $fps
         $usedDF = $dF; $usedBytes = [math]::Max([int64]0, ($lastBytes - $firstBytes))
         $timingNote = "差值 +$dF 帧 / $([math]::Round($dT, 2))s"
     } elseif ($started -and $lastFrames -gt 0) {
-        $dT = [math]::Max(0.2, $lastSec)
-        $fps = [math]::Round($lastFrames / $dT, 1)
+        $dT = [math]::Max(0.2, [math]::Max($lastSec, $killSec))
+        $rawFps = $lastFrames / $dT
+        $fps = [math]::Round($rawFps, $(if ($rawFps -lt 1.0) { 2 } else { 1 }))
         $Run.Frames = [int][math]::Max(1, [math]::Round($fps * 2.0))
         $Run.RTime = [math]::Round($dT, 2)
         $Run.FPS = $fps
@@ -1655,8 +2037,14 @@ function Start-FFRun {
                 $Run.Note = "实测输出 $vPix · $feedLbl$brTxt$psnrTxt"
             } elseif ($Run.ProbeArgs -and $Run.ProbeOut) {
                 $pr = Invoke-EncodePixProbe $Run
-                if (-not $pr.Ok) { $Run.Supported = $false; $Run.Frames = 0; $Run.FPS = $null; $Run.Note = $pr.Reason }
-                else { $Run.Note = "实测输出 $($pr.Pix) · $feedLbl$brTxt$psnrTxt" }
+                if (-not $pr.Ok) {
+                    $Run.Supported = $false; $Run.Frames = 0; $Run.FPS = $null; $Run.BitrateMbps = $null; $Run.PsnrDb = $pr.Psnr; $Run.Note = $pr.Reason
+                } else {
+                    $Run.VerifiedPix = $pr.Pix
+                    $Run.PsnrDb = $pr.Psnr
+                    $psnrTxt = if ($null -ne $pr.Psnr) { " · PSNR $($pr.Psnr)dB" } else { '' }
+                    $Run.Note = "实测输出 $($pr.Pix) · $feedLbl$brTxt$psnrTxt"
+                }
             } elseif ($Run.OutFile) {
                 $real = Get-FilePixFmt $Run.OutFile
                 if (-not $real -or -not (Test-PixOk $Run.Combo $real)) {
@@ -1675,31 +2063,292 @@ function Start-FFRun {
     }
 }
 
+# 独立后台高精度 -progress 采样器:
+#   1) 仅解析已以换行符完整落盘、且带 progress=continue / progress=end 结束标记的完整快照块，彻底杜绝尾部半行竞争截断
+#   2) 在独立后台线程每 10ms 轮询并直接用 Stopwatch 打戳，与主 UI 线程 DoEvents() 及同步功耗 API 阻塞完全解耦
+if (-not ('GpuCodecCompare.ProgressSampler' -as [type])) {
+    try {
+        $progSamplerCs = @'
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+namespace GpuCodecCompare
+{
+    public sealed class ProgressSnapshot
+    {
+        public bool Started;
+        public int FirstFrames;
+        public double FirstSec;
+        public long FirstBytes;
+        public bool BaseLocked;
+        public int BaseFrames;
+        public double BaseSec;
+        public long BaseBytes;
+        public int LatestFrames;
+        public double LatestSec;
+        public long LatestBytes;
+    }
+
+    public sealed class ProgressSampler : IDisposable
+    {
+        private readonly string _path;
+        private readonly Stopwatch _sw;
+        private readonly double _warmupSec;
+        private readonly int _minWarmFrames;
+        private readonly object _gate = new object();
+        private readonly Thread _thread;
+        private volatile bool _stop;
+        private long _lastLen = -1;
+
+        private bool _started;
+        private int _firstFrames;
+        private double _firstSec;
+        private long _firstBytes;
+        private bool _baseLocked;
+        private int _baseFrames;
+        private double _baseSec;
+        private long _baseBytes;
+        private int _latestFrames;
+        private double _latestSec;
+        private long _latestBytes;
+
+        public ProgressSampler(string path, Stopwatch sw, double warmupSec, int minWarmFrames)
+        {
+            _path = path ?? "";
+            _sw = sw;
+            _warmupSec = warmupSec;
+            _minWarmFrames = minWarmFrames;
+            _thread = new Thread(RunLoop) { IsBackground = true, Name = "FFProgressSampler" };
+            _thread.Start();
+        }
+
+        public static bool ParseLatestCompleteBlock(string path, out int frames, out long bytes)
+        {
+            frames = 0;
+            bytes = 0;
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            try
+            {
+                string raw;
+                bool seeked = false;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (fs.Length <= 0) return false;
+                    if (fs.Length > 8192)
+                    {
+                        fs.Seek(-8192, SeekOrigin.End);
+                        seeked = true;
+                    }
+                    using (var sr = new StreamReader(fs, Encoding.UTF8, false, 4096, true))
+                    {
+                        raw = sr.ReadToEnd();
+                    }
+                }
+                if (string.IsNullOrEmpty(raw)) return false;
+                // 仅处理以换行符完整结束的内容，丢弃文件尾部可能正在写入的半行
+                int lastNl = raw.LastIndexOf('\n');
+                if (lastNl < 0) return false;
+                int startIdx = 0;
+                if (seeked)
+                {
+                    int firstNl = raw.IndexOf('\n');
+                    if (firstNl < 0 || firstNl >= lastNl) return false;
+                    startIdx = firstNl + 1;
+                }
+                string complete = raw.Substring(startIdx, lastNl - startIdx);
+                string[] lines = complete.Split('\n');
+                bool foundBlock = false;
+                bool hasFrame = false;
+                int curF = 0;
+                long curB = 0;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string ln = lines[i].Trim();
+                    if (ln.Length == 0) continue;
+                    if (ln.StartsWith("frame=", StringComparison.Ordinal))
+                    {
+                        int v;
+                        if (int.TryParse(ln.Substring(6).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out v))
+                        {
+                            curF = v;
+                            hasFrame = true;
+                        }
+                    }
+                    else if (ln.StartsWith("total_size=", StringComparison.Ordinal))
+                    {
+                        long bv;
+                        if (long.TryParse(ln.Substring(11).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out bv) && bv >= 0)
+                        {
+                            curB = bv;
+                        }
+                    }
+                    else if (ln == "progress=continue" || ln == "progress=end")
+                    {
+                        if (hasFrame)
+                        {
+                            frames = curF;
+                            bytes = curB;
+                            foundBlock = true;
+                        }
+                        hasFrame = false;
+                        curF = 0;
+                        curB = 0;
+                    }
+                }
+                return foundBlock;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public void PollOnce()
+        {
+            if (string.IsNullOrEmpty(_path)) return;
+            try
+            {
+                if (!File.Exists(_path)) return;
+                long len;
+                using (var fs = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    len = fs.Length;
+                }
+                if (len <= 0 || len == _lastLen) return;
+                int f;
+                long b;
+                if (!ParseLatestCompleteBlock(_path, out f, out b)) return;
+                _lastLen = len;
+                double nowSec = _sw.Elapsed.TotalSeconds;
+                lock (_gate)
+                {
+                    if (f > _latestFrames)
+                    {
+                        _latestFrames = f;
+                        _latestSec = nowSec;
+                        if (b > _latestBytes) _latestBytes = b;
+                        if (!_started)
+                        {
+                            _started = true;
+                            _firstFrames = f;
+                            _firstSec = nowSec;
+                            _firstBytes = b;
+                        }
+                        else if (!_baseLocked)
+                        {
+                            double elWarm = nowSec - _firstSec;
+                            if (elWarm >= _warmupSec && f >= _minWarmFrames)
+                            {
+                                _baseLocked = true;
+                                _baseFrames = f;
+                                _baseSec = nowSec;
+                                _baseBytes = b;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void RunLoop()
+        {
+            while (!_stop)
+            {
+                PollOnce();
+                if (_stop) break;
+                Thread.Sleep(10);
+            }
+        }
+
+        public ProgressSnapshot GetSnapshot()
+        {
+            lock (_gate)
+            {
+                return new ProgressSnapshot
+                {
+                    Started = _started,
+                    FirstFrames = _firstFrames,
+                    FirstSec = _firstSec,
+                    FirstBytes = _firstBytes,
+                    BaseLocked = _baseLocked,
+                    BaseFrames = _baseFrames,
+                    BaseSec = _baseSec,
+                    BaseBytes = _baseBytes,
+                    LatestFrames = _latestFrames,
+                    LatestSec = _latestSec,
+                    LatestBytes = _latestBytes
+                };
+            }
+        }
+
+        public void Dispose()
+        {
+            _stop = true;
+            try { if (_thread != null && _thread.IsAlive) _thread.Join(200); } catch { }
+        }
+    }
+}
+'@
+        Add-Type -TypeDefinition $progSamplerCs -ErrorAction Stop
+    } catch { }
+}
+
 function Read-Progress {
     param($Run)
     $frames = 0; $bytes = [int64]0
-    if (Test-Path -LiteralPath $Run.ProgFile) {
+    if (-not $Run -or -not $Run.ProgFile -or -not (Test-Path -LiteralPath $Run.ProgFile)) {
+        return @{ Frames = 0; Bytes = [int64]0 }
+    }
+    if ('GpuCodecCompare.ProgressSampler' -as [type]) {
+        $fOut = 0; $bOut = [int64]0
+        if ([GpuCodecCompare.ProgressSampler]::ParseLatestCompleteBlock($Run.ProgFile, [ref]$fOut, [ref]$bOut)) {
+            return @{ Frames = $fOut; Bytes = $bOut }
+        }
+        return @{ Frames = 0; Bytes = [int64]0 }
+    }
+    # 纯 PowerShell 完整块回退解析 (仅提交以 progress=continue / progress=end 结尾的完整快照块)
+    try {
+        $fs = [System.IO.File]::Open($Run.ProgFile, 'Open', 'Read', 'ReadWrite')
         try {
-            $fs = [System.IO.File]::Open($Run.ProgFile, 'Open', 'Read', 'ReadWrite')
+            $seeked = $false
+            if ($fs.Length -gt 8192) { [void]$fs.Seek(-8192, 'End'); $seeked = $true }
+            $sr = New-Object System.IO.StreamReader($fs)
             try {
-                if ($fs.Length -gt 4096) { [void]$fs.Seek(-4096, 'End') }
-                $sr = New-Object System.IO.StreamReader($fs)
-                try {
-                    while (-not $sr.EndOfStream) {
-                        $ln = $sr.ReadLine()
-                        if (-not $ln) { continue }
-                        if ($ln.StartsWith('frame=')) {
-                            $v = 0
-                            if ([int]::TryParse($ln.Substring(6).Trim(), [ref]$v)) { $frames = $v }
-                        } elseif ($ln.StartsWith('total_size=')) {
-                            $bv = [int64]0
-                            if ([int64]::TryParse($ln.Substring(11).Trim(), [ref]$bv)) { $bytes = $bv }
+                $raw = $sr.ReadToEnd()
+                $lastNl = $raw.LastIndexOf("`n")
+                if ($lastNl -ge 0) {
+                    $startIdx = 0
+                    if ($seeked) {
+                        $firstNl = $raw.IndexOf("`n")
+                        if ($firstNl -ge 0 -and $firstNl -lt $lastNl) { $startIdx = $firstNl + 1 }
+                        else { $startIdx = -1 }
+                    }
+                    if ($startIdx -ge 0) {
+                        $curF = 0; $curB = [int64]0; $hasF = $false
+                        foreach ($rawLn in ($raw.Substring($startIdx, $lastNl - $startIdx) -split "`n")) {
+                            $ln = $rawLn.Trim()
+                            if (-not $ln) { continue }
+                            if ($ln.StartsWith('frame=')) {
+                                $v = 0
+                                if ([int]::TryParse($ln.Substring(6).Trim(), [ref]$v)) { $curF = $v; $hasF = $true }
+                            } elseif ($ln.StartsWith('total_size=')) {
+                                $bv = [int64]0
+                                if ([int64]::TryParse($ln.Substring(11).Trim(), [ref]$bv) -and $bv -ge 0) { $curB = $bv }
+                            } elseif ($ln -eq 'progress=continue' -or $ln -eq 'progress=end') {
+                                if ($hasF) { $frames = $curF; $bytes = $curB }
+                                $curF = 0; $curB = [int64]0; $hasF = $false
+                            }
                         }
                     }
-                } finally { $sr.Dispose() }
-            } finally { $fs.Dispose() }
-        } catch { }
-    }
+                }
+            } finally { $sr.Dispose() }
+        } finally { $fs.Dispose() }
+    } catch { }
     return @{ Frames = $frames; Bytes = $bytes }
 }
 function Cut([string]$s, [int]$n = 140) {
@@ -3326,6 +3975,11 @@ function Start-SoloRun($run) {
             Set-SoloUnsupported $run $_.Exception.Message
             return $true
         }
+        $srcInfo = Get-FileVideoInfo $src
+        if ($srcInfo.Width -gt 0 -and $srcInfo.Height -gt 0 -and ($srcInfo.Width -ne $run.ResW -or $srcInfo.Height -ne $run.ResH)) {
+            Set-SoloUnsupported $run "无法测试 (素材分辨率不匹配): 样本实际为 $($srcInfo.Width)x$($srcInfo.Height)，与测试列 $($run.ResW)x$($run.ResH) 不一致"
+            return $true
+        }
         $cacheKey = "$($run.Target)|$($run.CodecKey)|$pixKey"
         $probeInfo = if ($Script:DecodeProbeCache.ContainsKey($cacheKey)) { $Script:DecodeProbeCache[$cacheKey] } else { $null }
         $useLegacyNv = [bool]($probeInfo -and $probeInfo.LegacyNv)
@@ -3391,10 +4045,10 @@ function Start-SoloRun($run) {
                 Start-FFRun -Run $run -NoUiUpdate
             }
         }
-        # 若单格测试尚未测过硬解客观画质 PSNR, 补测一次 2 帧硬解 vs 软解 PSNR
+        # 若单格测试尚未测过硬解客观画质 PSNR, 补测一次 8 帧硬解 vs 软解 PSNR
         if ($run.Supported -and $vend -ne 'sw' -and $Script:BenchSpeed -ne 'quick' -and $null -eq $run.PsnrDb) {
             $hwRam = Get-HwDecodeRamArgs -Target $run.Target -CodecKey $run.CodecKey -LegacyNv:($run.CodecName -like '*_cuvid') -ForceD3d:($run.CodecName -like '*(d3d11va)*')
-            $pDb = Measure-PairPsnr -CodedFile $src -RefLavfi '' -RefFile $src -HwDecArgs $hwRam
+            $pDb = Measure-PairPsnr -CodedFile $src -RefLavfi '' -RefFile $src -HwDecArgs $hwRam -PixFmt (Get-PixFmt $pixKey) -MaxFrames 8
             if ($null -ne $pDb) {
                 $run.PsnrDb = $pDb
                 $Script:TinyProbePsnr[$cacheKey] = $pDb
@@ -3419,13 +4073,14 @@ function Start-SoloRun($run) {
         $run.OutFile = $g.Out
         $run | Add-Member -NotePropertyName ProbeArgs   -NotePropertyValue $g.ProbeArgs   -Force
         $run | Add-Member -NotePropertyName ProbeOut    -NotePropertyValue $g.ProbeOut    -Force
+        $run | Add-Member -NotePropertyName ProbeFrames -NotePropertyValue $g.ProbeFrames -Force
         $run | Add-Member -NotePropertyName ProbeLavfi  -NotePropertyValue $g.ProbeLavfi  -Force
         $run | Add-Member -NotePropertyName SeedFrames  -NotePropertyValue $g.SeedFrames  -Force
         $run | Add-Member -NotePropertyName FeedLabel   -NotePropertyValue $g.FeedLabel   -Force
         $run | Add-Member -NotePropertyName VerifiedPix -NotePropertyValue ''             -Force
         $run | Add-Member -NotePropertyName PsnrDb      -NotePropertyValue $null          -Force
         if (-not $run.Args) { Set-SoloUnsupported $run "该 GPU 无此编码器"; return $false }
-        # 先跑 8 帧原生高复杂度实测成片 + ffprobe 核验像素格式 + 客观画质 PSNR 校验
+        # 先跑完整 GOP 探针实测成片 + ffprobe 核验像素格式 + 客观画质 PSNR 下限校验
         if ($run.RowIndex -ge 0 -and $run.ColIndex -gt 0 -and $run.RowIndex -lt $grid.Rows.Count -and $run.ColIndex -lt $grid.Columns.Count) {
             $gc = $grid.Rows[$run.RowIndex].Cells[$run.ColIndex]
             $gc.Value = if ($Script:BenchSpeed -eq 'quick') { "检测中..." } else { "校验中..." }
@@ -3435,6 +4090,7 @@ function Start-SoloRun($run) {
         $pr = Invoke-EncodePixProbe $run
         if (-not $pr.Ok) {
             Set-SoloUnsupported $run $pr.Reason
+            if ($null -ne $pr.Psnr) { $run.PsnrDb = $pr.Psnr }
             return $true
         }
         $run.VerifiedPix = $pr.Pix
@@ -3444,13 +4100,13 @@ function Start-SoloRun($run) {
             $run.Supported = $true; $run.Frames = 0; $run.RTime = $pr.Sec; $run.FPS = $null
             $psnrQuick = if ($null -ne $pr.Psnr) { " · PSNR $($pr.Psnr)dB" } else { '' }
             $run.Note = "实测输出 $($pr.Pix)$psnrQuick"
-            $run | Add-Member -NotePropertyName TimingNote -NotePropertyValue "快速体检 (8 帧实测 + ffprobe 校验)" -Force
+            $run | Add-Member -NotePropertyName TimingNote -NotePropertyValue "快速体检 ($($g.ProbeFrames) 帧实测 + ffprobe 校验)" -Force
             $run.Done = $true
             Update-RunRow $run
             return $true
         }
         Start-FFRun -Run $run -NoUiUpdate
-        # 若 8 帧实测已确认硬件编码器支持该格式, 但『显存驻留零拷贝』(hwupload) 受特定表面纹理限制报错, 自动回退预渲染内存环喂帧重试
+        # 若探针实测已确认硬件编码器支持该格式, 但『显存驻留零拷贝』(hwupload) 受特定表面纹理限制报错, 自动回退预渲染内存环喂帧重试
         if (-not $run.Supported -and -not $Script:StopGen -and $vend -ne 'sw' -and $Script:BenchMode -eq 'gpu' -and
             ($run.EarlyCrash -or $run.Note -match '(?i)Failed to upload frame|hwupload|hwmap|Impossible to convert|Error reinitializing filters|Invalid argument|Function not implemented')) {
             Log "  $($run.Label) $($run.CodecKey) $($run.ResName) $($run.Combo) 显存驻留上传受限 ($($run.Note)), 自动切换预渲染内存环喂帧重试"
@@ -3691,6 +4347,117 @@ function Get-GeoMean([array]$Vals) {
     return [math]::Round([math]::Exp($sumLn / $pos.Count), 1)
 }
 
+# 单像素原始未压缩字节系数 (色度采样因子 × 位深/8):
+#   4:2:0 8-bit=1.5, 4:2:0 10-bit=1.875, 4:2:2 8-bit=2.0, 4:2:2 10-bit=2.5, 4:4:4 8-bit=3.0, 4:4:4 10-bit=3.75
+function Get-RawPixelBytes([string]$Combo) {
+    $ca = ($Combo -split '-')
+    $chromaFactor = switch ($ca[0]) {
+        '444' { 3.0 }
+        '422' { 2.0 }
+        default { 1.5 }
+    }
+    $bits = 8
+    if ($ca.Count -ge 2) { [void][int]::TryParse($ca[1], [ref]$bits) }
+    if ($bits -lt 8) { $bits = 8 }
+    return ($chromaFactor * ($bits / 8.0))
+}
+
+# 按方向 (解码/编码) 计算无幸存者偏差的分层汇总指标:
+#   1) 基础必测集 GeoMean FPS: 锁定主流公共子集 (1080p/4K × 4:2:0 8/10-bit), 标明覆盖率并按覆盖率加权折算
+#   2) 全矩阵有效带宽吞吐: 不支持项计 0 后按总项数均摊, 输出有效像素吞吐 (MPix/s) 与位深色度加权有效吞吐 (MB/s)
+#   3) 分分辨率分档独立几何均值: 1080p / 4K / 8K 独立统计, 禁止跨不同支持子集直接混算单一未加权 FPS
+function Get-SoloDirectionSummary([array]$DirRows) {
+    $all = @($DirRows)
+    $total = $all.Count
+    $valid = @($all | Where-Object { $_.Sup -eq '支持' -and $null -ne $_.FPS -and $_.FPS -gt 0 })
+    $supCount = @($all | Where-Object { $_.Sup -eq '支持' }).Count
+
+    # 1) 基础必测集 (主流公共子集: 1080p/4K × 4:2:0 8/10-bit)
+    $coreAll = @($all | Where-Object { $_.Res -in @('1080p','4K') -and $_.Combo -in @('420-8','420-10') })
+    $coreValid = @($coreAll | Where-Object { $_.Sup -eq '支持' -and $null -ne $_.FPS -and $_.FPS -gt 0 })
+    $coreSup = @($coreAll | Where-Object { $_.Sup -eq '支持' }).Count
+    $coreTotal = $coreAll.Count
+    $coreGeoFps = Get-GeoMean @($coreValid | ForEach-Object { $_.FPS })
+    $coreAdjFps = if ($coreTotal -gt 0 -and $null -ne $coreGeoFps) {
+        [math]::Round($coreGeoFps * ($coreValid.Count / [double]$coreTotal), 1)
+    } else { $null }
+    $coreTxt = if ($coreTotal -eq 0) {
+        "未包含基础必测集 (1080p/4K 4:2:0 8/10-bit)"
+    } elseif ($coreValid.Count -eq 0) {
+        if ($coreSup -gt 0) { "已通过 $coreSup/$coreTotal (快速体检无FPS)" } else { "0 FPS (覆盖 0/$coreTotal)" }
+    } elseif ($coreValid.Count -eq $coreTotal) {
+        "$coreGeoFps FPS (覆盖 $($coreValid.Count)/$coreTotal)"
+    } else {
+        "$coreAdjFps FPS (覆盖 $($coreValid.Count)/$coreTotal · 支持项均值 $coreGeoFps FPS)"
+    }
+
+    # 2) 全矩阵有效带宽吞吐 (不支持项计 0 按全矩阵均摊, 高规格显卡多支持 8K/10-bit/4:2:2/4:4:4 只会加分、绝不倒扣)
+    $sumMpix = 0.0; $sumBw = 0.0
+    foreach ($r in $valid) {
+        if ($null -ne $r.MPix) { $sumMpix += [double]$r.MPix }
+        if ($null -ne $r.BW)   { $sumBw   += [double]$r.BW }
+    }
+    $effMpix = if ($total -gt 0 -and $valid.Count -gt 0) { [math]::Round($sumMpix / $total, 1) } else { $null }
+    $effBw   = if ($total -gt 0 -and $valid.Count -gt 0) { [math]::Round($sumBw / $total, 1) } else { $null }
+    $pkMpix  = if ($valid.Count) { [math]::Round((($valid | Measure-Object -Property MPix -Maximum).Maximum), 1) } else { $null }
+    $pkBw    = if ($valid.Count) { [math]::Round((($valid | Measure-Object -Property BW -Maximum).Maximum), 1) } else { $null }
+    $bwTxt = if ($null -ne $effBw) {
+        "有效加权吞吐 $effBw MB/s (峰值 $pkBw MB/s) · 有效像素吞吐 $effMpix MPix/s (峰值 $pkMpix MPix/s) · 覆盖 $supCount/$total"
+    } elseif ($total -gt 0) {
+        "覆盖 $supCount/$total (无有效吞吐)"
+    } else { '—' }
+
+    # 3) 按分辨率分档 (1080p / 4K / 8K) 独立输出几何均值与有效吞吐
+    $resNames = @($all | ForEach-Object { $_.Res } | Where-Object { $_ } | Select-Object -Unique | Sort-Object { Get-SoloResRank $_ })
+    $tiers = @()
+    $tierParts = @()
+    foreach ($rn in $resNames) {
+        $rAll   = @($all | Where-Object { $_.Res -eq $rn })
+        $rValid = @($rAll | Where-Object { $_.Sup -eq '支持' -and $null -ne $_.FPS -and $_.FPS -gt 0 })
+        $rSup   = @($rAll | Where-Object { $_.Sup -eq '支持' }).Count
+        $rGeo   = Get-GeoMean @($rValid | ForEach-Object { $_.FPS })
+        $rAdj   = if ($rAll.Count -gt 0 -and $null -ne $rGeo) { [math]::Round($rGeo * ($rValid.Count / [double]$rAll.Count), 1) } else { $null }
+        $rSumM  = 0.0; $rSumB = 0.0
+        foreach ($rv in $rValid) {
+            if ($null -ne $rv.MPix) { $rSumM += [double]$rv.MPix }
+            if ($null -ne $rv.BW)   { $rSumB += [double]$rv.BW }
+        }
+        $rEffM = if ($rAll.Count -gt 0 -and $rValid.Count -gt 0) { [math]::Round($rSumM / $rAll.Count, 1) } else { $null }
+        $rEffB = if ($rAll.Count -gt 0 -and $rValid.Count -gt 0) { [math]::Round($rSumB / $rAll.Count, 1) } else { $null }
+        $rPkB  = if ($rValid.Count) { [math]::Round((($rValid | Measure-Object -Property BW -Maximum).Maximum), 1) } else { $null }
+        $tiers += [pscustomobject]@{
+            Res = $rn; Sup = $rSup; Valid = $rValid.Count; Total = $rAll.Count
+            GeoFps = $rGeo; AdjFps = $rAdj; EffMpix = $rEffM; EffBw = $rEffB; PeakBw = $rPkB
+        }
+        if ($null -ne $rGeo) {
+            if ($rValid.Count -eq $rAll.Count) {
+                $tierParts += "${rn}: $rGeo FPS ($($rValid.Count)/$($rAll.Count), $rEffB MB/s)"
+            } else {
+                $tierParts += "${rn}: 折算 $rAdj FPS / 支持项 $rGeo FPS ($($rValid.Count)/$($rAll.Count), $rEffB MB/s)"
+            }
+        } else {
+            $tierParts += "${rn}: 0/$($rAll.Count)"
+        }
+    }
+    $tierTxt = if ($tierParts.Count) { $tierParts -join ' | ' } else { '—' }
+
+    $compact = if ($coreTotal -gt 0 -and $null -ne $effBw) {
+        "基础必测集 $coreTxt · 全矩阵有效带宽 $effBw MB/s (峰值 $pkBw MB/s, 覆盖 $supCount/$total)"
+    } elseif ($null -ne $effBw) {
+        "全矩阵有效带宽 $effBw MB/s (峰值 $pkBw MB/s, 覆盖 $supCount/$total) · 分档 $tierTxt"
+    } else {
+        "覆盖 $supCount/$total"
+    }
+
+    return [pscustomobject]@{
+        Total = $total; Sup = $supCount; Valid = $valid.Count
+        CoreTotal = $coreTotal; CoreSup = $coreSup; CoreValid = $coreValid.Count
+        CoreGeoFps = $coreGeoFps; CoreAdjFps = $coreAdjFps; CoreText = $coreTxt
+        EffMpix = $effMpix; PeakMpix = $pkMpix; EffBw = $effBw; PeakBw = $pkBw; BwText = $bwTxt
+        Tiers = $tiers; TierText = $tierTxt; CompactText = $compact
+    }
+}
+
 # 报告数据: 每行一个测试项 (格式 x 位深/色度 x 解码/编码)
 function Get-SoloReportRows {
     $o = @()
@@ -3705,12 +4472,15 @@ function Get-SoloReportRows {
             }
         }
         $eff = if ($null -ne $run.FPS -and $null -ne $pavg -and $pavg -gt 0.1) { [math]::Round($run.FPS / $pavg, 2) } else { $null }
+        $combo = if ($run.Combo) { $run.Combo } else { '420-8' }
         $mpix = if ($run.Supported -and $null -ne $run.FPS -and $run.ResW -gt 0 -and $run.ResH -gt 0) {
             [math]::Round(($run.FPS * [double]$run.ResW * [double]$run.ResH) / 1000000.0, 1)
         } else { $null }
+        $bwMbs = if ($run.Supported -and $null -ne $run.FPS -and $run.ResW -gt 0 -and $run.ResH -gt 0) {
+            [math]::Round(($run.FPS * [double]$run.ResW * [double]$run.ResH * (Get-RawPixelBytes $combo)) / 1000000.0, 1)
+        } else { $null }
         $brVal = if ($run.PSObject.Properties['BitrateMbps']) { $run.BitrateMbps } else { $null }
         $psnrVal = if ($run.PSObject.Properties['PsnrDb']) { $run.PsnrDb } else { $null }
-        $combo = if ($run.Combo) { $run.Combo } else { '420-8' }
         $ca = $combo -split '-'
         $powExtra = if ($ckPow.Checked -and $run.Supported) {
             $netPart = if ($null -eq $pnet) { '' }
@@ -3732,7 +4502,7 @@ function Get-SoloReportRows {
             InfBy   = $run.InferredBy
             Off     = Get-Official $run.Target $run.Kind $run.CodecKey $combo $run.ResW $run.ResH
             Frames  = $run.Frames; RTime = $run.RTime; FPS = $run.FPS
-            MPix    = $mpix; Bitrate = $brVal; Psnr = $psnrVal
+            MPix    = $mpix; BW = $bwMbs; Bitrate = $brVal; Psnr = $psnrVal
             Pavg    = $pavg; Pmax = $pmax; Pidle = $pidle; Pnet = $pnet; Eff = $eff
             Note    = ((@($run.Note, $powExtra) | Where-Object { $_ }) -join "; ")
         }
@@ -3777,18 +4547,10 @@ function Write-SoloReport {
                 $(if ($d.Off) { $d.Off } else { '—' }), $d.FPS,
                 $(if ($e) { $e.Sup } else { '' }), $(if ($e -and $e.Off) { $e.Off } else { '—' }), $(if ($e) { $e.FPS } else { '' }))))
         }
-        $totDec = [int](($dec | Measure-Object -Property Frames -Sum).Sum)
-        $totEnc = [int](($enc | Measure-Object -Property Frames -Sum).Sum)
-        $decValid = @($dec | Where-Object { $_.Sup -eq '支持' -and $null -ne $_.FPS -and $_.FPS -gt 0 })
-        $encValid = @($enc | Where-Object { $_.Sup -eq '支持' -and $null -ne $_.FPS -and $_.FPS -gt 0 })
-        $geoDecFps  = Get-GeoMean @($decValid | ForEach-Object { $_.FPS })
-        $geoEncFps  = Get-GeoMean @($encValid | ForEach-Object { $_.FPS })
-        $geoDecMpix = Get-GeoMean @($decValid | ForEach-Object { $_.MPix })
-        $geoEncMpix = Get-GeoMean @($encValid | ForEach-Object { $_.MPix })
-        $pkDecMpix  = if ($decValid.Count) { [math]::Round((($decValid | Measure-Object -Property MPix -Maximum).Maximum), 1) } else { $null }
-        $pkEncMpix  = if ($encValid.Count) { [math]::Round((($encValid | Measure-Object -Property MPix -Maximum).Maximum), 1) } else { $null }
-        $decSumTxt  = if ($null -ne $geoDecFps) { "几何均值 $geoDecFps FPS · 吞吐均值 $geoDecMpix MPix/s (峰值 $pkDecMpix MPix/s)" } else { '—' }
-        $encSumTxt  = if ($null -ne $geoEncFps) { "几何均值 $geoEncFps FPS · 吞吐均值 $geoEncMpix MPix/s (峰值 $pkEncMpix MPix/s)" } else { '—' }
+        $decSum = Get-SoloDirectionSummary $dec
+        $encSum = Get-SoloDirectionSummary $enc
+        $decSumTxt = $decSum.CompactText
+        $encSumTxt = $encSum.CompactText
 
         $t = New-Object System.Collections.Generic.List[object]
         $t.Add((XRow @("GPU 编解码全格式测试报告") 2))
@@ -3806,39 +4568,56 @@ function Write-SoloReport {
         $t.Add((XRow @("分辨率矩阵", $(@($Script:SoloResUsed | ForEach-Object { $_.Name }) -join ' / '))))
         $t.Add((XRow @("编码预设 / 码率", $brModeTxt)))
         $t.Add((XRow @("位深 / 色度组合", $(@($Script:SoloCombosUsed | ForEach-Object { Get-ComboName $_ }) -join ' , '))))
-        $t.Add((XRow @("解码素材", "统一标准连续流样本 (src_v4: 原生真位深色度 + 固定种子动态噪点 + 统一目标码率, 600/360/180 帧单文件)")))
+        $t.Add((XRow @("解码素材", "统一标准连续流样本 (src_v5: 60/60/45 帧长种子 + 闭环码率校准 ±15% + 真位深色度噪点, 600/360/180 帧单文件)")))
         $t.Add((XRow @("编码素材", $(if ($Script:BenchMode -eq 'gpu') { "纯显卡模式: 全分辨率动态噪点种子帧显存驻留零拷贝循环 + 内核空设备封装测速" } else { "平台综合模式: 全分辨率动态噪点实时 CPU 喂帧 + 内核空设备封装测速" }))))
-        $t.Add((XRow @("FFmpeg", $Script:FF)))
-        $t.Add((XRow @("解码综合性能", $decSumTxt)))
-        $t.Add((XRow @("编码综合性能", $encSumTxt)))
-        $t.Add((XRow @("解码2秒折算总帧数", $totDec)))
-        $t.Add((XRow @("编码2秒折算总帧数", $totEnc)))
+        $t.Add((XRow @("FFmpeg", "$($Script:FF) (版本: $($Script:FfVersionText))")))
+        $t.Add((XRow @("解码基础必测集 (1080p/4K 4:2:0 8/10-bit)", $decSum.CoreText)))
+        $t.Add((XRow @("解码全矩阵有效吞吐", $decSum.BwText)))
+        $t.Add((XRow @("解码分档几何均值", $decSum.TierText)))
+        $t.Add((XRow @("编码基础必测集 (1080p/4K 4:2:0 8/10-bit)", $encSum.CoreText)))
+        $t.Add((XRow @("编码全矩阵有效吞吐", $encSum.BwText)))
+        $t.Add((XRow @("编码分档几何均值", $encSum.TierText)))
         if ($null -ne $Script:IdleWatts) { $t.Add((XRow @("显卡待机功耗基线", "$($Script:IdleWatts) W"))) }
         $t.Add((XRow @("功耗来源", $(Get-PowerSource -Key $Script:SoloTarget))))
         $t.Add((XRow @("官方对照", $(if ((Get-TargetVendor $Script:SoloTarget) -ne 'nv') { "无 (非 NVIDIA 显卡没有可比的官方矩阵, 该项显示 —)" } elseif ($Script:OfficialArch) { "NVIDIA 官方矩阵 — 内置副本按代际, 本机 $($Script:GpuNvFull) 取【$($Script:OfficialArch)】那一份 (含 4096 分辨率硬上限校核)" } else { "NVIDIA 官方矩阵 — 未能识别本机代际 ($($Script:GpuNvFull)), 『官方标称』列留空" }))))
         $t.Add((XRow @("官方来源", $OfficialSrc)))
         $t.Add((XRow @("官方抓取日期", $OfficialStamp)))
         $t.Add((XRow @()))
-        $t.Add((XRow @("说明", "每项剔除进程冷启动、显存上传预热后，按稳态差值窗口计算真实吞吐 FPS 与输出码率，并统一折算为 2 秒帧数便于直观对比。") ))
-        $t.Add((XRow @("说明", "硬件解码启用双重防软解校验 (hwaccel 错误拦截 + 输出硬件表面核验) 与硬解 vs 参考软解 PSNR 客观画面比对，杜绝静默软解与花屏假支持。") ))
-        $t.Add((XRow @("说明", "综合性能采用行业标准几何平均帧率 (GeoMean FPS) 与百万像素吞吐率 (MPix/s)，避免 1080p 超高帧数线性淹没 4K/8K 表现。") ))
+        $t.Add((XRow @('分分辨率分档性能汇总 (独立几何均值与有效带宽吞吐，消除跨支持子集幸存者偏差)') 1))
+        $t.Add((XRow @('方向','分辨率','支持覆盖率','支持项几何均值(FPS)','覆盖率折算(FPS)','有效像素吞吐(MPix/s)','有效加权吞吐(MB/s)','峰值加权吞吐(MB/s)') 1))
+        foreach ($pair in @(@{ Dir='解码'; Sum=$decSum }, @{ Dir='编码'; Sum=$encSum })) {
+            foreach ($tr in @($pair.Sum.Tiers)) {
+                $t.Add((XRow @(
+                    $pair.Dir, $tr.Res, "$($tr.Sup)/$($tr.Total)",
+                    $(if ($null -ne $tr.GeoFps) { $tr.GeoFps } else { '—' }),
+                    $(if ($null -ne $tr.AdjFps) { $tr.AdjFps } else { '—' }),
+                    $(if ($null -ne $tr.EffMpix) { $tr.EffMpix } else { '—' }),
+                    $(if ($null -ne $tr.EffBw) { $tr.EffBw } else { '—' }),
+                    $(if ($null -ne $tr.PeakBw) { $tr.PeakBw } else { '—' })
+                )))
+            }
+        }
+        $t.Add((XRow @()))
+        $t.Add((XRow @("说明", "每项剔除进程冷启动、显存上传预热后，按稳态差值窗口计算真实吞吐 FPS、输出码率与像素/加权带宽吞吐。") ))
+        $t.Add((XRow @("说明", "硬件解码启用双重防软解校验 (hwaccel 错误拦截 + 输出硬件表面核验) 与硬解 vs 参考软解 PSNR 客观画面比对；编码启用 24 帧完整 GOP 探针与 PSNR 下限拦截。") ))
+        $t.Add((XRow @("说明", "防幸存者偏差口径: 禁止跨不同支持子集给出单一未加权平均 FPS，改为①基础必测集 (1080p/4K 4:2:0 8/10-bit) 覆盖率加权 GeoMean FPS、②全矩阵有效带宽吞吐 (不支持项计 0 均摊的 MPix/s 与位深色度加权 MB/s)、③1080p/4K/8K 分档独立几何均值，彻底消除旧卡因不支持 8K/10-bit 反而拉高均分的偏差与 1080p 线性总帧数淹没效应。") ))
         $t.Add((XRow @("说明", "『图表』sheet = 4 张竖柱状图 (解码/编码 × 帧率FPS/功耗均值): 横轴为『格式·分辨率』, 只统计实测支持的项; 同时另存 PNG 与自包含 HTML 报告。") ))
         $t.Add((XRow @()))
         $t.Add((XRow @('最高支持标准 (每种格式/方向实测通过的最高档)') 1))
         $peakRows = @(Get-SoloPeakRows $rows)
         foreach ($pk in $peakRows) { $t.Add((XRow @($pk.Name, $pk.Value))) }
 
-        $hDec = XRow @('格式','分辨率','位深','色度','解码器','支持','官方标称','2秒折算帧数','实测窗口(s)','FPS','像素吞吐(MPix/s)','校验PSNR(dB)','功耗均值(W)','功耗峰值(W)','能效(FPS/W)','备注') 1
+        $hDec = XRow @('格式','分辨率','位深','色度','解码器','支持','官方标称','2秒折算帧数','实测窗口(s)','FPS','像素吞吐(MPix/s)','加权吞吐(MB/s)','校验PSNR(dB)','功耗均值(W)','功耗峰值(W)','能效(FPS/W)','备注') 1
         $sDec = New-Object System.Collections.Generic.List[object]
         $sDec.Add((XRow @("$($Script:SoloLabel) — 解码速度 (共 $nDec 项 · $decSumTxt)")))
         $sDec.Add($hDec)
-        foreach ($r in $dec) { $sDec.Add((XRow @($r.Name, $r.Res, $r.Bit, $r.Chroma, $r.Tool, $r.Sup, $(if ($r.Off) { $r.Off } else { '—' }), $r.Frames, $r.RTime, $r.FPS, $r.MPix, $r.Psnr, $r.Pavg, $r.Pmax, $r.Eff, $r.Note))) }
+        foreach ($r in $dec) { $sDec.Add((XRow @($r.Name, $r.Res, $r.Bit, $r.Chroma, $r.Tool, $r.Sup, $(if ($r.Off) { $r.Off } else { '—' }), $r.Frames, $r.RTime, $r.FPS, $r.MPix, $r.BW, $r.Psnr, $r.Pavg, $r.Pmax, $r.Eff, $r.Note))) }
 
-        $hEnc = XRow @('格式','分辨率','位深','色度','编码器','支持','官方标称','2秒折算帧数','实测窗口(s)','FPS','像素吞吐(MPix/s)','实测码率(Mbps)','客观画质PSNR(dB)','功耗均值(W)','功耗峰值(W)','能效(FPS/W)','备注') 1
+        $hEnc = XRow @('格式','分辨率','位深','色度','编码器','支持','官方标称','2秒折算帧数','实测窗口(s)','FPS','像素吞吐(MPix/s)','加权吞吐(MB/s)','实测码率(Mbps)','客观画质PSNR(dB)','功耗均值(W)','功耗峰值(W)','能效(FPS/W)','备注') 1
         $sEnc = New-Object System.Collections.Generic.List[object]
         $sEnc.Add((XRow @("$($Script:SoloLabel) — 编码速度 (共 $nEnc 项 · $encSumTxt)")))
         $sEnc.Add($hEnc)
-        foreach ($r in $enc) { $sEnc.Add((XRow @($r.Name, $r.Res, $r.Bit, $r.Chroma, $r.Tool, $r.Sup, $(if ($r.Off) { $r.Off } else { '—' }), $r.Frames, $r.RTime, $r.FPS, $r.MPix, $r.Bitrate, $r.Psnr, $r.Pavg, $r.Pmax, $r.Eff, $r.Note))) }
+        foreach ($r in $enc) { $sEnc.Add((XRow @($r.Name, $r.Res, $r.Bit, $r.Chroma, $r.Tool, $r.Sup, $(if ($r.Off) { $r.Off } else { '—' }), $r.Frames, $r.RTime, $r.FPS, $r.MPix, $r.BW, $r.Bitrate, $r.Psnr, $r.Pavg, $r.Pmax, $r.Eff, $r.Note))) }
 
         # ---- 图表: 4 张竖柱图 (解码/编码 × 帧率FPS/功耗均值); 横轴=格式·分辨率, 多根柱=位深/色度组合 ----
         $fmtOrder = @()
@@ -3899,22 +4678,23 @@ function Write-SoloReport {
         $chartSrels = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>'
 
         $sheetDefs = @(
-            @{ Name = "测试信息"; Rows = $t;    Widths = @(20,16,9,8,11,11,11,11,11,11) },
-            @{ Name = "解码速度"; Rows = $sDec; Widths = @(14,10,9,8,18,9,10,12,12,11,15,13,13,13,13,44) },
-            @{ Name = "编码速度"; Rows = $sEnc; Widths = @(14,10,9,8,18,9,10,12,12,11,15,14,15,13,13,13,46) },
+            @{ Name = "测试信息"; Rows = $t;    Widths = @(30,18,12,18,16,20,20,20,11,11) },
+            @{ Name = "解码速度"; Rows = $sDec; Widths = @(14,10,9,8,18,9,10,12,12,11,15,15,13,13,13,13,44) },
+            @{ Name = "编码速度"; Rows = $sEnc; Widths = @(14,10,9,8,18,9,10,12,12,11,15,15,14,15,13,13,13,46) },
             @{ Name = "图表";     Rows = $chartRows; Widths = @(18,14,14,14,14,14,14); Drawing = 'rId1'; Rels = $chartSrels }
         )
         $base = Join-Path $Script:SoloDir $Script:SoloBase
         Write-Xlsx "$base.xlsx" $sheetDefs $chartParts $chartCt
 
         $lines = New-Object System.Collections.Generic.List[string]
-        $lines.Add('显卡,测试模式,测速档位,类型,格式,分辨率,位深,色度,编解码器,支持,官方标称,2秒折算帧数,实测窗口(s),FPS,像素吞吐(MPix/s),实测码率(Mbps),PSNR(dB),功耗均值(W),功耗峰值(W),待机基线(W),净增功耗(W),能效(FPS/W),备注')
+        $lines.Add('显卡,测试模式,测速档位,类型,格式,分辨率,位深,色度,编解码器,支持,官方标称,2秒折算帧数,实测窗口(s),FPS,像素吞吐(MPix/s),加权吞吐(MB/s),实测码率(Mbps),PSNR(dB),功耗均值(W),功耗峰值(W),待机基线(W),净增功耗(W),能效(FPS/W),备注')
         foreach ($r in $rows) {
             $note = ([string]$r.Note) -replace '"','""' -replace '[\r\n]+',' '
-            $lines.Add(('"{0}","{1}","{2}","{3}","{4}","{5}","{6}","{7}","{8}","{9}","{10}",{11},{12},{13},{14},{15},{16},{17},{18},{19},{20},{21},"{22}"' -f `
+            $lines.Add(('"{0}","{1}","{2}","{3}","{4}","{5}","{6}","{7}","{8}","{9}","{10}",{11},{12},{13},{14},{15},{16},{17},{18},{19},{20},{21},{22},"{23}"' -f `
                 $Script:SoloLabel, (Get-BenchModeLabel), (Get-BenchSpeedLabel), $r.Kind, $r.Name, $r.Res, $r.Bit, $r.Chroma, $r.Tool, $r.Sup, $(if ($r.Off) { $r.Off } else { '—' }), `
                 $r.Frames, $r.RTime, $r.FPS, `
                 $(if ($null -eq $r.MPix) { '' } else { $r.MPix }), `
+                $(if ($null -eq $r.BW) { '' } else { $r.BW }), `
                 $(if ($null -eq $r.Bitrate) { '' } else { $r.Bitrate }), `
                 $(if ($null -eq $r.Psnr) { '' } else { $r.Psnr }), `
                 $(if ($null -eq $r.Pavg) { '' } else { $r.Pavg }), `
@@ -3956,13 +4736,15 @@ figure img{width:100%;height:auto;display:block;border-radius:6px}
             [void]$sb.Append('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">')
             [void]$sb.Append('<meta name="viewport" content="width=device-width,initial-scale=1">')
             [void]$sb.Append("<title>$(XEsc $Script:SoloBase)</title><style>$css</style></head><body>")
-            [void]$sb.Append("<header><h1>$(XEsc $Script:SoloBase)</h1><div class='sub'>GPU: $(XEsc $Script:SoloLabel) &middot; 解码综合 $(XEsc $decSumTxt) &middot; 编码综合 $(XEsc $encSumTxt)</div></header><div class='wrap'>")
+            [void]$sb.Append("<header><h1>$(XEsc $Script:SoloBase)</h1><div class='sub'>GPU: $(XEsc $Script:SoloLabel) &middot; 解码: $(XEsc $decSumTxt) &middot; 编码: $(XEsc $encSumTxt)</div></header><div class='wrap'>")
             $infoPairs = @(
                 @('测试对象', $Script:SoloLabel),
                 @('测试模式', (Get-BenchModeLabel)),
                 @('测速档位', (Get-BenchSpeedLabel)),
-                @('解码综合性能', $decSumTxt),
-                @('编码综合性能', $encSumTxt),
+                @('解码基础必测集 (1080p/4K 4:2:0 8/10-bit)', $decSum.CoreText),
+                @('解码全矩阵有效吞吐', $decSum.BwText),
+                @('编码基础必测集 (1080p/4K 4:2:0 8/10-bit)', $encSum.CoreText),
+                @('编码全矩阵有效吞吐', $encSum.BwText),
                 @('CPU 平台', $Script:CpuModel),
                 @('显卡驱动', $drvVer),
                 @('编码预设 / 码率', $brModeTxt),
@@ -3972,6 +4754,19 @@ figure img{width:100%;height:auto;display:block;border-radius:6px}
             [void]$sb.Append('<div class="cards">')
             foreach ($pr in $infoPairs) { [void]$sb.Append("<div class='card'><div class='k'>$(XEsc $pr[0])</div><div class='v'>$(XEsc $pr[1])</div></div>") }
             [void]$sb.Append('</div>')
+
+            [void]$sb.Append('<h2>分分辨率分档性能汇总</h2><div class="tblwrap"><table><thead><tr><th>方向</th><th>分辨率</th><th>支持覆盖率</th><th>支持项几何均值 (FPS)</th><th>覆盖率折算 (FPS)</th><th>有效像素吞吐 (MPix/s)</th><th>有效加权吞吐 (MB/s)</th><th>峰值加权吞吐 (MB/s)</th></tr></thead><tbody>')
+            foreach ($pair in @(@{ Dir='解码'; Sum=$decSum }, @{ Dir='编码'; Sum=$encSum })) {
+                foreach ($tr in @($pair.Sum.Tiers)) {
+                    $gfps = if ($null -ne $tr.GeoFps) { $tr.GeoFps } else { '—' }
+                    $afps = if ($null -ne $tr.AdjFps) { $tr.AdjFps } else { '—' }
+                    $emp  = if ($null -ne $tr.EffMpix) { $tr.EffMpix } else { '—' }
+                    $ebw  = if ($null -ne $tr.EffBw) { $tr.EffBw } else { '—' }
+                    $pbw  = if ($null -ne $tr.PeakBw) { $tr.PeakBw } else { '—' }
+                    [void]$sb.Append("<tr><td>$(XEsc $pair.Dir)</td><td>$(XEsc $tr.Res)</td><td>$($tr.Sup)/$($tr.Total)</td><td>$(XEsc $gfps)</td><td>$(XEsc $afps)</td><td>$(XEsc $emp)</td><td>$(XEsc $ebw)</td><td>$(XEsc $pbw)</td></tr>")
+                }
+            }
+            [void]$sb.Append('</tbody></table></div>')
 
             $mkCls = {
                 param($v)
@@ -4005,34 +4800,36 @@ figure img{width:100%;height:auto;display:block;border-radius:6px}
                 [void]$sb.Append('</div>')
             }
 
-            [void]$sb.Append("<h2>解码速度明细</h2><div class='tblwrap'><table><thead><tr><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>解码器</th><th>支持</th><th>官方标称</th><th>2秒折算帧数</th><th>实测窗口(s)</th><th>FPS</th><th>像素吞吐(MPix/s)</th><th>校验PSNR(dB)</th><th>功耗均值(W)</th><th>功耗峰值(W)</th><th>能效(FPS/W)</th><th>备注</th></tr></thead><tbody>")
+            [void]$sb.Append("<h2>解码速度明细</h2><div class='tblwrap'><table><thead><tr><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>解码器</th><th>支持</th><th>官方标称</th><th>2秒折算帧数</th><th>实测窗口(s)</th><th>FPS</th><th>像素吞吐(MPix/s)</th><th>加权吞吐(MB/s)</th><th>校验PSNR(dB)</th><th>功耗均值(W)</th><th>功耗峰值(W)</th><th>能效(FPS/W)</th><th>备注</th></tr></thead><tbody>")
             foreach ($r in $dec) {
                 $cls = & $mkCls $r.Sup
                 $offv = if ($r.Off) { $r.Off } else { '—' }
                 $mpixv = if ($null -eq $r.MPix) { '' } else { $r.MPix }
+                $bwv   = if ($null -eq $r.BW) { '' } else { $r.BW }
                 $psnrv = if ($null -eq $r.Psnr) { '' } else { $r.Psnr }
                 $pavg = if ($null -eq $r.Pavg) { '' } else { $r.Pavg }
                 $pmax = if ($null -eq $r.Pmax) { '' } else { $r.Pmax }
                 $effv = if ($null -eq $r.Eff) { '' } else { $r.Eff }
-                [void]$sb.Append("<tr><td>$(XEsc $r.Name)</td><td>$(XEsc $r.Res)</td><td>$(XEsc $r.Bit)</td><td>$(XEsc $r.Chroma)</td><td>$(XEsc $r.Tool)</td><td class='$cls'>$(XEsc $r.Sup)</td><td>$(XEsc $offv)</td><td>$(XEsc $r.Frames)</td><td>$(XEsc $r.RTime)</td><td>$(XEsc $r.FPS)</td><td>$(XEsc $mpixv)</td><td>$(XEsc $psnrv)</td><td>$(XEsc $pavg)</td><td>$(XEsc $pmax)</td><td>$(XEsc $effv)</td><td>$(XEsc $r.Note)</td></tr>")
+                [void]$sb.Append("<tr><td>$(XEsc $r.Name)</td><td>$(XEsc $r.Res)</td><td>$(XEsc $r.Bit)</td><td>$(XEsc $r.Chroma)</td><td>$(XEsc $r.Tool)</td><td class='$cls'>$(XEsc $r.Sup)</td><td>$(XEsc $offv)</td><td>$(XEsc $r.Frames)</td><td>$(XEsc $r.RTime)</td><td>$(XEsc $r.FPS)</td><td>$(XEsc $mpixv)</td><td>$(XEsc $bwv)</td><td>$(XEsc $psnrv)</td><td>$(XEsc $pavg)</td><td>$(XEsc $pmax)</td><td>$(XEsc $effv)</td><td>$(XEsc $r.Note)</td></tr>")
             }
             [void]$sb.Append('</tbody></table></div>')
 
-            [void]$sb.Append("<h2>编码速度明细</h2><div class='tblwrap'><table><thead><tr><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编码器</th><th>支持</th><th>官方标称</th><th>2秒折算帧数</th><th>实测窗口(s)</th><th>FPS</th><th>像素吞吐(MPix/s)</th><th>实测码率(Mbps)</th><th>客观画质PSNR(dB)</th><th>功耗均值(W)</th><th>功耗峰值(W)</th><th>能效(FPS/W)</th><th>备注</th></tr></thead><tbody>")
+            [void]$sb.Append("<h2>编码速度明细</h2><div class='tblwrap'><table><thead><tr><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编码器</th><th>支持</th><th>官方标称</th><th>2秒折算帧数</th><th>实测窗口(s)</th><th>FPS</th><th>像素吞吐(MPix/s)</th><th>加权吞吐(MB/s)</th><th>实测码率(Mbps)</th><th>客观画质PSNR(dB)</th><th>功耗均值(W)</th><th>功耗峰值(W)</th><th>能效(FPS/W)</th><th>备注</th></tr></thead><tbody>")
             foreach ($r in $enc) {
                 $cls = & $mkCls $r.Sup
                 $offv = if ($r.Off) { $r.Off } else { '—' }
                 $mpixv = if ($null -eq $r.MPix) { '' } else { $r.MPix }
+                $bwv   = if ($null -eq $r.BW) { '' } else { $r.BW }
                 $brv   = if ($null -eq $r.Bitrate) { '' } else { $r.Bitrate }
                 $psnrv = if ($null -eq $r.Psnr) { '' } else { $r.Psnr }
                 $pavg = if ($null -eq $r.Pavg) { '' } else { $r.Pavg }
                 $pmax = if ($null -eq $r.Pmax) { '' } else { $r.Pmax }
                 $effv = if ($null -eq $r.Eff) { '' } else { $r.Eff }
-                [void]$sb.Append("<tr><td>$(XEsc $r.Name)</td><td>$(XEsc $r.Res)</td><td>$(XEsc $r.Bit)</td><td>$(XEsc $r.Chroma)</td><td>$(XEsc $r.Tool)</td><td class='$cls'>$(XEsc $r.Sup)</td><td>$(XEsc $offv)</td><td>$(XEsc $r.Frames)</td><td>$(XEsc $r.RTime)</td><td>$(XEsc $r.FPS)</td><td>$(XEsc $mpixv)</td><td>$(XEsc $brv)</td><td>$(XEsc $psnrv)</td><td>$(XEsc $pavg)</td><td>$(XEsc $pmax)</td><td>$(XEsc $effv)</td><td>$(XEsc $r.Note)</td></tr>")
+                [void]$sb.Append("<tr><td>$(XEsc $r.Name)</td><td>$(XEsc $r.Res)</td><td>$(XEsc $r.Bit)</td><td>$(XEsc $r.Chroma)</td><td>$(XEsc $r.Tool)</td><td class='$cls'>$(XEsc $r.Sup)</td><td>$(XEsc $offv)</td><td>$(XEsc $r.Frames)</td><td>$(XEsc $r.RTime)</td><td>$(XEsc $r.FPS)</td><td>$(XEsc $mpixv)</td><td>$(XEsc $bwv)</td><td>$(XEsc $brv)</td><td>$(XEsc $psnrv)</td><td>$(XEsc $pavg)</td><td>$(XEsc $pmax)</td><td>$(XEsc $effv)</td><td>$(XEsc $r.Note)</td></tr>")
             }
             [void]$sb.Append('</tbody></table></div>')
 
-            [void]$sb.Append('<div class="legend">说明: 『支持』= 实测通过且经像素格式/硬件表面/客观画质 PSNR 核验; 『不支持』= 无对应硬件编解码器、回退软解被拦截或位深色度被驱动拒绝。综合性能采用几何平均帧率 (GeoMean FPS) 与像素吞吐率 (MPix/s)。</div>')
+            [void]$sb.Append('<div class="legend">说明: 『支持』= 实测通过且经像素格式/硬件表面/客观画质 PSNR 核验; 『不支持』= 无对应硬件编解码器、回退软解被拦截、画质异常或位深色度被驱动拒绝。为消除跨支持子集幸存者偏差，汇总拆分为：基础必测集 (1080p/4K 4:2:0 8/10-bit) 覆盖率加权 GeoMean FPS、全矩阵有效带宽吞吐 (不支持项计 0 均摊的 MPix/s 与位深色度加权 MB/s) 以及 1080p/4K/8K 分档独立几何均值。</div>')
             [void]$sb.Append('</div></body></html>')
             [System.IO.File]::WriteAllText("$base.html", $sb.ToString(), (New-Object System.Text.UTF8Encoding($true)))
             Log "可视化报告已生成: $base.html"
@@ -4045,7 +4842,9 @@ figure img{width:100%;height:auto;display:block;border-radius:6px}
         Log "       原始数据: $base.csv"
         $supMeasured = @($rows | Where-Object { $_.Sup -eq '支持' }).Count
         $supUnsup = @($rows | Where-Object { $_.Sup -eq '不支持' }).Count
-        Log "结果: 支持 $supMeasured 项, 不支持 $supUnsup 项 (共 $($rows.Count); 解码综合: $decSumTxt; 编码综合: $encSumTxt)"
+        Log "结果: 支持 $supMeasured 项, 不支持 $supUnsup 项 (共 $($rows.Count))"
+        Log "  解码汇总: $decSumTxt | 分档: $($decSum.TierText)"
+        Log "  编码汇总: $encSumTxt | 分档: $($encSum.TierText)"
         $mis = @()
         foreach ($r in $rows) {
             $off = switch ($r.Off) { '支持' { $true } '不支持' { $false } default { $null } }
@@ -4115,7 +4914,7 @@ function Build-SoloMatrix {
             $run = [pscustomobject]@{
                 Target=$Target; Label=$Label; Kind='解码'; CodecKey=$k; CodecName=$dn; Combo=$it.Combo
                 ResName=$it.ResName; ResW=$it.ResW; ResH=$it.ResH; InferredBy=$null
-                Args=$null; ProbeArgs=$null; ProbeOut=$null; ProbeLavfi=''; DecodePath=''; TimingNote=''; FeedLabel=''
+                Args=$null; ProbeArgs=$null; ProbeOut=$null; ProbeFrames=0; ProbeLavfi=''; DecodePath=''; TimingNote=''; FeedLabel=''
                 SeedFrames=0; ExpectHwSurface=$false; BitrateMbps=$null; PsnrDb=$null; VerifiedPix=''
                 ErrFile=(Join-Path $RunDir "solo_${k}_$($it.ResName)_$($it.Combo)_dec.err"); ProgFile=(Join-Path $RunDir "solo_${k}_$($it.ResName)_$($it.Combo)_dec.prog")
                 Proc=$null; Sw=$null; OutFile=$null; Frames=0; RTime=0; FPS=$null; Supported=$false; Note=""; Done=$false
@@ -4134,7 +4933,7 @@ function Build-SoloMatrix {
             $run = [pscustomobject]@{
                 Target=$Target; Label=$Label; Kind='编码'; CodecKey=$k; CodecName=$en; Combo=$it.Combo
                 ResName=$it.ResName; ResW=$it.ResW; ResH=$it.ResH; InferredBy=$null
-                Args=$null; ProbeArgs=$null; ProbeOut=$null; ProbeLavfi=''; DecodePath=''; TimingNote=''; FeedLabel=''
+                Args=$null; ProbeArgs=$null; ProbeOut=$null; ProbeFrames=0; ProbeLavfi=''; DecodePath=''; TimingNote=''; FeedLabel=''
                 SeedFrames=0; ExpectHwSurface=$false; BitrateMbps=$null; PsnrDb=$null; VerifiedPix=''
                 ErrFile=(Join-Path $RunDir "solo_${k}_$($it.ResName)_$($it.Combo)_enc.err"); ProgFile=(Join-Path $RunDir "solo_${k}_$($it.ResName)_$($it.Combo)_enc.prog")
                 Proc=$null; Sw=$null; OutFile=$null; Frames=0; RTime=0; FPS=$null; Supported=$false; Note=""; Done=$false
@@ -4188,6 +4987,11 @@ function Test-SingleCell($run) {
     # 防御: 兜住数组输入 (旧版查找用 @() 包裹时会传进 1 元素数组, 写属性会报错)
     if ($run -is [System.Array]) { $run = if ($run.Count) { $run[0] } else { $null } }
     if ($null -eq $run) { return }
+    if (-not (Test-FFmpeg)) {
+        $missMsg = if ($Script:FFmpegMissing) { $Script:FFmpegMissing } else { "未找到完整的 FFmpeg 8.0（程序目录或指定路径须同时包含可执行的 ffmpeg.exe 与 ffprobe.exe）。" }
+        [System.Windows.Forms.MessageBox]::Show($missMsg, '硬件保护协会编解码测试', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        return
+    }
     $subjects = @()
     foreach ($t in $Script:Targets) {
         $ck = $Script:CkByKey[$t.Key]
@@ -4242,6 +5046,7 @@ function Start-SoloSuite {
     $Script:ZeroCopyLoopBroken = @{}
     $Script:TinyProbePsnr      = @{}
     $Script:DecodeProbeCache   = @{}
+    $Script:PowerDisabled      = @{}
     $Script:IdleWatts          = $null
     # 分辨率矩阵: 显式 W/H (>0) 时只测这一档 (headless 快速验证); 否则按 1080p → 4K → 8K 依次增加
     $resList = @()
@@ -4278,7 +5083,7 @@ function Start-SoloSuite {
     Log "单卡全格式测试: $Label  分辨率: $resTxt  ${Fps}fps 预设=$Preset 质量=$Q  模式=$(Get-BenchModeLabel)"
     Log "主流格式: $codecTxt"
     Log "位深/色度组合: $(@($combos | ForEach-Object { Get-ComboName $_ }) -join ', ')"
-    Log "解码素材: 统一标准连续流样本 (src_v4, 600/360/180 帧受控码率 + 真位深色度噪点); 编码素材: 全分辨率标准噪点源"
+    Log "解码素材: 统一标准连续流样本 (src_v5, 60/60/45 帧长种子闭环控码 ±15%, 600/360/180 帧连续流); 编码素材: 全分辨率标准噪点源"
     Log "全部实测, 不推断跳过: 共 $($resList.Count) 分辨率 x $($combos.Count) 档位深/色度 x $(@($decKeys).Count + @($encKeys).Count) 个编解码器 = $($resList.Count * $combos.Count * (@($decKeys).Count + @($encKeys).Count)) 项 (串行防重入)"
 
     # ---- 结果矩阵 + 队列 (行=格式×解码/编码, 列=分辨率×位深/色度; 启动骨架也用它) ----
@@ -4359,7 +5164,7 @@ function Test-TinyDecodeProbe([string]$Target, [string]$CodecKey, [string]$PixKe
             $psnrDb = $null
             if ($Script:BenchSpeed -ne 'quick') {
                 $hwRamArgs = Get-HwDecodeRamArgs -Target $Target -CodecKey $CodecKey -LegacyNv:([bool]$att.LegacyNv) -ForceD3d:([bool]$att.ForceD3d)
-                $psnrDb = Measure-PairPsnr -CodedFile $SrcFile -RefLavfi '' -RefFile $SrcFile -HwDecArgs $hwRamArgs
+                $psnrDb = Measure-PairPsnr -CodedFile $SrcFile -RefLavfi '' -RefFile $SrcFile -HwDecArgs $hwRamArgs -PixFmt (Get-PixFmt $PixKey) -MaxFrames 8
                 if ($null -ne $psnrDb) {
                     $Script:TinyProbePsnr[$cacheKey] = $psnrDb
                     if ($psnrDb -lt 28.0) {
@@ -4398,6 +5203,7 @@ function Pre-Generate-Sources {
             if ($run.Kind -ne '解码' -or $run.Done -or $run.Missing) { continue }
             $pix = if ($run.Combo) { $run.Combo } else { '420-8' }
             if ($run.CodecKey -eq 'h264' -and $pix -match '-12$') { continue }
+            if ($SrcGen.ContainsKey($run.CodecKey) -and $SrcGen[$run.CodecKey].URL) { continue }
             $dec = Get-DecoderName $run.Target $run.CodecKey
             if (-not $dec -or $dec -eq '(无)') { continue }
             $pk = "$($run.CodecKey)|$pix"
@@ -4414,7 +5220,7 @@ function Pre-Generate-Sources {
                 $ck = $probeMap[$pk][0]; $px = $probeMap[$pk][1]
                 $lblStatus.Text = "微型预筛 ($pi/$($probeKeys.Count)): $($Script:CodecTitle[$ck]) $(Get-ComboName $px)..."
                 Set-StatusState 'running' ([math]::Round(100.0 * $pi / [math]::Max(1, $probeKeys.Count), 1))
-                $ext = if ($ck -eq 'vp9') { 'webm' } else { 'mkv' }
+                $ext = if ($SrcGen.ContainsKey($ck) -and $SrcGen[$ck].Ext) { [string]$SrcGen[$ck].Ext } else { 'mkv' }
                 $probeFile = Join-Path $Script:SrcDir ("src_probe_v4_${ck}_640x360_${px}.$ext")
                 try {
                     $tinySrc = New-Source -Codec $ck -W 640 -H 360 -Fps 30 -Frames 8 -PixKey $px -CustomFile $probeFile
@@ -4437,7 +5243,7 @@ function Pre-Generate-Sources {
         }
     }
 
-    # ---- 阶段 2: 并行预生成剩余所需的标准连续流解码素材 (src_v4_*) ----
+    # ---- 阶段 2: 并行预生成剩余所需的标准连续流解码素材 (src_v5_*) ----
     $worker = Join-Path $Script:Base 'gensrc-worker.ps1'
     if (-not (Test-Path -LiteralPath $worker)) { Log "提示: 未找到 $worker, 跳过素材预生成 (按原逻辑逐格现场生成)"; return }
     $need = New-Object 'System.Collections.Generic.HashSet[string]'
@@ -4445,14 +5251,15 @@ function Pre-Generate-Sources {
     foreach ($run in $Script:Runs) {
         if ($run.Kind -ne '解码' -or $run.Done) { continue }
         if ($run.CodecKey -eq 'h264' -and $run.Combo -match '-12$') { continue }
+        if ($SrcGen.ContainsKey($run.CodecKey) -and $SrcGen[$run.CodecKey].URL) { continue }
         if ($run.Missing) { continue }
         $dec = Get-DecoderName $run.Target $run.CodecKey
         if (-not $dec -or $dec -eq '(无)') { continue }
         $pix = if ($run.Combo) { $run.Combo } else { '420-8' }
-        $ext = if ($run.CodecKey -eq 'vp9') { 'webm' } else { 'mkv' }
+        $ext = if ($SrcGen.ContainsKey($run.CodecKey) -and $SrcGen[$run.CodecKey].Ext) { [string]$SrcGen[$run.CodecKey].Ext } else { 'mkv' }
         $sFrames = Get-SourceFrames $run.ResW $run.ResH
         $totFrames = Get-SourceTotalFrames $run.ResW $run.ResH $sFrames
-        $fname = "src_v4_$($run.CodecKey)_$($run.ResW)x$($run.ResH)_$($Script:SoloFps)_${totFrames}_$($pix).$ext"
+        $fname = "src_v5_$($run.CodecKey)_$($run.ResW)x$($run.ResH)_$($Script:SoloFps)_${totFrames}_$($pix).$ext"
         $shared = Join-Path $Script:SamplesDir $fname
         if ((Test-Path -LiteralPath $shared) -and ((Get-Item -LiteralPath $shared).Length -gt 4096)) { $reusedShared++; continue }
         $file = Join-Path $Script:SrcDir $fname
@@ -4465,7 +5272,7 @@ function Pre-Generate-Sources {
     if (-not $items.Count) { return }
     $par = [math]::Max(1, [math]::Min(6, [int]$env:NUMBER_OF_PROCESSORS))
     $queue = @($items)
-    Log "预生成标准解码素材 (src_v4): 共 $($items.Count) 个 (并行 $par 路; 可点『停止』取消)"
+    Log "预生成标准解码素材 (src_v5): 共 $($items.Count) 个 (并行 $par 路; 可点『停止』取消)"
     while ($queue.Count -or $Script:SrcProc.Count) {
         [System.Windows.Forms.Application]::DoEvents()
         if ($Script:StopGen) {
@@ -4502,7 +5309,11 @@ function Pre-Generate-Sources {
 
 # ---------------- 开始 / 停止 ----------------
 $btnStart.Add_Click({
-    if (-not $Script:FF -or -not (Test-Path -LiteralPath $Script:FF)) { [System.Windows.Forms.MessageBox]::Show("未找到 FFmpeg (程序目录应有 ffmpeg.exe, 或用 -FFmpeg 参数指定)"); return }
+    if (-not (Test-FFmpeg)) {
+        $missMsg = if ($Script:FFmpegMissing) { $Script:FFmpegMissing } else { "未找到完整的 FFmpeg 8.0（程序目录或指定路径须同时包含可执行的 ffmpeg.exe 与 ffprobe.exe）。" }
+        [System.Windows.Forms.MessageBox]::Show($missMsg, '硬件保护协会编解码测试', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        return
+    }
     $fps=30; $frames=60
     $preset='p4'; $q=23
 
@@ -4656,14 +5467,22 @@ $Form.Add_Shown({
         }
     }
     if (-not @($Script:GpuList).Count) { Log "提示: 未检测到硬件显卡, 只能用 CPU 软件对照 (-PowerProbe 可查看功耗源)。" }
-    Log "FFmpeg: $FFmpeg  (来源: $(if ($Script:FfFrom) { $Script:FfFrom } else { '?' }))"
+    $fpState = if ($Script:FFprobeOk) { 'ffprobe 可用' } else { '缺少/不可用 ffprobe.exe!' }
+    Log "FFmpeg: $FFmpeg  (版本: $($Script:FfVersionText), 来源: $(if ($Script:FfFrom) { $Script:FfFrom } else { '?' }), $fpState)"
+    if ($Script:PowerAutoBuildNote) { Log "自检: $($Script:PowerAutoBuildNote)" }
+    if ($Script:PowerLoadError) { Log "警告: $($Script:PowerLoadError)" }
+    if ($Script:FFmpegVersionWarn) { Log "警告: $($Script:FFmpegVersionWarn)" }
+    if ($Script:FFmpegMissing) { Log "警告: $($Script:FFmpegMissing)" }
     Log "工具就绪。请只勾选一张显卡: 点『开始跑分』一次跑完全部格子, 或直接点表格里任意一格单独测那一格。"
     Log "跑分参数: 30fps / 稳态差值测速；分辨率、位深、色度按上方勾选组合测试。"
     Log "运行结束会自动在 results 目录生成 xlsx + csv + 网页报告, 可用『导出报告』另存。"
     Log "功耗读取: 内置 NVIDIA NVML / Intel IGCL / AMD ADL 驱动接口；无需打开监控软件。功耗来源会标明整卡或芯片；驱动不支持时显示 N/A。"
-    if ($Script:FFmpegMissing) {
+    $startupAlerts = @()
+    if ($Script:FFmpegMissing) { $startupAlerts += $Script:FFmpegMissing }
+    if ($Script:FFmpegVersionWarn) { $startupAlerts += $Script:FFmpegVersionWarn }
+    if ($startupAlerts.Count -gt 0 -and -not $LayoutCheck) {
         try { Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue } catch { }
-        [System.Windows.Forms.MessageBox]::Show($Script:FFmpegMissing, '硬件保护协会编解码测试',
+        [System.Windows.Forms.MessageBox]::Show(($startupAlerts -join "`n`n"), '硬件保护协会编解码测试',
             [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
     }
     $Script:FilterReady = $true
@@ -4684,7 +5503,10 @@ $Form.Add_FormClosing({
 #  单卡全格式自检 (-SelfTestSolo): 开界面但不显示, 直接跑队列并打印报告
 # =====================================================================
 if ($SelfTestSolo) {
-    if (-not (Test-FFmpeg)) { throw "找不到 FFmpeg: $FFmpeg ($($Script:FFmpegMissing))" }
+    if (-not (Test-FFmpeg)) {
+        $reason = if ($Script:FFmpegMissing) { $Script:FFmpegMissing } else { "未找到完整的 FFmpeg 8.0（需同时具备可执行的 ffmpeg.exe 与 ffprobe.exe）" }
+        throw "FFmpeg 校验失败: $FFmpeg ($reason)"
+    }
     $want = if ($SelfTestSoloTarget) { $SelfTestSoloTarget } else { 'in' }
     $tgt = Resolve-TargetKey $want
     if (-not $tgt) {
@@ -4704,7 +5526,10 @@ if ($SelfTestSolo) {
     if (-not $lbl) { $lbl = 'GPU' }
     
     "== 单卡全格式自检: $lbl =="
-    "FFmpeg : $Script:FF  (来源: $(if ($Script:FfFrom) { $Script:FfFrom } else { '?' }))"
+    "FFmpeg : $Script:FF  (版本: $($Script:FfVersionText), 来源: $(if ($Script:FfFrom) { $Script:FfFrom } else { '?' }), ffprobe=可用)"
+    if ($Script:FFmpegVersionWarn) { "警告   : $($Script:FFmpegVersionWarn)" }
+    if ($Script:PowerAutoBuildNote) { "功耗模块: $($Script:PowerAutoBuildNote)" }
+    if ($Script:PowerLoadError) { "警告   : $($Script:PowerLoadError)" }
     "自检   : " + ((@($Script:Targets | ForEach-Object {
         if ($_.Kind -eq 'sw') { "CPU 软件=可用" }
         elseif ($_.Vendor -eq 'intel' -and $_.Usable) { "$($_.Full) (QSV 可用, DXGI=$($_.DxgiIndex))" }
