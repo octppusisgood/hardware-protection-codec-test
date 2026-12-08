@@ -24,7 +24,6 @@ public enum BenchPipelineMode
 
 public enum BenchSpeedTier
 {
-    Quick,
     Standard,
     Precision
 }
@@ -159,14 +158,13 @@ public sealed class BenchOptions
     public int Quality { get; set; } = 23;
     public int SourceFps { get; set; } = 30;
     public List<string> Codecs { get; set; } = ["h264", "hevc", "vp9", "av1"];
-    public List<string> Resolutions { get; set; } = ["1080p", "4K", "8K"];
-    public List<string> Combos { get; set; } = ["420-8", "420-10", "422-8", "422-10", "444-8", "444-10"];
+    public List<string> Resolutions { get; set; } = ["720p", "1080p", "4K", "8K"];
+    public List<string> Combos { get; set; } = ["420-8", "420-10", "420-12", "422-8", "422-10", "422-12", "444-8", "444-10", "444-12"];
     public bool IncludeDecode { get; set; } = true;
     public bool IncludeEncode { get; set; } = true;
 
     public double BenchDurationSeconds => SpeedTier switch
     {
-        BenchSpeedTier.Quick => 0.4,
         BenchSpeedTier.Precision => 5.0,
         _ => 2.0
     };
@@ -177,7 +175,6 @@ public sealed class BenchOptions
 
     public string SpeedTierLabel => SpeedTier switch
     {
-        BenchSpeedTier.Quick => "快速体检 (仅测支持性)",
         BenchSpeedTier.Precision => "精准跑分 (稳态 5 秒/格)",
         _ => "标准跑分 (稳态 2 秒/格)"
     };

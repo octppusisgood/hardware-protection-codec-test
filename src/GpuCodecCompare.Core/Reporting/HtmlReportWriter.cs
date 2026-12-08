@@ -10,14 +10,15 @@ public static class HtmlReportWriter
     public static void Write(
         string path,
         BenchmarkSessionReport report,
-        IReadOnlyList<(string KindLabel, string MetricLabel, string FilePath)> charts)
+        byte[]? combinedChartPng,
+        string? chartDownloadName = null)
     {
         var decRows = report.Rows.Where(r => r.Direction == CodecDirection.Decode).ToList();
         var encRows = report.Rows.Where(r => r.Direction == CodecDirection.Encode).ToList();
         var decSum = SummaryCalculator.SummarizeDirection(decRows);
         var encSum = SummaryCalculator.SummarizeDirection(encRows);
         var peaks = SummaryCalculator.ComputePeakRows(report.Rows);
-        bool hasAnyPower = report.Rows.Any(r => r.PowerAvgW.HasValue);
+        bool hasAnyPower = report.Rows.Any(r => r.PowerAvgW is > 0);
 
         var sb = new StringBuilder(32_768);
         sb.AppendLine("<!DOCTYPE html>");
@@ -28,9 +29,13 @@ public static class HtmlReportWriter
   :root { --bg:#f8fafc; --card:#ffffff; --text:#0f172a; --muted:#475569; --border:#e2e8f0; --ok:#047857; --okbg:#ecfdf5; --no:#b91c1c; --nobg:#fef2f2; --accent:#2563eb; }
   * { box-sizing:border-box; }
   body { margin:0; padding:24px; background:var(--bg); color:var(--text); font:14px/1.55 "Microsoft YaHei UI", "Segoe UI", sans-serif; }
-  .wrap { max-width:1280px; margin:0 auto; }
+  .wrap { max-width:1440px; margin:0 auto; }
   h1 { margin:0 0 8px; font-size:24px; }
   h2 { margin:28px 0 12px; font-size:18px; border-left:4px solid var(--accent); padding-left:10px; }
+  .section-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:28px 0 12px; }
+  .section-head h2 { margin:0; }
+  .btn-dl { display:inline-block; background:var(--accent); color:#fff; text-decoration:none; font-size:13px; font-weight:600; padding:6px 14px; border-radius:6px; }
+  .btn-dl:hover { background:#1d4ed8; }
   .sub { color:var(--muted); margin-bottom:18px; }
   .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:12px; margin-bottom:20px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
@@ -44,9 +49,8 @@ public static class HtmlReportWriter
   .ok { color:var(--ok); background:var(--okbg); font-weight:600; border-radius:4px; padding:2px 7px; display:inline-block; }
   .no { color:var(--no); background:var(--nobg); font-weight:600; border-radius:4px; padding:2px 7px; display:inline-block; }
   .num { font-family:Consolas, monospace; text-align:right; white-space:nowrap; }
-  .charts { display:grid; grid-template-columns:1fr; gap:16px; }
-  .chart-card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:12px; text-align:center; }
-  .chart-card img { max-width:100%; height:auto; }
+  .chart-card { background:#0b1120; border:1px solid #1e293b; border-radius:12px; padding:12px; text-align:center; overflow-x:auto; }
+  .chart-card img { max-width:100%; height:auto; display:block; margin:0 auto; border-radius:6px; }
   .legend { color:var(--muted); font-size:12px; margin-top:8px; }
 </style>
 </head><body><div class="wrap">
@@ -77,17 +81,18 @@ public static class HtmlReportWriter
         }
         sb.AppendLine("</tbody></table>");
 
-        // Embedded PNG Charts
-        if (charts.Count > 0)
+        // Single Merged High-Resolution Dashboard Chart (Matrix + Decode/Encode FPS + Power)
+        if (combinedChartPng is { Length: > 0 })
         {
-            sb.AppendLine("<h2>性能与能效图表</h2><div class=\"charts\">");
-            foreach (var c in charts)
-            {
-                if (!File.Exists(c.FilePath)) continue;
-                string b64 = Convert.ToBase64String(File.ReadAllBytes(c.FilePath));
-                sb.AppendLine($"<div class=\"chart-card\"><img alt=\"{E(c.KindLabel + " " + c.MetricLabel)}\" src=\"data:image/png;base64,{b64}\" /></div>");
-            }
+            string b64 = Convert.ToBase64String(combinedChartPng);
+            string dlName = string.IsNullOrWhiteSpace(chartDownloadName)
+                ? $"{CodecCatalog.GetSafeFileLabel(report.Target.ShortName)}-全格式总览大图.png"
+                : chartDownloadName;
+            sb.AppendLine("<div class=\"section-head\">");
+            sb.AppendLine("  <h2>全格式性能与功耗合并总览大图</h2>");
+            sb.AppendLine($"  <a class=\"btn-dl\" download=\"{E(dlName)}\" href=\"data:image/png;base64,{b64}\">下载合并大图 (PNG)</a>");
             sb.AppendLine("</div>");
+            sb.AppendLine($"<div class=\"chart-card\"><img alt=\"{E(report.Target.ShortName + " 全格式性能与功耗合并总览大图")}\" src=\"data:image/png;base64,{b64}\" /></div>");
         }
 
         // Native D3D11 / MF Driver Capability Table (if probed)

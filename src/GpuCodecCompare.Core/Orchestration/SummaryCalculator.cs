@@ -64,7 +64,7 @@ public static class SummaryCalculator
         string coreText = coreTotal == 0
             ? "未包含基础必测集 (1080p/4K 4:2:0 8/10-bit)"
             : coreValid.Count == 0
-                ? (coreSup > 0 ? $"已通过 {coreSup}/{coreTotal} (快速体检无FPS)" : $"0 FPS (覆盖 0/{coreTotal})")
+                ? (coreSup > 0 ? $"已通过 {coreSup}/{coreTotal}" : $"0 FPS (覆盖 0/{coreTotal})")
                 : coreValid.Count == coreTotal
                     ? $"{coreGeo:0.0} FPS (覆盖 {coreValid.Count}/{coreTotal})"
                     : $"{coreAdj:0.0} FPS (覆盖 {coreValid.Count}/{coreTotal} · 支持项均值 {coreGeo:0.0} FPS)";

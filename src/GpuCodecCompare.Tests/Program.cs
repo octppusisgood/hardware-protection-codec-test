@@ -1,4 +1,3 @@
-using System.IO.Compression;
 using GpuCodecCompare.Core.Engines;
 using GpuCodecCompare.Core.Hardware;
 using GpuCodecCompare.Core.Models;
@@ -29,7 +28,6 @@ if (args.Length >= 2 && args[0].Equals("--run", StringComparison.OrdinalIgnoreCa
     var exp = ReportExportService.ExportAll(outDir, rep);
     Console.WriteLine($"EXPORTED_CSV={exp.CsvPath}");
     Console.WriteLine($"EXPORTED_HTML={exp.HtmlPath}");
-    Console.WriteLine($"EXPORTED_XLSX={exp.XlsxPath}");
     return 0;
 }
 
@@ -100,16 +98,42 @@ string d3d11GenuineHwStderr =
     "Output #0, null, to 'pipe:':\n  Stream #0:0(und): Video: wrapped_avframe, d3d11(progressive), 640x360";
 Assert(!FfmpegCodecEngine.TestDecodeSwFallback(d3d11GenuineHwStderr, expectHwSurface: true), "TestDecodeSwFallback accepts genuine D3D11VA d3d11 hardware surface output");
 
-// 4. Source Bitrate Spec lengths (1800 / 960 / 360) & Optimization ⑤ Resolution×Chroma×BitDepth formula
+// 4. Source Bitrate Spec lengths (2400 / 1800 / 960 / 360) & Resolution×Chroma×BitDepth formula (incl. 720p & 12-bit)
 Assert(new BenchOptions().UniformBitrate, "BenchOptions.UniformBitrate defaults to true");
+Assert(!Enum.GetNames<BenchSpeedTier>().Contains("Quick"), "Quick speed tier removed; only Standard (2s) and Precision (5s) remain");
+Assert(CodecCatalog.Resolutions.ContainsKey("720p") && CodecCatalog.Resolutions["720p"].Width == 1280 && CodecCatalog.Resolutions["720p"].Height == 720 && CodecCatalog.GetResolutionRank("720p") == 0,
+    "720p (1280x720) resolution registered with Rank 0");
+Assert(CodecCatalog.Combos["420-12"].RawBytesPerPixel == 2.25 && CodecCatalog.Combos["422-12"].RawBytesPerPixel == 3.0 && CodecCatalog.Combos["444-12"].RawBytesPerPixel == 4.5,
+    "12-bit RawBytesPerPixel weighted bandwidth factors = 2.25 / 3.0 / 4.5");
+Assert(FfmpegCodecEngine.GetHwDecodeDownloadPixFmt(GpuVendor.Intel, "420-12") == "p012le" &&
+       FfmpegCodecEngine.GetHwDecodeDownloadPixFmt(GpuVendor.Intel, "422-12") == "y212le" &&
+       FfmpegCodecEngine.GetHwDecodeDownloadPixFmt(GpuVendor.Intel, "444-12") == "xv36le" &&
+       FfmpegCodecEngine.GetHwDecodeDownloadPixFmt(GpuVendor.Nvidia, "420-12") == "p012le" &&
+       FfmpegCodecEngine.GetHwDecodeDownloadPixFmt(GpuVendor.Nvidia, "422-12") == "p212le" &&
+       FfmpegCodecEngine.GetHwDecodeDownloadPixFmt(GpuVendor.Nvidia, "444-12") == "yuv444p12msble",
+    "12-bit GetHwDecodeDownloadPixFmt maps to genuine 12-bit surfaces (never 8-bit nv12)");
+Assert(OfficialNvidiaMatrix.Lookup(rtx5090, CodecDirection.Decode, "hevc", "420-12", 3840, 2160) == "支持" &&
+       OfficialNvidiaMatrix.Lookup(rtx5090, CodecDirection.Decode, "hevc", "422-12", 3840, 2160) == "支持" &&
+       OfficialNvidiaMatrix.Lookup(rtx5090, CodecDirection.Decode, "hevc", "444-12", 3840, 2160) == "支持" &&
+       OfficialNvidiaMatrix.Lookup(rtx5090, CodecDirection.Decode, "vp9", "420-12", 3840, 2160) == "支持" &&
+       OfficialNvidiaMatrix.Lookup(rtx5090, CodecDirection.Decode, "av1", "420-12", 3840, 2160) == "不支持" &&
+       OfficialNvidiaMatrix.Lookup(rtx5090, CodecDirection.Encode, "hevc", "420-12", 3840, 2160) == "不支持",
+    "OfficialNvidiaMatrix accurately reflects 12-bit NVDEC support and 12-bit NVENC non-support");
 Assert(CodecCatalog.GetTargetBitrateMbps(640, 360, "420-8") == 6.0, "640x360 pre-screen bitrate = 6.0 Mbps");
+Assert(CodecCatalog.GetTargetBitrateMbps(1280, 720, "420-8") == 8.0 &&
+       CodecCatalog.GetTargetBitrateMbps(1280, 720, "420-10") == 9.6 &&
+       CodecCatalog.GetTargetBitrateMbps(1280, 720, "420-12") == 11.2 &&
+       CodecCatalog.GetTargetBitrateMbps(1280, 720, "444-12") == 16.8,
+    "720p calibrated bitrate formula = 8.0/9.6/11.2/.../16.8 Mbps");
 Assert(CodecCatalog.GetTargetBitrateMbps(1920, 1080, "420-8") == 15.0 &&
        CodecCatalog.GetTargetBitrateMbps(1920, 1080, "420-10") == 18.0 &&
+       CodecCatalog.GetTargetBitrateMbps(1920, 1080, "420-12") == 21.0 &&
        CodecCatalog.GetTargetBitrateMbps(1920, 1080, "422-8") == 18.75 &&
        CodecCatalog.GetTargetBitrateMbps(1920, 1080, "422-10") == 22.5 &&
        CodecCatalog.GetTargetBitrateMbps(1920, 1080, "444-8") == 22.5 &&
-       CodecCatalog.GetTargetBitrateMbps(1920, 1080, "444-10") == 27.0,
-    "1080p calibrated bitrate formula = 15/18/18.75/22.5/22.5/27 Mbps");
+       CodecCatalog.GetTargetBitrateMbps(1920, 1080, "444-10") == 27.0 &&
+       CodecCatalog.GetTargetBitrateMbps(1920, 1080, "444-12") == 31.5,
+    "1080p calibrated bitrate formula = 15/18/21/.../31.5 Mbps");
 Assert(CodecCatalog.GetTargetBitrateMbps(3840, 2160, "420-8") == 50.0 &&
        CodecCatalog.GetTargetBitrateMbps(3840, 2160, "420-10") == 60.0 &&
        CodecCatalog.GetTargetBitrateMbps(3840, 2160, "444-10") == 90.0,
@@ -127,6 +151,7 @@ Assert(nvFairArgs.Contains("-b:v 18000k") && nvFairArgs.Contains("-maxrate 22500
 var amdFairArgs = string.Join(" ", FfmpegCodecEngine.BuildEncoderCodecArgs(amdGpu, "hevc", "420-10", 1920, 1080, new BenchOptions { UniformBitrate = true }));
 Assert(amdFairArgs.Contains("-rc vbr_peak") && amdFairArgs.Contains("-b:v 18000k") && amdFairArgs.Contains("-maxrate 22500k") && amdFairArgs.Contains("-bufsize 27000k") && amdFairArgs.Contains("-g 60"),
     "AMD UniformBitrate aligns vbr_peak + 1.25x maxrate + 1.5x bufsize + GOP 60");
+Assert(SourceMediaManager.GetSourceBitrateSpec(1280, 720).TargetFrames == 2400, "720p single-file target frames = 2400");
 Assert(SourceMediaManager.GetSourceBitrateSpec(1920, 1080).TargetFrames == 1800, "1080p single-file target frames = 1800");
 Assert(SourceMediaManager.GetSourceBitrateSpec(3840, 2160).TargetFrames == 960, "4K single-file target frames = 960");
 Assert(SourceMediaManager.GetSourceBitrateSpec(7680, 4320).TargetFrames == 360, "8K single-file target frames = 360");
@@ -194,25 +219,17 @@ var report = new BenchmarkSessionReport
     Rows = syntheticRows
 };
 var exported = ReportExportService.ExportAll(tmpOut, report);
+var exportedFiles = Directory.GetFiles(tmpOut).Select(Path.GetFileName).OrderBy(x => x).ToList();
 Assert(File.Exists(exported.CsvPath), "CSV report exported");
 Assert(File.Exists(exported.HtmlPath), "HTML report exported");
-Assert(File.Exists(exported.XlsxPath), "XLSX report exported");
-Assert(exported.PngPaths.Count == 3, "PNG exporter generated Matrix Table PNG + 2 FPS charts (skipped empty power charts)");
-Assert(exported.PngPaths.Any(p => p.EndsWith("-结果矩阵图.png", StringComparison.OrdinalIgnoreCase) && File.Exists(p) && new FileInfo(p).Length > 4096),
-    "Matrix Table PNG (结果矩阵图.png) exported cleanly");
+Assert(exportedFiles.Count == 2 && !exportedFiles.Any(f => f!.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase)) && !exportedFiles.Any(f => f!.EndsWith(".png", StringComparison.OrdinalIgnoreCase)),
+    $"Export directory contains only 1 CSV + 1 HTML (no .xlsx or loose .png files; actual={string.Join(", ", exportedFiles)})");
 
 string htmlText = File.ReadAllText(exported.HtmlPath);
 Assert(!htmlText.Contains("均值功耗(W)"), "HTML report hides empty power columns when no power readings exist");
 Assert(htmlText.Contains("99.9 dB"), "HTML report includes 99.9 dB = ∞ legend");
-
-using (var zip = ZipFile.OpenRead(exported.XlsxPath))
-{
-    var chartEntries = zip.Entries.Where(e => e.FullName.StartsWith("xl/charts/chart")).ToList();
-    Assert(chartEntries.Count == 2, "XLSX workbook contains exactly 2 native Excel charts (skipped empty power charts)");
-    using var sr = new StreamReader(chartEntries[0].Open());
-    string chartXml = sr.ReadToEnd();
-    Assert(chartXml.Contains("$A$4:$A$4") && chartXml.Contains("$B$4:$B$4"), "XLSX chart row formula points to exact data rows");
-}
+int embeddedImgCount = System.Text.RegularExpressions.Regex.Matches(htmlText, @"<img\s+[^>]*src=""data:image/png;base64,").Count;
+Assert(embeddedImgCount == 1, $"HTML report embeds exactly 1 unified merged dashboard chart image (actual={embeddedImgCount})");
 
 // 7. Real end-to-end FFmpeg software decode + encode smoke test (if ffmpeg available)
 if (locator.IsAvailable)
@@ -223,17 +240,17 @@ if (locator.IsAvailable)
     var opts = new BenchOptions
     {
         EngineMode = BenchEngineMode.Ffmpeg,
-        SpeedTier = BenchSpeedTier.Quick,
+        SpeedTier = BenchSpeedTier.Standard,
         EnablePowerSampling = false,
         Codecs = ["h264"],
-        Resolutions = ["1080p"],
+        Resolutions = ["720p"],
         Combos = ["420-8"],
         IncludeDecode = true,
         IncludeEncode = true
     };
     var plan = runner.BuildMatrixPlan(swTarget, opts);
     var liveReport = await runner.RunSuiteAsync(swTarget, opts, plan, null, null, null, CancellationToken.None);
-    Assert(liveReport.Rows.Count == 2 && liveReport.Rows.All(r => r.Supported), "Live FFmpeg E2E software H.264 1080p decode+encode passed");
+    Assert(liveReport.Rows.Count == 2 && liveReport.Rows.All(r => r.Supported && r.Fps is > 0), "Live FFmpeg E2E software H.264 720p steady-state decode+encode passed");
 
     // 8. Live Windows Native D3D11 + Media Foundation HW MFT E2E test on local physical GPU!
     if (firstHwGpu != null)
@@ -295,30 +312,53 @@ if (locator.IsAvailable)
                 $"Native MF Probe rejects HEVC 4:2:2 8/10-bit silent down-conversion on {firstHwGpu.ShortName} ({string.Join("; ", nvHevc422Caps.Select(c => $"{c.ComboKey}:{c.EncodeDetail}"))})");
         }
 
-        // 9. Live FFmpeg Engine hardware decode + VRAM zero-copy encode + fail-closed 8K H.264 + scoped power verification
+        // 9. Live FFmpeg Engine hardware decode (incl. 720p & genuine 12-bit verification!) + VRAM zero-copy encode + fail-closed 8K H.264 + scoped power verification
+        var native12Caps = await nativeEngine.ProbeCapabilitiesAsync(firstHwGpu, ["h264", "hevc", "av1"], ["720p"], ["420-12"], CancellationToken.None);
+        Assert(native12Caps.Count == 3 && !native12Caps.First(c => c.CodecKey == "h264").D3d11DecodeSupported && !native12Caps.First(c => c.CodecKey == "av1").D3d11DecodeSupported,
+            $"Native D3D11 12-bit probe never falsely maps AV1/H.264 12-bit to 8/10-bit profiles on {firstHwGpu.ShortName}");
+
         var ffHwOpts = new BenchOptions
         {
             EngineMode = BenchEngineMode.Ffmpeg,
             PipelineMode = BenchPipelineMode.GpuOnly,
-            SpeedTier = BenchSpeedTier.Quick,
+            SpeedTier = BenchSpeedTier.Standard,
             EnablePowerSampling = false,
             Codecs = ["h264", "hevc", "av1"],
-            Resolutions = ["1080p"],
-            Combos = ["420-8", "444-8"],
+            Resolutions = ["720p"],
+            Combos = ["420-8", "444-8", "420-12"],
             IncludeDecode = true,
             IncludeEncode = false
         };
         var ffPlan = runner.BuildMatrixPlan(firstHwGpu, ffHwOpts);
         var ffReport = await runner.RunSuiteAsync(firstHwGpu, ffHwOpts, ffPlan, null, null, msg => Console.WriteLine("    " + msg), CancellationToken.None);
         var ffH264 = ffReport.Rows.First(r => r.CodecKey == "h264" && r.ComboKey == "420-8");
+        var ffH264_12 = ffReport.Rows.First(r => r.CodecKey == "h264" && r.ComboKey == "420-12");
         var ffHevc444 = ffReport.Rows.First(r => r.CodecKey == "hevc" && r.ComboKey == "444-8");
+        var ffHevc12 = ffReport.Rows.First(r => r.CodecKey == "hevc" && r.ComboKey == "420-12");
         var ffAv1 = ffReport.Rows.First(r => r.CodecKey == "av1" && r.ComboKey == "420-8");
-        Assert(ffH264.Supported && ffH264.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode H.264 1080p 4:2:0 passed (PSNR={ffH264.PsnrDb:F1} dB)");
+        var ffAv1_12 = ffReport.Rows.First(r => r.CodecKey == "av1" && r.ComboKey == "420-12");
+        Assert(ffH264.Supported && ffH264.Fps is > 30 && ffH264.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode H.264 720p 4:2:0 passed ({ffH264.Fps:F1} FPS, PSNR={ffH264.PsnrDb:F1} dB)");
+        Assert(!ffH264_12.Supported && ffH264_12.State == CellRunState.Unsupported, "Live FFmpeg HW Decode H.264 720p 12-bit cleanly marked Unsupported (not Error)");
         if (CapDec("hevc", "444-8"))
-            Assert(ffHevc444.Supported && ffHevc444.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode HEVC 1080p 4:4:4 passed (PSNR={ffHevc444.PsnrDb:F1} dB)");
+            Assert(ffHevc444.Supported && ffHevc444.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode HEVC 720p 4:4:4 passed ({ffHevc444.Fps:F1} FPS, PSNR={ffHevc444.PsnrDb:F1} dB)");
         else
-            Assert(!ffHevc444.Supported, $"Live FFmpeg HW Decode HEVC 1080p 4:4:4 properly rejected on {firstHwGpu.ShortName}");
-        Assert(ffAv1.Supported && ffAv1.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode AV1 1080p 4:2:0 passed (PSNR={ffAv1.PsnrDb:F1} dB)");
+            Assert(!ffHevc444.Supported, $"Live FFmpeg HW Decode HEVC 720p 4:4:4 properly rejected on {firstHwGpu.ShortName}");
+        if (firstHwGpu.Vendor is GpuVendor.Intel or GpuVendor.Nvidia)
+            Assert(ffHevc12.Supported && ffHevc12.Fps is > 30 && ffHevc12.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode HEVC 720p 12-bit 4:2:0 verified lossless ({ffHevc12.Fps:F1} FPS, PSNR={ffHevc12.PsnrDb:F1} dB)");
+        Assert(ffAv1.Supported && ffAv1.Fps is > 30 && ffAv1.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode AV1 720p 4:2:0 passed ({ffAv1.Fps:F1} FPS, PSNR={ffAv1.PsnrDb:F1} dB)");
+        Assert(!ffAv1_12.Supported && ffAv1_12.State == CellRunState.Unsupported, $"Live FFmpeg HW Decode AV1 720p 12-bit properly rejected on {firstHwGpu.ShortName} ({ffAv1_12.Note})");
+
+        // Verify 12-bit HW Encode rejects silent 10-bit/8-bit down-conversion
+        var enc12ProbeCell = new BenchCellResult
+        {
+            Id = "test-enc12-guard", Target = firstHwGpu, EngineMode = BenchEngineMode.Ffmpeg, Direction = CodecDirection.Encode,
+            CodecKey = "hevc", CodecTitle = "HEVC", ResolutionName = "720p", Width = 1280, Height = 720,
+            ComboKey = "420-12", ChromaLabel = "4:2:0", BitLabel = "12-bit"
+        };
+        var ffEnc12Engine = new FfmpegCodecEngine(locator, srcMgr);
+        await ffEnc12Engine.RunCellAsync(enc12ProbeCell, new BenchOptions { EngineMode = BenchEngineMode.Ffmpeg, PipelineMode = BenchPipelineMode.GpuOnly, SpeedTier = BenchSpeedTier.Standard, EnablePowerSampling = false }, null, _ => { }, CancellationToken.None);
+        Assert(!enc12ProbeCell.Supported && enc12ProbeCell.State == CellRunState.Unsupported,
+            $"Live FFmpeg HW Encode HEVC 720p 12-bit rejects silent 10-bit downgrade on {firstHwGpu.ShortName} ({enc12ProbeCell.Note})");
 
         // Fix 1 + Fix 3 + Fix 4 live check: FFmpeg Standard 1080p HEVC 8-bit 4:2:0 encode uses VRAM zero-copy, normalized PSNR >= 34 dB, and invokes scoped power callback
         int scopeOpens = 0;
@@ -364,7 +404,7 @@ if (locator.IsAvailable)
                 {
                     EngineMode = BenchEngineMode.Ffmpeg,
                     PipelineMode = BenchPipelineMode.GpuOnly,
-                    SpeedTier = BenchSpeedTier.Quick,
+                    SpeedTier = BenchSpeedTier.Standard,
                     EnablePowerSampling = false,
                     Codecs = ["h264"],
                     Resolutions = ["8K"],

@@ -63,8 +63,9 @@ public sealed class SourceMediaManager
         double targetMbps = CodecCatalog.GetTargetBitrateMbps(w, h, comboKey);
         int targetFrames = (w > 3840 || h > 2160) ? 360
                          : (w > 1920 || h > 1080) ? 960
+                         : (w > 1280 || h > 720)  ? 1800
                          : (w <= 640 && h <= 384) ? 0
-                         : 1800;
+                         : 2400;
         return new(
             targetMbps,
             CodecCatalog.FormatBitrateK(targetMbps),
@@ -114,6 +115,8 @@ public sealed class SourceMediaManager
         if (!_locator.IsAvailable) return null;
         var codec = CodecCatalog.Codecs[codecKey];
         var combo = CodecCatalog.Combos[comboKey];
+        if (codecKey.Equals("h264", StringComparison.OrdinalIgnoreCase) && combo.BitDepth >= 12)
+            return null;
         string mux = codec.ContainerExt == "webm" ? "webm" : "matroska";
         string probePath = Path.Combine(RunDir, $"ephemeral_probe_{codecKey}_{w}x{h}_{comboKey}_{Guid.NewGuid():N}.{codec.ContainerExt}");
         double reqMbps = CodecCatalog.GetTargetBitrateMbps(w, h, comboKey);
@@ -193,6 +196,8 @@ public sealed class SourceMediaManager
 
         var codec = CodecCatalog.Codecs[codecKey];
         var combo = CodecCatalog.Combos[comboKey];
+        if (codecKey.Equals("h264", StringComparison.OrdinalIgnoreCase) && combo.BitDepth >= 12)
+            throw new InvalidOperationException("无法生成 12-bit H.264 测试片源：标准 libx264 最高仅支持 10-bit（消费级与工作站 GPU 硬件亦均不支持 12-bit H.264）");
         int seedFrames = customFrames > 0 ? customFrames : GetSeedFrames(w, h);
         var spec = GetSourceBitrateSpec(w, h, comboKey);
         int totalFrames = (customFrames > 0 || spec.TargetFrames <= seedFrames)

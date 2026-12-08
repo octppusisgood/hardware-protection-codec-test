@@ -150,10 +150,13 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             {
                 "420-8" => "nv12",
                 "420-10" => "p010le",
+                "420-12" => "p012le",
                 "422-8" => "nv16",
                 "422-10" => "p210le",
+                "422-12" => "p212le",
                 "444-8" => "yuv444p",
                 "444-10" => "yuv444p10msble",
+                "444-12" => "yuv444p12msble",
                 _ => "nv12"
             };
         }
@@ -161,10 +164,13 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         {
             "420-8" => "nv12",
             "420-10" => "p010le",
+            "420-12" => "p012le",
             "422-8" => "yuyv422",
             "422-10" => "y210le",
+            "422-12" => "y212le",
             "444-8" => "vuyx",
             "444-10" => "xv30le",
+            "444-12" => "xv36le",
             _ => "nv12"
         };
     }
@@ -275,17 +281,19 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
     {
         GpuVendor.Nvidia => comboKey switch
         {
-            "420-8" => "nv12", "420-10" => "p010le", "422-8" => "yuv422p", "422-10" => "yuv422p10le",
-            "444-8" => "yuv444p", "444-10" => "yuv444p16le", _ => null
+            "420-8" => "nv12", "420-10" => "p010le", "420-12" => "p016le",
+            "422-8" => "yuv422p", "422-10" => "yuv422p10le", "422-12" => "yuv422p16le",
+            "444-8" => "yuv444p", "444-10" => "yuv444p16le", "444-12" => "yuv444p16le", _ => null
         },
         GpuVendor.Intel => comboKey switch
         {
-            "420-8" => "nv12", "420-10" => "p010le", "422-8" => "yuyv422", "422-10" => "y210le",
-            "444-8" => "vuyx", "444-10" => "xv30le", _ => null
+            "420-8" => "nv12", "420-10" => "p010le", "420-12" => "p012le",
+            "422-8" => "yuyv422", "422-10" => "y210le", "422-12" => "y212le",
+            "444-8" => "vuyx", "444-10" => "xv30le", "444-12" => "xv36le", _ => null
         },
         GpuVendor.Amd => comboKey switch
         {
-            "420-8" => "nv12", "420-10" => "p010le", _ => null
+            "420-8" => "nv12", "420-10" => "p010le", "420-12" => "p012le", _ => null
         },
         _ => null
     };
@@ -327,6 +335,15 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
 
         if (cell.Target.IsSoftware)
             return true;
+
+        if (cell.CodecKey.Equals("h264", StringComparison.OrdinalIgnoreCase) &&
+            CodecCatalog.Combos.TryGetValue(cell.ComboKey, out var h264Combo) && h264Combo.BitDepth >= 12)
+        {
+            cell.Supported = false;
+            cell.State = CellRunState.Unsupported;
+            cell.Note = "硬件解码器不支持 12-bit H.264 规格";
+            return false;
+        }
 
         // 1. Fast 640x360 pre-screen to reject unsupported chroma/bit-depth before full-res source generation
         string tinyKey = $"{cell.Target.Key}|{cell.CodecKey}|{cell.ComboKey}";
@@ -432,6 +449,14 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
 
         var combo = CodecCatalog.Combos[cell.ComboKey];
 
+        if (!cell.Target.IsSoftware && cell.CodecKey.Equals("h264", StringComparison.OrdinalIgnoreCase) && combo.BitDepth >= 12)
+        {
+            cell.Supported = false;
+            cell.State = CellRunState.Unsupported;
+            cell.Note = "硬件解码器不支持 12-bit H.264 规格";
+            return;
+        }
+
         // Step 1: Tiny 640x360 pre-screen (hardware only) to reject unsupported chroma/bitdepth fast
         if (!cell.Target.IsSoftware)
         {
@@ -481,11 +506,11 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
 
         // Step 2: Run steady-state benchmark
         bool zeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly && !cell.Target.IsSoftware;
-        string? concatFile = options.SpeedTier == BenchSpeedTier.Quick ? null : _sourceManager.CreateConcatLoopFile(sourceFile, 80);
+        string concatFile = _sourceManager.CreateConcatLoopFile(sourceFile, 80);
         var args = BuildDecodeArgs(cell.Target, cell.CodecKey, sourceFile, zeroCopy,
-            maxFrames: options.SpeedTier == BenchSpeedTier.Quick ? 16 : 0, concatFile: concatFile);
+            maxFrames: 0, concatFile: concatFile);
 
-        var runRes = await ExecuteTimedFfmpegAsync(args, options.BenchDurationSeconds, options.SpeedTier == BenchSpeedTier.Quick, ct, beginSteadyPowerScope);
+        var runRes = await ExecuteTimedFfmpegAsync(args, options.BenchDurationSeconds, quickMode: false, ct, beginSteadyPowerScope);
 
         if (!cell.Target.IsSoftware && TestDecodeSwFallback(runRes.StdErr, expectHwSurface: zeroCopy))
         {
@@ -540,7 +565,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         cell.State = CellRunState.Supported;
         cell.Frames = runRes.Frames;
         cell.ElapsedSeconds = Math.Round(runRes.ElapsedSec, 2);
-        cell.Fps = options.SpeedTier == BenchSpeedTier.Quick ? null : Math.Round(runRes.Fps, 1);
+        cell.Fps = Math.Round(runRes.Fps, 1);
         cell.PsnrDb = verifiedPsnr.HasValue ? Math.Round(verifiedPsnr.Value, 1) : null;
 
         string modeTag = cell.Target.IsSoftware ? "CPU软解" : (zeroCopy ? "纯显卡·显存零拷回" : "平台综合·拷回内存");
@@ -648,17 +673,6 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             cell.BitrateMbps = probeBitrateMbps;
             cell.PsnrDb = roundedPsnr;
             cell.Note = $"编码器输出画面严重失真 (PSNR {roundedPsnr:F1}dB < 25dB)";
-            return;
-        }
-
-        if (options.SpeedTier == BenchSpeedTier.Quick)
-        {
-            cell.Supported = true;
-            cell.State = CellRunState.Supported;
-            cell.Frames = 24;
-            cell.BitrateMbps = probeBitrateMbps;
-            cell.PsnrDb = psnr.HasValue ? Math.Round(psnr.Value, 1) : null;
-            cell.Note = $"实测输出 {info.PixFmt} · 码率 {probeBitrateMbps:F2}Mbps" + (cell.PsnrDb.HasValue ? $" · PSNR {cell.PsnrDb:F1}dB" : "");
             return;
         }
 
@@ -944,7 +958,9 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             string filterGraph;
             if (!string.IsNullOrEmpty(dlFmt))
             {
-                string cmpFmt = dlFmt.Equals("yuv444p10msble", StringComparison.OrdinalIgnoreCase) ? "yuv444p10le" : dlFmt;
+                string cmpFmt = dlFmt.Equals("yuv444p10msble", StringComparison.OrdinalIgnoreCase) ? "yuv444p10le"
+                              : dlFmt.Equals("yuv444p12msble", StringComparison.OrdinalIgnoreCase) ? "yuv444p12le"
+                              : dlFmt;
                 string extraCmp = cmpFmt != dlFmt ? $",format={cmpFmt}" : "";
                 filterGraph = $"[0:v]hwdownload,format={dlFmt}{extraCmp},trim=end_frame={frames},setpts=PTS-STARTPTS[a];[1:v]format={cmpFmt},trim=end_frame={frames},setpts=PTS-STARTPTS[b];[a][b]psnr";
             }
@@ -968,15 +984,20 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
 
         var (code, stderr) = await RunOnceAsync(hwDownloadPixFmt);
 
-        // FFmpeg 7.x vs 8.0 NVDEC sw_format compatibility fallback (p010le <-> p016le, yuv444p10msble <-> yuv444p16le)
+        // FFmpeg 7.x vs 8.0 NVDEC/D3D11 sw_format compatibility fallback (10/12-bit <-> 16-bit container surfaces)
         if (code != 0 && !string.IsNullOrEmpty(hwDownloadPixFmt) &&
             stderr.Contains("Invalid output format", StringComparison.OrdinalIgnoreCase))
         {
             string? altFmt = hwDownloadPixFmt switch
             {
                 "p010le" => "p016le",
+                "p012le" => "p016le",
                 "yuv444p10msble" => "yuv444p16le",
+                "yuv444p12msble" => "yuv444p16le",
                 "p210le" => "p216le",
+                "p212le" => "p216le",
+                "y212le" => "y216le",
+                "xv36le" => "xv48le",
                 "nv16" => "yuv422p",
                 _ => null
             };

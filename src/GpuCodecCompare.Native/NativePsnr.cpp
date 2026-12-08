@@ -12,7 +12,7 @@ static const char* kNv12MseHlsl = R"(
 cbuffer Params : register(b0) {
     uint Width;
     uint Height;
-    uint Mode; // 0 = NV12 (R8/R8G8), 1 = P010 (R16/R16G16 >> 6)
+    uint Mode; // 0 = NV12 (R8/R8G8), 1 = P010 (R16/R16G16 >> 6), 2 = P016 12-bit (R16/R16G16 >> 4)
     uint GroupsX;
 };
 Texture2D<uint>   TexA_Y  : register(t0);
@@ -31,6 +31,7 @@ void CSMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : S
         int ya = (int)TexA_Y.Load(int3(dtid.xy, 0));
         int yb = (int)TexB_Y.Load(int3(dtid.xy, 0));
         if (Mode == 1) { ya >>= 6; yb >>= 6; }
+        else if (Mode == 2) { ya >>= 4; yb >>= 4; }
         int dy = ya - yb;
         sum += (uint)(dy * dy);
 
@@ -38,6 +39,7 @@ void CSMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : S
             int2 uva = (int2)TexA_UV.Load(int3(dtid.xy >> 1, 0));
             int2 uvb = (int2)TexB_UV.Load(int3(dtid.xy >> 1, 0));
             if (Mode == 1) { uva >>= 6; uvb >>= 6; }
+            else if (Mode == 2) { uva >>= 4; uvb >>= 4; }
             int2 duv = uva - uvb;
             sum += (uint)(duv.x * duv.x + duv.y * duv.y);
         }
@@ -155,10 +157,20 @@ static uint64_t SumSqDiffU16Shift6Simd(const uint16_t* a, const uint16_t* b, siz
     return total;
 }
 
+static uint64_t SumSqDiffU16Shift4(const uint16_t* a, const uint16_t* b, size_t count) {
+    uint64_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        int d = (int)(a[i] >> 4) - (int)(b[i] >> 4);
+        total += (uint64_t)(d * d);
+    }
+    return total;
+}
+
 size_t GetTightFrameBytes(int32_t width, int32_t height, int32_t chroma, int32_t bitDepth) {
-    if (chroma == CHROMA_420 && bitDepth == 8)  return (size_t)width * height * 3 / 2;
-    if (chroma == CHROMA_420 && bitDepth >= 10) return (size_t)width * height * 3;
-    if (chroma == CHROMA_422 && bitDepth == 8)  return (size_t)width * height * 2;
+    if (chroma == CHROMA_420 && bitDepth == 8)   return (size_t)width * height * 3 / 2;
+    if (chroma == CHROMA_420 && bitDepth >= 10)  return (size_t)width * height * 3;
+    if (chroma == CHROMA_422 && bitDepth == 8)   return (size_t)width * height * 2;
+    if (chroma == CHROMA_444 && bitDepth >= 12)  return (size_t)width * height * 8;
     return (size_t)width * height * 4;
 }
 
@@ -217,7 +229,7 @@ bool ExtractMfSampleToTightMemory(
                 for (int y = 0; y < height / 2; ++y)
                     memcpy(uvDst + (size_t)y * rowBytes, uvSrc + (size_t)y * pitch, rowBytes);
             } else {
-                size_t bpp = (chroma == CHROMA_422 && bitDepth == 8) ? 2 : 4;
+                size_t bpp = (chroma == CHROMA_422 && bitDepth == 8) ? 2 : ((chroma == CHROMA_444 && bitDepth >= 12) ? 8 : 4);
                 size_t rowBytes = (size_t)width * bpp;
                 uint8_t* dst = outFrame.data();
                 for (int y = 0; y < height; ++y)
@@ -238,6 +250,7 @@ bool ExtractMfSampleToTightMemory(
     size_t rowBytes = (chroma == CHROMA_420 && bitDepth == 8) ? (size_t)width
                     : (chroma == CHROMA_420 && bitDepth >= 10) ? (size_t)width * 2
                     : (chroma == CHROMA_422 && bitDepth == 8) ? (size_t)width * 2
+                    : (chroma == CHROMA_444 && bitDepth >= 12) ? (size_t)width * 8
                     : (size_t)width * 4;
     size_t pitch = (srcStrideOverride > 0 && (size_t)srcStrideOverride >= rowBytes) ? (size_t)srcStrideOverride : rowBytes;
     int32_t planeH = srcPlaneHeightOverride >= height ? srcPlaneHeightOverride : height;
@@ -330,7 +343,7 @@ bool CopyDxgiTextureToMemory(
         for (int y = 0; y < height / 2; ++y)
             memcpy(uvDst + (size_t)y * rowBytes, uvBase + (size_t)y * mapped.RowPitch, rowBytes);
     } else {
-        size_t bpp = (chroma == CHROMA_422 && bitDepth == 8) ? 2 : 4;
+        size_t bpp = (chroma == CHROMA_422 && bitDepth == 8) ? 2 : ((chroma == CHROMA_444 && bitDepth >= 12) ? 8 : 4);
         size_t rowBytes = (size_t)width * bpp;
         for (int y = 0; y < height; ++y)
             memcpy(dst + (size_t)y * rowBytes, base + (size_t)y * mapped.RowPitch, rowBytes);
@@ -361,11 +374,12 @@ bool ComputeD3d11TexturePsnr(
     if ((da.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 || (db.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0)
         return false;
     if (da.Format != db.Format) return false;
-    if (da.Format != DXGI_FORMAT_NV12 && da.Format != DXGI_FORMAT_P010) return false;
+    if (da.Format != DXGI_FORMAT_NV12 && da.Format != DXGI_FORMAT_P010 && da.Format != DXGI_FORMAT_P016) return false;
 
-    bool isP010 = (da.Format == DXGI_FORMAT_P010);
-    DXGI_FORMAT yFmt = isP010 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R8_UINT;
-    DXGI_FORMAT uvFmt = isP010 ? DXGI_FORMAT_R16G16_UINT : DXGI_FORMAT_R8G8_UINT;
+    bool is16 = (da.Format == DXGI_FORMAT_P010 || da.Format == DXGI_FORMAT_P016);
+    UINT mode = (da.Format == DXGI_FORMAT_P016 && bitDepth >= 12) ? 2u : (is16 ? 1u : 0u);
+    DXGI_FORMAT yFmt = is16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R8_UINT;
+    DXGI_FORMAT uvFmt = is16 ? DXGI_FORMAT_R16G16_UINT : DXGI_FORMAT_R8G8_UINT;
 
     ComPtr<ID3D11ShaderResourceView> srvAY, srvBY, srvAUV, srvBUV;
     D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
@@ -388,7 +402,7 @@ bool ComputeD3d11TexturePsnr(
     UINT gy = (UINT)((height + 15) / 16);
     UINT numGroups = gx * gy;
 
-    struct CbParams { UINT w, h, mode, groupsX; } cbData{ (UINT)width, (UINT)height, isP010 ? 1u : 0u, gx };
+    struct CbParams { UINT w, h, mode, groupsX; } cbData{ (UINT)width, (UINT)height, mode, gx };
     D3D11_BUFFER_DESC cbd{};
     cbd.ByteWidth = sizeof(cbData);
     cbd.Usage = D3D11_USAGE_IMMUTABLE;
@@ -448,7 +462,7 @@ bool ComputeD3d11TexturePsnr(
 
     double samples = (double)width * height * 1.5;
     double mse = sumSq / samples;
-    double maxVal = isP010 ? 1023.0 : 255.0;
+    double maxVal = (mode == 2u) ? 4095.0 : (is16 ? 1023.0 : 255.0);
     outPsnrDb = (mse <= 1e-12) ? 99.9 : std::min(99.9, 10.0 * std::log10((maxVal * maxVal) / mse));
     return true;
 }
@@ -465,11 +479,15 @@ double ComputeFramePsnrCpu(
 
     uint64_t sumSq = 0;
     double sampleCount = 0.0;
-    double maxVal = (bitDepth >= 10) ? 1023.0 : 255.0;
+    double maxVal = (bitDepth >= 12) ? 4095.0 : ((bitDepth >= 10) ? 1023.0 : 255.0);
 
     if (chroma == CHROMA_420 && bitDepth == 8) {
         size_t n = (size_t)width * height * 3 / 2;
         sumSq = SumSqDiffU8Simd(frameA, frameB, n);
+        sampleCount = (double)n;
+    } else if (chroma == CHROMA_420 && bitDepth >= 12) {
+        size_t n = (size_t)width * height * 3 / 2;
+        sumSq = SumSqDiffU16Shift4(reinterpret_cast<const uint16_t*>(frameA), reinterpret_cast<const uint16_t*>(frameB), n);
         sampleCount = (double)n;
     } else if (chroma == CHROMA_420 && bitDepth >= 10) {
         size_t n = (size_t)width * height * 3 / 2;
@@ -478,6 +496,10 @@ double ComputeFramePsnrCpu(
     } else if (chroma == CHROMA_422 && bitDepth == 8) {
         size_t n = (size_t)width * height * 2;
         sumSq = SumSqDiffU8Simd(frameA, frameB, n);
+        sampleCount = (double)n;
+    } else if (chroma == CHROMA_422 && bitDepth >= 12) {
+        size_t n = (size_t)width * height * 2;
+        sumSq = SumSqDiffU16Shift4(reinterpret_cast<const uint16_t*>(frameA), reinterpret_cast<const uint16_t*>(frameB), n);
         sampleCount = (double)n;
     } else if (chroma == CHROMA_422 && bitDepth >= 10) {
         size_t n = (size_t)width * height * 2;
@@ -499,6 +521,19 @@ double ComputeFramePsnrCpu(
             sumAlt     += (uint64_t)(d1 * d1 + d2 * d2 + d3 * d3);
         }
         sumSq = std::min(sumPrimary, sumAlt);
+        sampleCount = (double)px * 3.0;
+    } else if (chroma == CHROMA_444 && bitDepth >= 12) {
+        // Y416: U(0), Y(1), V(2), ignoring Alpha(3) (12-bit MSB aligned << 4)
+        size_t px = (size_t)width * height;
+        const uint16_t* pa = reinterpret_cast<const uint16_t*>(frameA);
+        const uint16_t* pb = reinterpret_cast<const uint16_t*>(frameB);
+        for (size_t i = 0; i < px; ++i) {
+            size_t o = i * 4;
+            int du = (int)(pa[o + 0] >> 4) - (int)(pb[o + 0] >> 4);
+            int dy = (int)(pa[o + 1] >> 4) - (int)(pb[o + 1] >> 4);
+            int dv = (int)(pa[o + 2] >> 4) - (int)(pb[o + 2] >> 4);
+            sumSq += (uint64_t)(du * du + dy * dy + dv * dv);
+        }
         sampleCount = (double)px * 3.0;
     } else {
         // Y410: packed 10-bit U(0..9), Y(10..19), V(20..29), ignoring 2-bit Alpha(30..31)

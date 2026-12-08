@@ -162,7 +162,7 @@ public partial class MainWindow : Window
     {
         var dlg = new Microsoft.Win32.OpenFolderDialog
         {
-            Title = "选择报告导出文件夹（将保存结果矩阵图 PNG、CSV、Excel 与 HTML）",
+            Title = "选择报告导出文件夹（将保存 CSV 数据与合并图表 HTML 网页报告）",
             Multiselect = false
         };
         if (System.IO.Directory.Exists(_vm.LastExportDirectory))

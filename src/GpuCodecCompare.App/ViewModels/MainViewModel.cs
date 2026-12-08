@@ -183,7 +183,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             item.Changed += OnOptionsChanged;
             ChromaItems.Add(item);
         }
-        foreach (var (k, lbl) in new[] { ("8", "8-bit"), ("10", "10-bit") })
+        foreach (var (k, lbl) in new[] { ("8", "8-bit"), ("10", "10-bit"), ("12", "12-bit") })
         {
             var item = new ToggleOptionItem { Key = k, Label = lbl, IsChecked = true };
             item.Changed += OnOptionsChanged;
@@ -274,14 +274,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         set { if (_includeEncode != value) { _includeEncode = value; OnPropertyChanged(); OnOptionsChanged(); } }
     }
 
-    public bool IsSpeedQuick { get => _speedTier == BenchSpeedTier.Quick; set { if (value) SetSpeedTier(BenchSpeedTier.Quick); } }
     public bool IsSpeedStd { get => _speedTier == BenchSpeedTier.Standard; set { if (value) SetSpeedTier(BenchSpeedTier.Standard); } }
     public bool IsSpeedPrec { get => _speedTier == BenchSpeedTier.Precision; set { if (value) SetSpeedTier(BenchSpeedTier.Precision); } }
 
     private void SetSpeedTier(BenchSpeedTier tier)
     {
         _speedTier = tier;
-        OnPropertyChanged(nameof(IsSpeedQuick));
         OnPropertyChanged(nameof(IsSpeedStd));
         OnPropertyChanged(nameof(IsSpeedPrec));
     }
@@ -649,7 +647,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             RefreshSummariesFromCurrentRows();
             OnPropertyChanged(nameof(CanExport));
 
-            AppendLog("全部测试已完成，可点击「导出报告」选择保存文件夹（包含结果矩阵大图 PNG、CSV、Excel 与 HTML）。");
+            AppendLog("全部测试已完成，可点击「导出报告」选择保存文件夹（包含 CSV 原始数据与合并大图 HTML 网页报告）。");
             StatusText = "测试完成！请点击「📄 导出报告」选择保存文件夹";
         }
         catch (OperationCanceledException)
@@ -706,8 +704,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _lastExportDirectory = outputDir;
         var exported = ReportExportService.ExportAll(outputDir, report);
         AppendLog($"报告已导出至文件夹: {outputDir}");
-        AppendLog($"  - 结果矩阵大图: {Path.GetFileName(exported.PngPaths.FirstOrDefault() ?? "")}");
-        AppendLog($"  - 完整数据报告: {Path.GetFileName(exported.HtmlPath)} / {Path.GetFileName(exported.XlsxPath)} / {Path.GetFileName(exported.CsvPath)}");
+        AppendLog($"  - 原始数据表格: {Path.GetFileName(exported.CsvPath)}");
+        AppendLog($"  - 合并大图网页报告: {Path.GetFileName(exported.HtmlPath)}");
         StatusText = $"导出成功！已保存至: {outputDir}";
         try
         {

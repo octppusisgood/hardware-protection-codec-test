@@ -8,24 +8,32 @@ std::atomic<bool> g_stopRequested{ false };
 
 // Extended DXVA / D3D11 Video Decoder Profile GUIDs (per Microsoft DXVA 2.0 & AV1/HEVC RExt specs)
 static const GUID kDxvaHevcMain422_8   = { 0xe484dcb8, 0xcac9, 0x4859, { 0x99, 0xf5, 0x5c, 0x0d, 0x45, 0x06, 0x90, 0x89 } };
-// Official Windows SDK d3d11.h D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_422 & MAIN10_444
+// Official Windows SDK d3d11.h D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10_422 & MAIN10_444 & 12-bit RExt / AV1 12-bit profiles
+static const GUID kDxvaHevcMain12      = { 0x1a72925f, 0x0c2c, 0x4f15, { 0x96, 0xfb, 0xb1, 0x7d, 0x14, 0x73, 0x60, 0x3f } };
 static const GUID kDxvaHevcMain10_422  = { 0x0bac4fe5, 0x1532, 0x4429, { 0xa8, 0x54, 0xf8, 0x4d, 0xe0, 0x49, 0x53, 0xdb } };
+static const GUID kDxvaHevcMain12_422  = { 0x55bcac81, 0xf311, 0x4093, { 0xa7, 0xd0, 0x1c, 0xbc, 0x0b, 0x84, 0x9b, 0xee } };
 static const GUID kDxvaHevcMain444_8   = { 0x4008018f, 0xf537, 0x4b36, { 0x98, 0xcf, 0x61, 0xaf, 0x8a, 0x2c, 0x1a, 0x33 } };
 static const GUID kDxvaHevcMain10_444  = { 0x0dabeffa, 0x4458, 0x4602, { 0xbc, 0x03, 0x07, 0x95, 0x65, 0x9d, 0x61, 0x7c } };
+static const GUID kDxvaHevcMain12_444  = { 0x9798634d, 0xfe9d, 0x48e5, { 0xb4, 0xda, 0xdb, 0xec, 0x45, 0xb3, 0xdf, 0x01 } };
 static const GUID kDxvaAv1Profile0     = { 0xb8be4ccb, 0xcf53, 0x46ba, { 0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a } };
 static const GUID kDxvaAv1Profile1     = { 0x6936ff0f, 0x45b1, 0x4163, { 0x9c, 0xc1, 0x64, 0x6e, 0xf6, 0x94, 0x61, 0x08 } };
 static const GUID kDxvaAv1Profile2     = { 0x0c5f2aa1, 0xe541, 0x4089, { 0xbb, 0x7b, 0x98, 0x11, 0x0a, 0x19, 0xd7, 0xc8 } };
+static const GUID kDxvaAv1Profile2_12     = { 0x17127009, 0xa00f, 0x4ce1, { 0x99, 0x4e, 0xbf, 0x40, 0x81, 0xf6, 0xf3, 0xf0 } };
+static const GUID kDxvaAv1Profile2_12_420 = { 0x2d80bed6, 0x9cac, 0x4835, { 0x9e, 0x91, 0x32, 0x7b, 0xbc, 0x4f, 0x9e, 0xe8 } };
 static const GUID kDxvaVp9Profile0     = { 0x463707f8, 0xa1d0, 0x4585, { 0x87, 0x6d, 0x83, 0xaa, 0x6d, 0x60, 0xb8, 0x9e } };
 static const GUID kDxvaVp9Profile2_10  = { 0xa4c749ef, 0x6ecf, 0x48aa, { 0x84, 0x48, 0x50, 0xa7, 0xa1, 0x16, 0x5f, 0xf7 } };
 static const GUID kDxvaHevcMain        = { 0x5b11d51b, 0x2f4c, 0x4452, { 0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0 } };
 static const GUID kDxvaHevcMain10      = { 0x107af0e0, 0xef1a, 0x4d19, { 0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13 } };
 static const GUID kDxvaH264NoFgt       = { 0x1b81be68, 0xa0c7, 0x11d3, { 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5 } };
 
-// MFVideoFormat_AV1 / MFVideoFormat_VP9 / MFVideoFormat_Y210 / MFVideoFormat_Y410 (defined explicitly for SDK compatibility)
+// MFVideoFormat_AV1 / VP9 / P016 / Y210 / Y216 / Y410 / Y416 (defined explicitly for SDK compatibility)
 static const GUID kMfSubAv1  = { 0x31305641, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'AV01'
 static const GUID kMfSubVp9  = { 0x30395056, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'VP90'
+static const GUID kMfSubP016 = { 0x36313050, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'P016'
 static const GUID kMfSubY210 = { 0x30313259, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'Y210'
+static const GUID kMfSubY216 = { 0x36313259, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'Y216'
 static const GUID kMfSubY410 = { 0x30313459, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'Y410'
+static const GUID kMfSubY416 = { 0x36313459, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'Y416'
 
 ScopedComMf::ScopedComMf() {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -72,15 +80,15 @@ std::string FormatHr(HRESULT hr) {
 }
 
 DXGI_FORMAT GetTargetDxgiFormat(int32_t chroma, int32_t bitDepth) {
-    if (chroma == CHROMA_422) return bitDepth >= 10 ? DXGI_FORMAT_Y210 : DXGI_FORMAT_YUY2;
-    if (chroma == CHROMA_444) return bitDepth >= 10 ? DXGI_FORMAT_Y410 : DXGI_FORMAT_AYUV;
-    return bitDepth >= 10 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    if (chroma == CHROMA_422) return bitDepth >= 12 ? DXGI_FORMAT_Y216 : (bitDepth >= 10 ? DXGI_FORMAT_Y210 : DXGI_FORMAT_YUY2);
+    if (chroma == CHROMA_444) return bitDepth >= 12 ? DXGI_FORMAT_Y416 : (bitDepth >= 10 ? DXGI_FORMAT_Y410 : DXGI_FORMAT_AYUV);
+    return bitDepth >= 12 ? DXGI_FORMAT_P016 : (bitDepth >= 10 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12);
 }
 
 GUID GetMfVideoSubtypeForPixel(int32_t chroma, int32_t bitDepth) {
-    if (chroma == CHROMA_422) return bitDepth >= 10 ? kMfSubY210 : MFVideoFormat_YUY2;
-    if (chroma == CHROMA_444) return bitDepth >= 10 ? kMfSubY410 : MFVideoFormat_AYUV;
-    return bitDepth >= 10 ? MFVideoFormat_P010 : MFVideoFormat_NV12;
+    if (chroma == CHROMA_422) return bitDepth >= 12 ? kMfSubY216 : (bitDepth >= 10 ? kMfSubY210 : MFVideoFormat_YUY2);
+    if (chroma == CHROMA_444) return bitDepth >= 12 ? kMfSubY416 : (bitDepth >= 10 ? kMfSubY410 : MFVideoFormat_AYUV);
+    return bitDepth >= 12 ? kMfSubP016 : (bitDepth >= 10 ? MFVideoFormat_P010 : MFVideoFormat_NV12);
 }
 
 GUID GetMfVideoSubtypeForCodec(int32_t codecId) {
@@ -211,33 +219,57 @@ bool QueryD3d11DecodeSupport(
     }
 
     GUID wantedProfile = GUID_NULL;
+    GUID altProfile = GUID_NULL;
     std::string wantedName;
+    std::string altName;
 
     if (codecId == CODEC_H264) {
         if (chroma == CHROMA_420 && bitDepth == 8) {
             wantedProfile = kDxvaH264NoFgt;
             wantedName = "H264_VLD_NOFGT";
         } else {
-            outDetail = "D3D11 Video 标准规范不支持 H.264 10-bit 或 4:2:2/4:4:4 硬件 Profile";
+            outDetail = "D3D11 Video 标准规范不支持 H.264 10/12-bit 或 4:2:2/4:4:4 硬件 Profile";
             return false;
         }
     } else if (codecId == CODEC_HEVC) {
         if (chroma == CHROMA_420 && bitDepth == 8)       { wantedProfile = kDxvaHevcMain;       wantedName = "HEVC_VLD_MAIN"; }
         else if (chroma == CHROMA_420 && bitDepth == 10) { wantedProfile = kDxvaHevcMain10;     wantedName = "HEVC_VLD_MAIN10"; }
+        else if (chroma == CHROMA_420 && bitDepth == 12) { wantedProfile = kDxvaHevcMain12;     wantedName = "HEVC_VLD_MAIN12"; }
         else if (chroma == CHROMA_422 && bitDepth == 8)  { wantedProfile = kDxvaHevcMain422_8;  wantedName = "HEVC_VLD_MAIN422_8"; }
         else if (chroma == CHROMA_422 && bitDepth == 10) { wantedProfile = kDxvaHevcMain10_422; wantedName = "HEVC_VLD_MAIN10_422"; }
+        else if (chroma == CHROMA_422 && bitDepth == 12) { wantedProfile = kDxvaHevcMain12_422; wantedName = "HEVC_VLD_MAIN12_422"; }
         else if (chroma == CHROMA_444 && bitDepth == 8)  { wantedProfile = kDxvaHevcMain444_8;  wantedName = "HEVC_VLD_MAIN444_8"; }
         else if (chroma == CHROMA_444 && bitDepth == 10) { wantedProfile = kDxvaHevcMain10_444; wantedName = "HEVC_VLD_MAIN10_444"; }
+        else if (chroma == CHROMA_444 && bitDepth == 12) { wantedProfile = kDxvaHevcMain12_444; wantedName = "HEVC_VLD_MAIN12_444"; }
         else { outDetail = "不支持的 HEVC 色度/位深组合"; return false; }
     } else if (codecId == CODEC_VP9) {
         if (chroma == CHROMA_420 && bitDepth == 8)       { wantedProfile = kDxvaVp9Profile0;    wantedName = "VP9_VLD_PROFILE0"; }
         else if (chroma == CHROMA_420 && bitDepth == 10) { wantedProfile = kDxvaVp9Profile2_10; wantedName = "VP9_VLD_10BIT_PROFILE2"; }
+        else if (bitDepth == 12) { outDetail = "D3D11 Video 标准规范未定义 VP9 12-bit 硬件解码 Profile"; return false; }
         else { outDetail = "D3D11 Video 无 VP9 4:2:2/4:4:4 硬件解码 Profile"; return false; }
     } else if (codecId == CODEC_AV1) {
-        if (chroma == CHROMA_420)      { wantedProfile = kDxvaAv1Profile0; wantedName = "AV1_VLD_PROFILE0"; }
-        else if (chroma == CHROMA_444) { wantedProfile = kDxvaAv1Profile1; wantedName = "AV1_VLD_PROFILE1"; }
-        else if (chroma == CHROMA_422) { wantedProfile = kDxvaAv1Profile2; wantedName = "AV1_VLD_PROFILE2"; }
-        else { outDetail = "不支持的 AV1 色度组合"; return false; }
+        if (bitDepth == 12) {
+            if (chroma == CHROMA_420) {
+                wantedProfile = kDxvaAv1Profile2_12_420;
+                wantedName = "AV1_VLD_12BIT_PROFILE2_420";
+                altProfile = kDxvaAv1Profile2_12;
+                altName = "AV1_VLD_12BIT_PROFILE2";
+            } else if (chroma == CHROMA_422 || chroma == CHROMA_444) {
+                wantedProfile = kDxvaAv1Profile2_12;
+                wantedName = "AV1_VLD_12BIT_PROFILE2";
+            } else {
+                outDetail = "不支持的 AV1 12-bit 色度组合";
+                return false;
+            }
+        } else if (bitDepth == 8 || bitDepth == 10) {
+            if (chroma == CHROMA_420)      { wantedProfile = kDxvaAv1Profile0; wantedName = "AV1_VLD_PROFILE0"; }
+            else if (chroma == CHROMA_444) { wantedProfile = kDxvaAv1Profile1; wantedName = "AV1_VLD_PROFILE1"; }
+            else if (chroma == CHROMA_422) { wantedProfile = kDxvaAv1Profile2; wantedName = "AV1_VLD_PROFILE2"; }
+            else { outDetail = "不支持的 AV1 色度组合"; return false; }
+        } else {
+            outDetail = "不支持的 AV1 位深";
+            return false;
+        }
     } else {
         outDetail = "未知编码格式";
         return false;
@@ -247,9 +279,17 @@ bool QueryD3d11DecodeSupport(
     bool hasProfile = false;
     for (UINT i = 0; i < profileCount; ++i) {
         GUID g{};
-        if (SUCCEEDED(vdev->GetVideoDecoderProfile(i, &g)) && IsEqualGUID(g, wantedProfile)) {
-            hasProfile = true;
-            break;
+        if (SUCCEEDED(vdev->GetVideoDecoderProfile(i, &g))) {
+            if (IsEqualGUID(g, wantedProfile)) {
+                hasProfile = true;
+                break;
+            }
+            if (!IsEqualGUID(altProfile, GUID_NULL) && IsEqualGUID(g, altProfile)) {
+                wantedProfile = altProfile;
+                wantedName = altName;
+                hasProfile = true;
+                break;
+            }
         }
     }
 
@@ -508,7 +548,10 @@ void FillDynamicTestFrame(
     }
 
     if (chroma == CHROMA_420 && bitDepth >= 10) {
-        // P010: 16-bit per sample (10-bit MSB aligned, << 6)
+        // P010 (<< 6) or P016 for 12-bit (<< 4): 16-bit per sample MSB aligned
+        const int shiftBits = (bitDepth >= 12) ? 4 : 6;
+        const int scale = (bitDepth >= 12) ? 16 : 4;
+        const int loY = 16 * scale, hiY = 235 * scale, hiUV = 240 * scale;
         outRowPitch = (uint32_t)(width * 2);
         buffer.resize((size_t)width * height * 3);
         uint16_t* yPlane = reinterpret_cast<uint16_t*>(buffer.data());
@@ -521,19 +564,19 @@ void FillDynamicTestFrame(
             int yBlk = (ys >> 4) & 1;
             for (int x = 0; x < width; ++x) {
                 int xs = x + (int)shift;
-                int checker = (((xs >> 4) & 1) ^ yBlk) ? 56 : -56;
-                int v10 = 160 + ((xs * 560) / width) + (barBase * 28) + checker + (nextDither() * 4);
-                row[x] = (uint16_t)(std::clamp(v10, 64, 940) << 6);
+                int checker = (((xs >> 4) & 1) ^ yBlk) ? (14 * scale) : -(14 * scale);
+                int vN = (40 * scale) + ((xs * 140 * scale) / width) + (barBase * 7 * scale) + checker + (nextDither() * scale);
+                row[x] = (uint16_t)(std::clamp(vN, loY, hiY) << shiftBits);
             }
         }
         int uvH = height / 2;
         for (int y = 0; y < uvH; ++y) {
             uint16_t* row = uvPlane + (size_t)y * width;
             for (int x = 0; x < width; x += 2) {
-                int u10 = 320 + (((x + (int)shift) * 384) / width) + (nextDither() * 2);
-                int v10 = 320 + (((y * 2 + (int)shift) * 384) / height) + (nextDither() * 2);
-                row[x]     = (uint16_t)(std::clamp(u10, 64, 960) << 6);
-                row[x + 1] = (uint16_t)(std::clamp(v10, 64, 960) << 6);
+                int uN = (80 * scale) + (((x + (int)shift) * 96 * scale) / width) + (nextDither() * (scale / 2));
+                int vN = (80 * scale) + (((y * 2 + (int)shift) * 96 * scale) / height) + (nextDither() * (scale / 2));
+                row[x]     = (uint16_t)(std::clamp(uN, loY, hiUV) << shiftBits);
+                row[x + 1] = (uint16_t)(std::clamp(vN, loY, hiUV) << shiftBits);
             }
         }
         return;
@@ -564,7 +607,10 @@ void FillDynamicTestFrame(
     }
 
     if (chroma == CHROMA_422 && bitDepth >= 10) {
-        // Y210: Y0 U0 Y1 V0 as 16-bit MSB aligned (4 bytes per pixel)
+        // Y210 (<< 6) or Y216 for 12-bit (<< 4): Y0 U0 Y1 V0 as 16-bit MSB aligned (4 bytes per pixel)
+        const int shiftBits = (bitDepth >= 12) ? 4 : 6;
+        const int scale = (bitDepth >= 12) ? 16 : 4;
+        const int loY = 16 * scale, hiY = 235 * scale, hiUV = 240 * scale;
         outRowPitch = (uint32_t)(width * 4);
         buffer.resize((size_t)width * height * 4);
         for (int y = 0; y < height; ++y) {
@@ -573,15 +619,38 @@ void FillDynamicTestFrame(
             int yBlk = (ys >> 4) & 1;
             for (int x = 0; x < width; x += 2) {
                 int xs = x + (int)shift;
-                int checker = (((xs >> 4) & 1) ^ yBlk) ? 56 : -56;
-                int y0 = std::clamp(160 + ((xs * 560) / width) + checker + nextDither() * 4, 64, 940);
-                int y1 = std::clamp(y0 + nextDither() * 2, 64, 940);
-                int u  = std::clamp(320 + ((xs * 384) / width), 64, 960);
-                int v  = std::clamp(320 + ((ys * 384) / height), 64, 960);
-                row[x * 2 + 0] = (uint16_t)(y0 << 6);
-                row[x * 2 + 1] = (uint16_t)(u << 6);
-                row[x * 2 + 2] = (uint16_t)(y1 << 6);
-                row[x * 2 + 3] = (uint16_t)(v << 6);
+                int checker = (((xs >> 4) & 1) ^ yBlk) ? (14 * scale) : -(14 * scale);
+                int y0 = std::clamp((40 * scale) + ((xs * 140 * scale) / width) + checker + nextDither() * scale, loY, hiY);
+                int y1 = std::clamp(y0 + nextDither() * (scale / 2), loY, hiY);
+                int u  = std::clamp((80 * scale) + ((xs * 96 * scale) / width), loY, hiUV);
+                int v  = std::clamp((80 * scale) + ((ys * 96 * scale) / height), loY, hiUV);
+                row[x * 2 + 0] = (uint16_t)(y0 << shiftBits);
+                row[x * 2 + 1] = (uint16_t)(u << shiftBits);
+                row[x * 2 + 2] = (uint16_t)(y1 << shiftBits);
+                row[x * 2 + 3] = (uint16_t)(v << shiftBits);
+            }
+        }
+        return;
+    }
+
+    if (chroma == CHROMA_444 && bitDepth >= 12) {
+        // Y416: U, Y, V, A as 16-bit MSB aligned (12-bit << 4, 8 bytes per pixel)
+        outRowPitch = (uint32_t)(width * 8);
+        buffer.resize((size_t)width * height * 8);
+        for (int y = 0; y < height; ++y) {
+            uint16_t* row = reinterpret_cast<uint16_t*>(buffer.data() + (size_t)y * outRowPitch);
+            int ys = y + (int)shift;
+            int yBlk = (ys >> 4) & 1;
+            for (int x = 0; x < width; ++x) {
+                int xs = x + (int)shift;
+                int checker = (((xs >> 4) & 1) ^ yBlk) ? 224 : -224;
+                int u12 = std::clamp(1280 + ((xs * 1536) / width), 256, 3840);
+                int y12 = std::clamp(640 + ((xs * 2240) / width) + checker + nextDither() * 16, 256, 3760);
+                int v12 = std::clamp(1280 + ((ys * 1536) / height), 256, 3840);
+                row[x * 4 + 0] = (uint16_t)(u12 << 4);
+                row[x * 4 + 1] = (uint16_t)(y12 << 4);
+                row[x * 4 + 2] = (uint16_t)(v12 << 4);
+                row[x * 4 + 3] = 0xFFF0u;
             }
         }
         return;

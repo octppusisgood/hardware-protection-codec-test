@@ -178,7 +178,7 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
     outType->SetUINT32(MF_MT_AVG_BITRATE, (UINT32)std::max(1'000'000, req->targetBitrateBps));
 
     if (req->codecId == CODEC_HEVC) {
-        if (req->chroma == CHROMA_420 && req->bitDepth >= 10)
+        if (req->chroma == CHROMA_420 && req->bitDepth == 10)
             outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_10);
         else if (req->chroma == CHROMA_420 && req->bitDepth == 8)
             outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);

@@ -61,7 +61,7 @@ ProbeCacheVal VerifyMfEncoderOutputFormatCached(
         MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         outType->SetUINT32(MF_MT_AVG_BITRATE, 4'000'000);
-        if (codecId == CODEC_HEVC && chroma == CHROMA_420 && bitDepth >= 10) {
+        if (codecId == CODEC_HEVC && chroma == CHROMA_420 && bitDepth == 10) {
             outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_10);
         }
 
@@ -231,7 +231,7 @@ ProbeCacheVal VerifyMfEncoderOutputFormatCached(
 
 NATIVE_API void NativeGetEngineVersion(char* buf, int32_t bufLen) {
     if (!buf || bufLen <= 0) return;
-    CopyUtf8(buf, (size_t)bufLen, "Windows Native D3D11 Video + Media Foundation HW MFT v1.3 (x64 · In-Memory/GPU PSNR)");
+    CopyUtf8(buf, (size_t)bufLen, "Windows Native D3D11 Video + Media Foundation HW MFT v1.4 (x64 · 12-bit + In-Memory/GPU PSNR)");
 }
 
 NATIVE_API void NativeRequestStop(int32_t stop) {

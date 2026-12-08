@@ -275,8 +275,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             return;
         }
 
-        double warmupSec = options.SpeedTier == BenchSpeedTier.Quick ? 0.0 : (options.EnablePowerSampling ? 1.5 : 0.45);
-        var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, options.SpeedTier == BenchSpeedTier.Quick, beginSteadyPowerScope, () =>
+        double warmupSec = options.EnablePowerSampling ? 1.5 : 0.45;
+        var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, quickMode: false, beginSteadyPowerScope, () =>
         {
             var req = new NativeInterop.NativeDecodeRequest
             {
@@ -289,7 +289,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 Chroma = NativeInterop.ToNativeChroma(combo.ChromaKey),
                 BitDepth = combo.BitDepth,
                 ZeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly ? 1 : 0,
-                QuickCheckOnly = options.SpeedTier == BenchSpeedTier.Quick ? 1 : 0,
+                QuickCheckOnly = 0,
                 DumpRawFrames = 4,
                 DurationSec = options.BenchDurationSeconds,
                 WarmupSec = warmupSec
@@ -328,7 +328,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         cell.State = CellRunState.Supported;
         cell.Frames = nativeRes.Frames;
         cell.ElapsedSeconds = Math.Round(nativeRes.ElapsedSec, 2);
-        cell.Fps = options.SpeedTier == BenchSpeedTier.Quick ? null : Math.Round(nativeRes.Fps, 1);
+        cell.Fps = Math.Round(nativeRes.Fps, 1);
         cell.Note = decNote;
 
         // In-process in-memory/GPU PSNR result computed directly by GpuCodecNative.dll (zero .raw disk files)
@@ -366,8 +366,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             _ => 35
         };
 
-        double warmupSec = options.SpeedTier == BenchSpeedTier.Quick ? 0.0 : (options.EnablePowerSampling ? 1.5 : 0.45);
-        var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, options.SpeedTier == BenchSpeedTier.Quick, beginSteadyPowerScope, () =>
+        double warmupSec = options.EnablePowerSampling ? 1.5 : 0.45;
+        var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, quickMode: false, beginSteadyPowerScope, () =>
         {
             var req = new NativeInterop.NativeEncodeRequest
             {
@@ -385,7 +385,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 TargetBitrateBps = CodecCatalog.GetTargetBitrateBps(cell.Width, cell.Height, cell.ComboKey),
                 Quality = options.Quality,
                 QualityVsSpeed = qvs,
-                QuickCheckOnly = options.SpeedTier == BenchSpeedTier.Quick ? 1 : 0,
+                QuickCheckOnly = 0,
                 ProbeFrames = 8,
                 DurationSec = options.BenchDurationSeconds,
                 WarmupSec = warmupSec
@@ -432,7 +432,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         cell.State = CellRunState.Supported;
         cell.Frames = nativeRes.Frames;
         cell.ElapsedSeconds = Math.Round(nativeRes.ElapsedSec, 2);
-        cell.Fps = options.SpeedTier == BenchSpeedTier.Quick ? null : Math.Round(nativeRes.Fps, 1);
+        cell.Fps = Math.Round(nativeRes.Fps, 1);
         cell.BitrateMbps = nativeRes.BitrateMbps > 0 ? Math.Round(nativeRes.BitrateMbps, 2) : null;
         cell.PsnrDb = verifiedPsnr.HasValue ? Math.Round(verifiedPsnr.Value, 1) : null;
         note = $"实测输出 {combo.FfmpegPixFmt} · {note}";
@@ -445,10 +445,13 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
     {
         "420-8" => "nv12",
         "420-10" => "p010le",
+        "420-12" => "p016le",
         "422-8" => "yuyv422",
         "422-10" => "y210le",
+        "422-12" => "y216le",
         "444-8" => "vuyx",
         "444-10" => "xv30le",
+        "444-12" => "xv48le",
         _ => "nv12"
     };
 }

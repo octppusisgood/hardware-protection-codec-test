@@ -31,13 +31,14 @@ public static class CodecCatalog
         ["444-10"] = new("444-10", "444", "4:4:4", 10, "yuv444p10le", ["yuv444p10le", "xv30le", "y410", "yuv444p10msble"]),
         ["420-12"] = new("420-12", "420", "4:2:0", 12, "yuv420p12le", ["yuv420p12le", "p012le"]),
         ["422-12"] = new("422-12", "422", "4:2:2", 12, "yuv422p12le", ["yuv422p12le", "p212le", "y212le"]),
-        ["444-12"] = new("444-12", "444", "4:4:4", 12, "yuv444p12le", ["yuv444p12le", "xv36le"])
+        ["444-12"] = new("444-12", "444", "4:4:4", 12, "yuv444p12le", ["yuv444p12le", "xv36le", "yuv444p12msble"])
     };
 
-    public static readonly IReadOnlyList<string> DefaultSoloCombos = ["420-8", "420-10", "422-8", "422-10", "444-8", "444-10"];
+    public static readonly IReadOnlyList<string> DefaultSoloCombos = ["420-8", "420-10", "420-12", "422-8", "422-10", "422-12", "444-8", "444-10", "444-12"];
 
     public static readonly IReadOnlyDictionary<string, ResolutionSpec> Resolutions = new Dictionary<string, ResolutionSpec>(StringComparer.OrdinalIgnoreCase)
     {
+        ["720p"]  = new("720p", 1280, 720, 0),
         ["1080p"] = new("1080p", 1920, 1080, 1),
         ["4K"]    = new("4K", 3840, 2160, 2),
         ["8K"]    = new("8K", 7680, 4320, 3)
@@ -70,6 +71,7 @@ public static class CodecCatalog
 
     public static int GetResolutionRank(string? name) => name switch
     {
+        "720p" => 0,
         "1080p" => 1,
         "4K" => 2,
         "8K" => 3,
@@ -81,7 +83,8 @@ public static class CodecCatalog
         if (w <= 640 && h <= 384) return 6.0;
         double baseMbps = (w > 3840 || h > 2160) ? 150.0
                         : (w > 1920 || h > 1080) ? 50.0
-                        : 15.0;
+                        : (w > 1280 || h > 720)  ? 15.0
+                        : 8.0;
 
         string chromaKey = "420";
         int bitDepth = 8;
@@ -151,10 +154,10 @@ public static class OfficialNvidiaMatrix
     private static readonly string[] DecCols =
     [
         "mpeg1video|420-8","mpeg2video|420-8","mpeg4|420-8","vc1|420-8","vp8|420-8",
-        "vp9|420-8","vp9|420-10","vp9|",
+        "vp9|420-8","vp9|420-10","vp9|420-12",
         "h264|420-8","h264|420-10","h264|422-8","h264|422-10",
-        "hevc|420-8","hevc|420-10","hevc|","hevc|422-8","hevc|422-10","hevc|",
-        "hevc|444-8","hevc|444-10","hevc|",
+        "hevc|420-8","hevc|420-10","hevc|420-12","hevc|422-8","hevc|422-10","hevc|422-12",
+        "hevc|444-8","hevc|444-10","hevc|444-12",
         "av1|420-8","av1|420-10"
     ];
 
@@ -273,6 +276,12 @@ public static class OfficialNvidiaMatrix
         if (string.IsNullOrEmpty(arch) || !Maps.TryGetValue(arch, out var fam)) return "";
 
         if (direction == CodecDirection.Encode && NoEncCodecs.Contains(codecKey)) return "不支持";
+        if (direction == CodecDirection.Encode && pixKey.EndsWith("-12", StringComparison.OrdinalIgnoreCase)) return "不支持";
+        if (direction == CodecDirection.Decode && pixKey.EndsWith("-12", StringComparison.OrdinalIgnoreCase) &&
+            (codecKey.Equals("h264", StringComparison.OrdinalIgnoreCase) ||
+             codecKey.Equals("av1", StringComparison.OrdinalIgnoreCase) ||
+             (codecKey.Equals("vp9", StringComparison.OrdinalIgnoreCase) && !pixKey.Equals("420-12", StringComparison.OrdinalIgnoreCase))))
+            return "不支持";
         if (direction == CodecDirection.Encode && NoEncCardRx.IsMatch(target.FullName)) return "不支持";
         if (direction == CodecDirection.Decode && NoDecCardRx.IsMatch(target.FullName)) return "不支持";
 

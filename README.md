@@ -2,7 +2,7 @@
 
 基于 **.NET 10 WPF + C++20 Windows 原生编解码引擎（D3D11 Video + Media Foundation 硬件 MFT）+ FFmpeg 引擎** 的 Windows GPU 视频编解码能力与吞吐性能评测工具。
 
-支持一键切换 **Windows 原生驱动引擎**（贴近 Premiere Pro / DaVinci Resolve / 剪映底层硬件接口调用）与 **FFmpeg 引擎**（支持 NVIDIA / Intel / AMD 全规格与 CPU 软件参考对比），全格自动完成硬件通路校验、像素格式校验、客观画质（PSNR）核验及稳态差值测速，并导出 `.html`、`.csv`、`.xlsx`（含原生 Excel 图表）与 PNG 柱状图。
+支持一键切换 **Windows 原生驱动引擎**（贴近 Premiere Pro / DaVinci Resolve / 剪映底层硬件接口调用）与 **FFmpeg 引擎**（支持 NVIDIA / Intel / AMD 全规格与 CPU 软件参考对比），覆盖 `720p / 1080p / 4K / 8K` 分辨率、`4:2:0 / 4:2:2 / 4:4:4` 色度与 `8-bit / 10-bit / 12-bit` 位深，全格自动完成硬件通路校验、像素格式校验、客观画质（PSNR）核验及稳态差值测速，并导出 **1 份 `.csv` 原始数据** 与 **1 份内嵌合并总览大图（矩阵 + 吞吐 + 功耗）的 `.html` 网页报告**。
 
 > 简明使用说明见 [使用说明.txt](使用说明.txt)，版本变更见 [版本说明.txt](版本说明.txt)，驱动功耗接口声明见 [POWER-THIRD-PARTY-NOTICES.txt](POWER-THIRD-PARTY-NOTICES.txt)。
 
