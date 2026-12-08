@@ -158,7 +158,21 @@ public partial class MainWindow : Window
     private void OnStopClick(object sender, RoutedEventArgs e) => _vm.StopBenchmark();
     private async void OnDownloadFfmpegClick(object sender, RoutedEventArgs e) => await _vm.DownloadFfmpegAsync();
     private async void OnProbeNativeClick(object sender, RoutedEventArgs e) => await _vm.ProbeNativeCapabilitiesOnlyAsync();
-    private void OnExportClick(object sender, RoutedEventArgs e) => _vm.ExportLastReportAndOpen();
+    private void OnExportClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFolderDialog
+        {
+            Title = "选择报告导出文件夹（将保存结果矩阵图 PNG、CSV、Excel 与 HTML）",
+            Multiselect = false
+        };
+        if (System.IO.Directory.Exists(_vm.LastExportDirectory))
+            dlg.InitialDirectory = _vm.LastExportDirectory;
+
+        if (dlg.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
+        {
+            _vm.ExportReportToFolder(dlg.FolderName);
+        }
+    }
     private void OnOpenSourcesClick(object sender, RoutedEventArgs e) => _vm.OpenSourcesFolder();
     private void OnClearSourcesClick(object sender, RoutedEventArgs e) => _vm.ClearSourceCache();
 }

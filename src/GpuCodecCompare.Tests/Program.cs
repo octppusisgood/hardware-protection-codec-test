@@ -150,7 +150,9 @@ var exported = ReportExportService.ExportAll(tmpOut, report);
 Assert(File.Exists(exported.CsvPath), "CSV report exported");
 Assert(File.Exists(exported.HtmlPath), "HTML report exported");
 Assert(File.Exists(exported.XlsxPath), "XLSX report exported");
-Assert(exported.PngPaths.Count == 2, "PNG exporter skipped empty power charts (only 2 FPS charts generated)");
+Assert(exported.PngPaths.Count == 3, "PNG exporter generated Matrix Table PNG + 2 FPS charts (skipped empty power charts)");
+Assert(exported.PngPaths.Any(p => p.EndsWith("-结果矩阵图.png", StringComparison.OrdinalIgnoreCase) && File.Exists(p) && new FileInfo(p).Length > 4096),
+    "Matrix Table PNG (结果矩阵图.png) exported cleanly");
 
 string htmlText = File.ReadAllText(exported.HtmlPath);
 Assert(!htmlText.Contains("均值功耗(W)"), "HTML report hides empty power columns when no power readings exist");

@@ -179,7 +179,8 @@
                                 ToolTip="自动下载官方 FFmpeg 8.0 + ffprobe 便携组件到程序目录，用于生成解码测试素材与客观 PSNR 校验"/>
                         <Button Content="🔍 查原生能力" Style="{StaticResource ModernBtn}" Margin="0,0,6,4" IsEnabled="{Binding CanEditOptions}" Click="OnProbeNativeClick"
                                 ToolTip="毫秒级直接查询当前 GPU 的 D3D11 Video 解码 Profile 与 Media Foundation 硬件编码 MFT 能力"/>
-                        <Button Content="📄 导出报告" Style="{StaticResource ModernBtn}" Margin="0,0,6,4" IsEnabled="{Binding CanExport}" Click="OnExportClick"/>
+                        <Button Content="📄 导出报告" Style="{StaticResource ModernBtn}" Margin="0,0,6,4" IsEnabled="{Binding CanExport}" Click="OnExportClick"
+                                ToolTip="选择保存文件夹，导出与应用界面一致的结果矩阵大图 (PNG) 以及 CSV / Excel / HTML 完整报告"/>
                         <Button Content="📂 素材目录" Style="{StaticResource ModernBtn}" Margin="0,0,6,4" Click="OnOpenSourcesClick"/>
                         <Button Content="🗑 清除素材" Style="{StaticResource ModernBtn}" Margin="0,0,0,4" IsEnabled="{Binding CanEditOptions}" Click="OnClearSourcesClick"/>
                     </WrapPanel>

@@ -118,6 +118,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private readonly BenchmarkRunner _runner;
     private readonly DispatcherTimer _liveTimer;
     private CancellationTokenSource? _runCts;
+    private string _lastExportDirectory = Path.Combine(AppContext.BaseDirectory, "results");
 
     private GpuTargetInfo? _selectedGpu;
     private bool _isNativeEngine;
@@ -292,7 +293,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     }
 
     public bool CanEditOptions => !_isRunning;
-    public bool CanExport => !_isRunning && _lastReport != null;
+    public bool CanExport => !_isRunning && (_lastReport != null || MatrixRows.Any(r => r.Model.State != CellRunState.Pending));
+    public string LastExportDirectory => _lastExportDirectory;
     public bool IsFfmpegMissing => !_ffmpegLocator.HasCompleteToolchain;
     public Visibility FfmpegMissingVisibility => IsFfmpegMissing ? Visibility.Visible : Visibility.Collapsed;
 
@@ -539,6 +541,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 _runCts.Token);
 
             RefreshSummariesFromCurrentRows();
+            _lastReport = BuildSnapshotReportFromCurrentRows(opts);
+            OnPropertyChanged(nameof(CanExport));
             StatusText = $"单格测试完成: {cellVm.Codec} {cellVm.Direction} {cellVm.Resolution} {cellVm.Spec} -> {cellVm.StatusText} {(cellVm.Model.Fps.HasValue ? $"{cellVm.Model.Fps:F1} FPS" : "")}";
         }
         catch (OperationCanceledException)
@@ -643,16 +647,18 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             foreach (var c in report.NativeCapabilities) NativeCaps.Add(c);
 
             RefreshSummariesFromCurrentRows();
+            OnPropertyChanged(nameof(CanExport));
 
-            string outDir = Path.Combine(AppContext.BaseDirectory, "results");
-            var exported = ReportExportService.ExportAll(outDir, report);
-            AppendLog($"报告已自动导出至: {exported.HtmlPath}");
-            StatusText = $"测试完成！报告已导出: {Path.GetFileName(exported.HtmlPath)}";
+            AppendLog("全部测试已完成，可点击「导出报告」选择保存文件夹（包含结果矩阵大图 PNG、CSV、Excel 与 HTML）。");
+            StatusText = "测试完成！请点击「📄 导出报告」选择保存文件夹";
         }
         catch (OperationCanceledException)
         {
             RefreshSummariesFromCurrentRows();
-            StatusText = "测试已手动停止";
+            if (MatrixRows.Any(r => r.Model.State != CellRunState.Pending))
+                _lastReport = BuildSnapshotReportFromCurrentRows(opts);
+            OnPropertyChanged(nameof(CanExport));
+            StatusText = "测试已手动停止（已测数据可点击「导出报告」保存）";
             AppendLog("测试已由用户取消。");
         }
         catch (Exception ex)
@@ -675,15 +681,37 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         StatusText = "正在停止当前测试...";
     }
 
-    public void ExportLastReportAndOpen()
+    private BenchmarkSessionReport BuildSnapshotReportFromCurrentRows(BenchOptions opts)
     {
-        if (_lastReport == null) return;
-        string outDir = Path.Combine(AppContext.BaseDirectory, "results");
-        var exported = ReportExportService.ExportAll(outDir, _lastReport);
-        AppendLog($"手动导出完成: {exported.HtmlPath}");
+        return new BenchmarkSessionReport
+        {
+            GeneratedAt = DateTime.Now,
+            Target = SelectedGpu ?? new GpuTargetInfo(),
+            Options = opts,
+            CpuModel = GpuDiscoveryService.GetCpuModelName(),
+            OsVersion = GpuDiscoveryService.GetOsVersionSummary(),
+            EngineVersionInfo = _runner.GetEngine(opts.EngineMode).GetVersionInfo(),
+            Rows = MatrixRows.Select(r => r.Model).ToList(),
+            NativeCapabilities = NativeCaps.ToList()
+        };
+    }
+
+    public void ExportReportToFolder(string outputDir)
+    {
+        var report = _lastReport ?? (MatrixRows.Any(r => r.Model.State != CellRunState.Pending)
+            ? BuildSnapshotReportFromCurrentRows(BuildCurrentOptions())
+            : null);
+        if (report == null) return;
+
+        _lastExportDirectory = outputDir;
+        var exported = ReportExportService.ExportAll(outputDir, report);
+        AppendLog($"报告已导出至文件夹: {outputDir}");
+        AppendLog($"  - 结果矩阵大图: {Path.GetFileName(exported.PngPaths.FirstOrDefault() ?? "")}");
+        AppendLog($"  - 完整数据报告: {Path.GetFileName(exported.HtmlPath)} / {Path.GetFileName(exported.XlsxPath)} / {Path.GetFileName(exported.CsvPath)}");
+        StatusText = $"导出成功！已保存至: {outputDir}";
         try
         {
-            Process.Start(new ProcessStartInfo { FileName = exported.HtmlPath, UseShellExecute = true });
+            Process.Start(new ProcessStartInfo { FileName = outputDir, UseShellExecute = true });
         }
         catch { }
     }
