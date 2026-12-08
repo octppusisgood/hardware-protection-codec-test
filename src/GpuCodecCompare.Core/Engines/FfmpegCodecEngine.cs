@@ -135,7 +135,22 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             GpuVendor.Nvidia => ["-init_hw_device", $"cuda=cu:{nvIdx}", "-hwaccel", "cuda", "-hwaccel_device", "cu", "-c:v", d.NvDecoder],
             GpuVendor.Intel => [.. BuildD3d11DeviceInitArgs(target), "-init_hw_device", "qsv=hw@d3d", "-hwaccel", "qsv", "-hwaccel_device", "hw", "-hwaccel_output_format", "qsv", "-c:v", d.IntelDecoder],
             GpuVendor.Software => ["-c:v", d.SwDecoder],
-            _ => [.. BuildD3d11DeviceInitArgs(target), "-hwaccel", "d3d11va", "-hwaccel_device", "d3d", "-c:v", d.D3d11Decoder]
+            _ => [.. BuildD3d11DeviceInitArgs(target), "-hwaccel", "d3d11va", "-hwaccel_device", "d3d", "-hwaccel_output_format", "d3d11", "-c:v", d.D3d11Decoder]
+        };
+    }
+
+    public static string? GetHwDecodeDownloadPixFmt(GpuVendor vendor, string comboKey)
+    {
+        if (vendor is GpuVendor.Nvidia or GpuVendor.Software) return null;
+        return comboKey switch
+        {
+            "420-8" => "nv12",
+            "420-10" => "p010le",
+            "422-8" => "yuyv422",
+            "422-10" => "y210le",
+            "444-8" => "vuyx",
+            "444-10" => "xv30le",
+            _ => "nv12"
         };
     }
 
@@ -368,8 +383,8 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
                 int timeoutMs = (cell.Width >= 7680 || cell.Height >= 4320) ? 45_000 : 25_000;
                 var hwArgs = BuildHwDecodeRamArgs(cell.Target, cell.CodecKey);
                 var swDec = CodecCatalog.Codecs[cell.CodecKey].SwDecoder;
-                string? qsvDownloadPix = cell.Target.Vendor == GpuVendor.Intel ? GetHwUploadPixFmt(GpuVendor.Intel, cell.ComboKey) : null;
-                double? psnr = await MeasureDecodePairPsnrAsync(_locator.FfmpegPath!, sourceFile, hwArgs, ["-c:v", swDec], 8, timeoutMs, ct, qsvDownloadPix);
+                string? hwDownloadPix = GetHwDecodeDownloadPixFmt(cell.Target.Vendor, cell.ComboKey);
+                double? psnr = await MeasureDecodePairPsnrAsync(_locator.FfmpegPath!, sourceFile, hwArgs, ["-c:v", swDec], 8, timeoutMs, ct, hwDownloadPix);
                 if (!psnr.HasValue)
                     psnrRes = (false, null, "硬解画面客观校验失败 (PSNR 校验异常/超时)");
                 else if (psnr.Value < 32.0)
@@ -589,8 +604,8 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
 
         var hwArgs = BuildHwDecodeRamArgs(target, codecKey);
         var swDec = CodecCatalog.Codecs[codecKey].SwDecoder;
-        string? qsvDownloadPix = target.Vendor == GpuVendor.Intel ? GetHwUploadPixFmt(GpuVendor.Intel, comboKey) : null;
-        double? psnr = await MeasureDecodePairPsnrAsync(_locator.FfmpegPath!, tinySrc, hwArgs, ["-c:v", swDec], 6, 20_000, ct, qsvDownloadPix);
+        string? hwDownloadPix = GetHwDecodeDownloadPixFmt(target.Vendor, comboKey);
+        double? psnr = await MeasureDecodePairPsnrAsync(_locator.FfmpegPath!, tinySrc, hwArgs, ["-c:v", swDec], 6, 20_000, ct, hwDownloadPix);
         if (!psnr.HasValue)
             return (false, null, "硬解画面客观校验失败 (PSNR 校验异常/超时)");
         if (psnr.Value < 32.0)
@@ -720,9 +735,18 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         if (string.IsNullOrEmpty(stderr)) return false;
         if (Regex.IsMatch(stderr, @"(Failed setup for format (cuda|d3d11|qsv|dxva2_vld)|No support for codec|not supported by hardware|Hardware does not support|falling back to software|Failed to get pixel format|Error creating a NVDEC|Cannot load nvcuvid|Could not create the decoder|Error initializing the MFX|Unsupported profile|invalid profile)", RegexOptions.IgnoreCase))
             return true;
-        if (expectHwSurface && Regex.IsMatch(stderr, @"Stream mapping:[\s\S]*?\(native\)", RegexOptions.IgnoreCase) &&
-            !Regex.IsMatch(stderr, @"(cuda|d3d11|qsv)", RegexOptions.IgnoreCase))
-            return true;
+        if (expectHwSurface)
+        {
+            // Inspect actual Output #0 stream pixel format (do NOT scan the entire stderr, because
+            // "[D3D11VA @ ...] Using device ..." always contains "d3d11" even after silent CPU fallback!)
+            var outMatch = Regex.Match(stderr, @"Output\s+#0[\s\S]*?Video:\s*(?:wrapped_avframe|rawvideo),\s*([a-z0-9_]+)", RegexOptions.IgnoreCase);
+            if (outMatch.Success)
+            {
+                string outPix = outMatch.Groups[1].Value;
+                if (!Regex.IsMatch(outPix, @"^(cuda|d3d11|qsv|dxva2_vld)$", RegexOptions.IgnoreCase))
+                    return true;
+            }
+        }
         return false;
     }
 

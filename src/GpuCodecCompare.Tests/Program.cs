@@ -78,6 +78,17 @@ Assert(amdAv1Str.Contains("-rc cqp") && amdAv1Str.Contains("-preanalysis false")
     "AMD av1_amf 10-bit uses CQP + preanalysis=false + bitdepth=10 (fixes VCN 4.0 10-bit bug)");
 Assert(FfmpegCodecEngine.GetNonZeroCopyInputPixFmt(GpuVendor.Amd, CodecCatalog.Combos["420-8"]) == "nv12", "AMD non-ZeroCopy 4:2:0 8-bit uses nv12");
 Assert(FfmpegCodecEngine.GetNonZeroCopyInputPixFmt(GpuVendor.Amd, CodecCatalog.Combos["420-10"]) == "p010le", "AMD non-ZeroCopy 4:2:0 10-bit uses p010le");
+Assert(string.Join(" ", FfmpegCodecEngine.BuildHwDecodeRamArgs(amdGpu, "h264")).Contains("-hwaccel_output_format d3d11"), "AMD D3D11VA PSNR verification enforces hardware d3d11 surface output");
+string d3d11SilentSwFallbackStderr =
+    "[D3D11VA @ 000001] Using device 1002:15bf (AMD Radeon 780M Graphics).\n" +
+    "Stream mapping:\n  Stream #0:0 -> #0:0 (h264 (native) -> wrapped_avframe (native))\n" +
+    "Output #0, null, to 'pipe:':\n  Stream #0:0(und): Video: wrapped_avframe, yuv420p10le(progressive), 640x360";
+Assert(FfmpegCodecEngine.TestDecodeSwFallback(d3d11SilentSwFallbackStderr, expectHwSurface: true), "TestDecodeSwFallback catches silent D3D11VA CPU fallback despite D3D11VA device header");
+string d3d11GenuineHwStderr =
+    "[D3D11VA @ 000001] Using device 1002:15bf (AMD Radeon 780M Graphics).\n" +
+    "Stream mapping:\n  Stream #0:0 -> #0:0 (h264 (native) -> wrapped_avframe (native))\n" +
+    "Output #0, null, to 'pipe:':\n  Stream #0:0(und): Video: wrapped_avframe, d3d11(progressive), 640x360";
+Assert(!FfmpegCodecEngine.TestDecodeSwFallback(d3d11GenuineHwStderr, expectHwSurface: true), "TestDecodeSwFallback accepts genuine D3D11VA d3d11 hardware surface output");
 
 // 4. Source Bitrate Spec lengths (1800 / 960 / 360)
 Assert(SourceMediaManager.GetSourceBitrateSpec(1920, 1080).TargetFrames == 1800, "1080p single-file target frames = 1800");
