@@ -293,6 +293,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public bool CanEditOptions => !_isRunning;
     public bool CanExport => !_isRunning && _lastReport != null;
+    public bool IsFfmpegMissing => !_ffmpegLocator.HasCompleteToolchain;
+    public Visibility FfmpegMissingVisibility => IsFfmpegMissing ? Visibility.Visible : Visibility.Collapsed;
 
     public bool IsDarkTheme
     {
@@ -353,9 +355,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         string nativeInfo = _runner.GetEngine(BenchEngineMode.NativeD3d11Mf).GetVersionInfo();
         string ffInfo = _ffmpegLocator.VersionSummary;
+        string ffWarn = _ffmpegLocator.HasCompleteToolchain ? "" : " · ⚠ 未检测到 FFmpeg (缺解码素材与PSNR校验)";
         EngineStatusBadge = _isNativeEngine
-            ? $"当前: 原生引擎 ({nativeInfo})"
+            ? $"当前: 原生引擎 ({nativeInfo}){ffWarn}"
             : $"当前: FFmpeg 引擎 ({ffInfo})";
+        OnPropertyChanged(nameof(IsFfmpegMissing));
+        OnPropertyChanged(nameof(FfmpegMissingVisibility));
     }
 
     private void OnOptionsChanged()
@@ -431,10 +436,94 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         return vmById;
     }
 
+    public async Task<bool> DownloadFfmpegAsync()
+    {
+        if (IsRunning) return false;
+        _runCts = new CancellationTokenSource();
+        IsRunning = true;
+        ProgressPercent = 0;
+        StatusText = "正在准备下载 FFmpeg 8.0 便携组件...";
+        AppendLog("开始自动下载 FFmpeg 8.0 + ffprobe 便携组件...");
+
+        try
+        {
+            var progress = new Progress<FfmpegDownloadProgress>(p =>
+            {
+                StatusText = p.Stage;
+                if (p.TotalBytes > 0) ProgressPercent = p.Percent;
+            });
+
+            var (ok, msg) = await FfmpegAutoDownloader.DownloadAndInstallAsync(
+                _ffmpegLocator,
+                progress,
+                logMsg => Application.Current.Dispatcher.Invoke(() => AppendLog(logMsg)),
+                _runCts.Token);
+
+            RefreshEngineBadge();
+            StatusText = msg;
+            if (!ok)
+            {
+                MessageBox.Show(
+                    $"{msg}\n\n你也可以手动安装 FFmpeg：\n1. 在终端运行 winget install Gyan.FFmpeg\n2. 或将 ffmpeg.exe / ffprobe.exe 放入程序同级的 ffmpeg\\bin\\ 目录。",
+                    "FFmpeg 自动下载失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            return ok;
+        }
+        catch (OperationCanceledException)
+        {
+            StatusText = "FFmpeg 下载已取消";
+            AppendLog("FFmpeg 下载已由用户取消。");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"FFmpeg 下载异常: {ex.Message}";
+            AppendLog($"FFmpeg 下载异常: {ex}");
+            MessageBox.Show($"FFmpeg 下载异常：{ex.Message}", "下载失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+        finally
+        {
+            IsRunning = false;
+            _runCts?.Dispose();
+            _runCts = null;
+        }
+    }
+
+    private async Task<bool> EnsureFfmpegBeforeRunAsync(BenchOptions opts, bool isDecodeIncluded)
+    {
+        _ffmpegLocator.Locate();
+        RefreshEngineBadge();
+        if (_ffmpegLocator.HasCompleteToolchain) return true;
+
+        bool isFfmpegMode = opts.EngineMode == BenchEngineMode.Ffmpeg;
+        if (!isFfmpegMode && !isDecodeIncluded && _ffmpegLocator.IsAvailable) return true;
+
+        if (isFfmpegMode)
+        {
+            var ans = MessageBox.Show(
+                "检测到本机未安装完整的 FFmpeg / ffprobe 组件。\n\n是否立即自动下载官方 FFmpeg 8.0 便携版（保存于程序目录 ffmpeg\\bin\\，下次免下载）？",
+                "需要 FFmpeg 组件", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (ans != MessageBoxResult.Yes) return false;
+            return await DownloadFfmpegAsync();
+        }
+        else
+        {
+            var ans = MessageBox.Show(
+                "检测到本机未安装完整的 FFmpeg / ffprobe 组件。\n\nWindows 原生引擎的「解码测试」需要 FFmpeg 生成多规格测试片源，编码/解码的 PSNR 客观画质校验也依赖 FFmpeg。\n\n• 点击「是」：立即自动下载 FFmpeg 8.0 便携版并继续完整测试（推荐）\n• 点击「否」：跳过下载，继续运行（解码项无素材时将标为异常，编码跳过 PSNR）\n• 点击「取消」：取消本次测试",
+                "推荐自动下载 FFmpeg 组件", MessageBoxButton.YesNoCancel, MessageBoxImage.Information);
+            if (ans == MessageBoxResult.Cancel) return false;
+            if (ans == MessageBoxResult.Yes) return await DownloadFfmpegAsync();
+            return true;
+        }
+    }
+
     public async Task RunSingleCellAsync(BenchCellRowViewModel cellVm)
     {
         if (SelectedGpu == null || IsRunning) return;
         var opts = BuildCurrentOptions();
+        if (!await EnsureFfmpegBeforeRunAsync(opts, cellVm.Model.Direction == CodecDirection.Decode)) return;
+
         _runCts = new CancellationTokenSource();
         IsRunning = true;
         StatusText = $"单格测试: {cellVm.Codec} {cellVm.Direction} {cellVm.Resolution} {cellVm.Spec}...";
@@ -519,6 +608,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             MessageBox.Show("请至少勾选 1 个格式、1 个分辨率、1 个位深/色度规格和 1 个测试方向。", "参数不完整", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
+
+        if (!await EnsureFfmpegBeforeRunAsync(opts, opts.IncludeDecode)) return;
 
         var plan = _runner.BuildMatrixPlan(SelectedGpu, opts);
         var vmById = PopulateMatrixFromPlan(opts, plan);

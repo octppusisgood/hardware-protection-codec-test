@@ -90,7 +90,9 @@ public partial class MainWindow : Window
         style.Triggers.Add(tUnsup);
 
         var tErr = new DataTrigger { Binding = new Binding(nameof(BenchCellRowViewModel.State)), Value = CellRunState.Error };
-        tErr.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("DangerBgBrush")));
+        tErr.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("CardAltBgBrush")));
+        tErr.Setters.Add(new Setter(Border.BorderBrushProperty, new DynamicResourceExtension("WarningBrush")));
+        tErr.Setters.Add(new Setter(Border.BorderThicknessProperty, new Thickness(1)));
         style.Triggers.Add(tErr);
 
         var tRun = new DataTrigger { Binding = new Binding(nameof(BenchCellRowViewModel.State)), Value = CellRunState.Running };
@@ -119,6 +121,11 @@ public partial class MainWindow : Window
         tsUnsup.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("DangerBrush")));
         tsUnsup.Setters.Add(new Setter(TextBlock.FontWeightProperty, FontWeights.SemiBold));
         txtStyle.Triggers.Add(tsUnsup);
+
+        var tsErr = new DataTrigger { Binding = new Binding(nameof(BenchCellRowViewModel.State)), Value = CellRunState.Error };
+        tsErr.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("WarningBrush")));
+        tsErr.Setters.Add(new Setter(TextBlock.FontWeightProperty, FontWeights.Bold));
+        txtStyle.Triggers.Add(tsErr);
 
         var tsRun = new DataTrigger { Binding = new Binding(nameof(BenchCellRowViewModel.State)), Value = CellRunState.Running };
         tsRun.Setters.Add(new Setter(TextBlock.ForegroundProperty, Brushes.White));
@@ -149,6 +156,7 @@ public partial class MainWindow : Window
 
     private async void OnStartClick(object sender, RoutedEventArgs e) => await _vm.StartBenchmarkAsync();
     private void OnStopClick(object sender, RoutedEventArgs e) => _vm.StopBenchmark();
+    private async void OnDownloadFfmpegClick(object sender, RoutedEventArgs e) => await _vm.DownloadFfmpegAsync();
     private async void OnProbeNativeClick(object sender, RoutedEventArgs e) => await _vm.ProbeNativeCapabilitiesOnlyAsync();
     private void OnExportClick(object sender, RoutedEventArgs e) => _vm.ExportLastReportAndOpen();
     private void OnOpenSourcesClick(object sender, RoutedEventArgs e) => _vm.OpenSourcesFolder();

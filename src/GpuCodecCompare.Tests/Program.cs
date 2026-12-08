@@ -130,6 +130,9 @@ unsupportedLeakCell.PowerSamples.AddRange([44.0, 46.0]);
 unsupportedLeakCell.FinalizeDerivedMetrics(CodecCatalog.Combos["444-8"], 26.2);
 Assert(unsupportedLeakCell.Frames == 0 && unsupportedLeakCell.Fps is null && unsupportedLeakCell.PowerAvgW is null && unsupportedLeakCell.PowerNetW is null && unsupportedLeakCell.PsnrDb == 10.6,
     "FinalizeDerivedMetrics clears leaked power/frame fields on unsupported cells while preserving diagnostic PSNR");
+var errCell = new BenchCellResult { State = CellRunState.Error, Supported = false };
+Assert(errCell.SupportLabel == "异常", "BenchCellResult.SupportLabel distinguishes Error (异常) from Unsupported (不支持)");
+Assert(FfmpegAutoDownloader.GetDownloadUrls().Count >= 3, "FfmpegAutoDownloader exposes multi-mirror official FFmpeg 8.0 URLs");
 
 string tmpOut = Path.Combine(Path.GetTempPath(), "gpu-codec-dotnet10-test-out");
 if (Directory.Exists(tmpOut)) Directory.Delete(tmpOut, true);

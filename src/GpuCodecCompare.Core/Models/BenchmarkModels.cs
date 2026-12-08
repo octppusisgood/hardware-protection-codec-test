@@ -207,7 +207,7 @@ public sealed class BenchCellResult
 
     public CellRunState State { get; set; } = CellRunState.Pending;
     public bool Supported { get; set; }
-    public string SupportLabel => Supported ? "支持" : "不支持";
+    public string SupportLabel => State == CellRunState.Error ? "异常" : (Supported ? "支持" : "不支持");
     public string InferredBy { get; set; } = "";
 
     public int Frames { get; set; }

@@ -113,7 +113,9 @@ public static class HtmlReportWriter
 
         foreach (var r in report.Rows)
         {
-            string supTag = r.Supported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>";
+            string supTag = r.State == CellRunState.Error
+                ? "<span style=\"color:#f59e0b;font-weight:700\">异常</span>"
+                : (r.Supported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>");
             sb.Append($"<tr><td>{E(r.DirectionLabel)}</td><td>{E(r.CodecTitle)}</td><td>{E(r.ResolutionName)}</td><td>{E(r.BitLabel)}</td><td>{E(r.ChromaLabel)}</td><td>{E(r.ToolName)}</td><td>{supTag}</td><td>{E(string.IsNullOrEmpty(r.OfficialStatus) ? "—" : r.OfficialStatus)}</td>");
             sb.Append($"<td class=\"num\">{Fmt(r.Fps)}</td><td class=\"num\">{Fmt(r.MegapixelsPerSec)}</td><td class=\"num\">{Fmt(r.WeightedBandwidthMBps)}</td><td class=\"num\">{Fmt(r.BitrateMbps, "0.00")}</td><td class=\"num\">{Fmt(r.PsnrDb)}</td>");
             if (hasAnyPower)

@@ -175,6 +175,8 @@
                     <WrapPanel Margin="0,0,0,8">
                         <Button Content="▶ 开始跑分" Style="{StaticResource PrimaryBtn}" Margin="0,0,6,4" IsEnabled="{Binding CanEditOptions}" Click="OnStartClick"/>
                         <Button Content="■ 停止" Style="{StaticResource DangerBtn}" Margin="0,0,6,4" IsEnabled="{Binding IsRunning}" Click="OnStopClick"/>
+                        <Button Content="⬇ 下载 FFmpeg" Style="{StaticResource ModernBtn}" Margin="0,0,6,4" IsEnabled="{Binding CanEditOptions}" Visibility="{Binding FfmpegMissingVisibility}" Click="OnDownloadFfmpegClick"
+                                ToolTip="自动下载官方 FFmpeg 8.0 + ffprobe 便携组件到程序目录，用于生成解码测试素材与客观 PSNR 校验"/>
                         <Button Content="🔍 查原生能力" Style="{StaticResource ModernBtn}" Margin="0,0,6,4" IsEnabled="{Binding CanEditOptions}" Click="OnProbeNativeClick"
                                 ToolTip="毫秒级直接查询当前 GPU 的 D3D11 Video 解码 Profile 与 Media Foundation 硬件编码 MFT 能力"/>
                         <Button Content="📄 导出报告" Style="{StaticResource ModernBtn}" Margin="0,0,6,4" IsEnabled="{Binding CanExport}" Click="OnExportClick"/>
