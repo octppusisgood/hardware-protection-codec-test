@@ -6,15 +6,12 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
 {
     private readonly SourceMediaManager _sourceManager;
     private readonly FfmpegLocator _ffmpegLocator;
-    private readonly List<INativeVendorBackend> _vendorBackends = [];
 
     public NativeMfCodecEngine(SourceMediaManager sourceManager, FfmpegLocator ffmpegLocator)
     {
         _sourceManager = sourceManager;
         _ffmpegLocator = ffmpegLocator;
     }
-
-    public void RegisterVendorBackend(INativeVendorBackend backend) => _vendorBackends.Add(backend);
 
     public BenchEngineMode Mode => BenchEngineMode.NativeD3d11Mf;
     public string DisplayName => "Windows 原生引擎 (D3D11 Video + MF 硬件 MFT)";
@@ -162,16 +159,6 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             return;
         }
 
-        // Check if an optional direct vendor SDK backend (NVENC/oneVPL/AMF) handles this card
-        foreach (var backend in _vendorBackends)
-        {
-            if (backend.Vendor == cell.Target.Vendor && backend.IsAvailable(cell.Target))
-            {
-                if (await backend.TryRunCellAsync(cell, options, sourceFile, ct))
-                    return;
-            }
-        }
-
         if (!NativeInterop.IsNativeDllAvailable(out string dllErr))
         {
             cell.Supported = false;
@@ -202,12 +189,11 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
 
     private static async Task<T> RunNativeWithScopedPowerAsync<T>(
         double warmupSec,
-        bool quickMode,
         Func<IDisposable?>? beginSteadyPowerScope,
         Func<T> nativeCall,
         CancellationToken ct)
     {
-        if (quickMode || beginSteadyPowerScope == null)
+        if (beginSteadyPowerScope == null)
             return await Task.Run(nativeCall, ct);
 
         using var scopeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -276,7 +262,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         }
 
         double warmupSec = options.EnablePowerSampling ? 1.5 : 0.45;
-        var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, quickMode: false, beginSteadyPowerScope, () =>
+        var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, beginSteadyPowerScope, () =>
         {
             var req = new NativeInterop.NativeDecodeRequest
             {
@@ -367,7 +353,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         };
 
         double warmupSec = options.EnablePowerSampling ? 1.5 : 0.45;
-        var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, quickMode: false, beginSteadyPowerScope, () =>
+        var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, beginSteadyPowerScope, () =>
         {
             var req = new NativeInterop.NativeEncodeRequest
             {
@@ -440,18 +426,4 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         if (cell.PsnrDb.HasValue) note = $"{note} · PSNR {cell.PsnrDb:F1}dB";
         cell.Note = note;
     }
-
-    private static string GetFfmpegRawPixForNative(PixelCombo combo) => combo.Key switch
-    {
-        "420-8" => "nv12",
-        "420-10" => "p010le",
-        "420-12" => "p016le",
-        "422-8" => "yuyv422",
-        "422-10" => "y210le",
-        "422-12" => "y216le",
-        "444-8" => "vuyx",
-        "444-10" => "xv30le",
-        "444-12" => "xv48le",
-        _ => "nv12"
-    };
 }

@@ -55,6 +55,7 @@ jobs:
             -p:PublishSingleFile=true `
             -p:IncludeNativeLibrariesForSelfExtract=true `
             -p:EnableCompressionInSingleFile=true `
+            -p:SatelliteResourceLanguages=zh-Hans `
             -p:DebugType=None -p:DebugSymbols=false `
             -o $pubDir
           if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
@@ -65,7 +66,7 @@ jobs:
           if (-not (Test-Path $dllSrc)) { throw "Missing native DLL: $dllSrc" }
 
           $exeSize = (Get-Item $exeSrc).Length
-          if ($exeSize -le 30MB) { throw "Published GpuCodecCompare.exe is unexpectedly small: $exeSize bytes" }
+          if ($exeSize -le 15MB) { throw "Published GpuCodecCompare.exe is unexpectedly small: $exeSize bytes" }
 
           Copy-Item $exeSrc $pkgDir -Force
           Copy-Item $dllSrc $pkgDir -Force

@@ -510,7 +510,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         var args = BuildDecodeArgs(cell.Target, cell.CodecKey, sourceFile, zeroCopy,
             maxFrames: 0, concatFile: concatFile);
 
-        var runRes = await ExecuteTimedFfmpegAsync(args, options.BenchDurationSeconds, quickMode: false, ct, beginSteadyPowerScope);
+        var runRes = await ExecuteTimedFfmpegAsync(args, options.BenchDurationSeconds, ct, beginSteadyPowerScope);
 
         if (!cell.Target.IsSoftware && TestDecodeSwFallback(runRes.StdErr, expectHwSurface: zeroCopy))
         {
@@ -712,7 +712,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         };
         benchArgs.AddRange(steadyNullOut);
 
-        var runRes = await ExecuteTimedFfmpegAsync(benchArgs, options.BenchDurationSeconds, quickMode: false, ct, beginSteadyPowerScope);
+        var runRes = await ExecuteTimedFfmpegAsync(benchArgs, options.BenchDurationSeconds, ct, beginSteadyPowerScope);
         if (runRes.Frames <= 0)
         {
             cell.Supported = false;
@@ -776,7 +776,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
     private sealed record TimedRunResult(int Frames, double ElapsedSec, double Fps, long MeasuredBytes, string StdErr);
 
     private async Task<TimedRunResult> ExecuteTimedFfmpegAsync(
-        List<string> baseArgs, double targetDurationSec, bool quickMode, CancellationToken ct,
+        List<string> baseArgs, double targetDurationSec, CancellationToken ct,
         Func<IDisposable?>? beginSteadyPowerScope = null)
     {
         string progFile = Path.Combine(_sourceManager.RunDir, $"prog_{Guid.NewGuid():N}.txt");
@@ -797,7 +797,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         var errTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
 
         var sw = Stopwatch.StartNew();
-        double warmupSec = quickMode ? 0.0 : 1.5;
+        const double warmupSec = 1.5;
         double hardTimeoutSec = Math.Max(20.0, warmupSec + targetDurationSec + 14.0);
 
         int baseFrames = -1;
@@ -821,7 +821,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
                     lastFrames = curFrames;
                     lastTime = nowSec;
                     if (curBytes > lastBytes) lastBytes = curBytes;
-                    if (!quickMode && baseFrames < 0 && nowSec >= warmupSec && curFrames >= 4)
+                    if (baseFrames < 0 && nowSec >= warmupSec && curFrames >= 4)
                     {
                         baseFrames = curFrames;
                         baseTime = nowSec;
@@ -830,7 +830,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
                     }
                 }
 
-                if (!quickMode && baseFrames >= 0 &&
+                if (baseFrames >= 0 &&
                     ((lastFrames > baseFrames && (lastTime - baseTime) >= targetDurationSec) ||
                      (nowSec - baseTime) >= targetDurationSec + 0.75))
                 {
@@ -881,7 +881,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         int measuredFrames;
         double measuredElapsed;
         long measuredBytes;
-        if (!quickMode && baseFrames >= 0 && lastFrames > baseFrames && (lastTime - baseTime) > 0.2)
+        if (baseFrames >= 0 && lastFrames > baseFrames && (lastTime - baseTime) > 0.2)
         {
             measuredFrames = lastFrames - baseFrames;
             measuredElapsed = lastTime - baseTime;

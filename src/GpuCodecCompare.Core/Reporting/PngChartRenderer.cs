@@ -1,7 +1,8 @@
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
-using System.Drawing.Text;
+using System.Globalization;
+using System.IO;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using GpuCodecCompare.Core.Models;
 using GpuCodecCompare.Core.Orchestration;
 
@@ -11,234 +12,40 @@ public static class PngChartRenderer
 {
     public sealed record BarItem(string Label, double Value);
 
-    public static bool SaveHorizontalBarChart(
-        string outputPath,
-        string title,
-        string unit,
-        IReadOnlyList<BarItem> items,
-        Color barColor)
-    {
-        if (items.Count == 0) return false;
-
-        int width = 1040;
-        int rowHeight = 28;
-        int topPad = 56;
-        int bottomPad = 32;
-        int leftLabelWidth = 230;
-        int rightValWidth = 100;
-        int height = Math.Max(220, topPad + items.Count * rowHeight + bottomPad);
-
-        using var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-        bmp.SetResolution(96f, 96f);
-        using var g = Graphics.FromImage(bmp);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        g.Clear(Color.FromArgb(255, 255, 255));
-
-        using var titleFont = new Font("Microsoft YaHei UI", 17f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var labelFont = new Font("Microsoft YaHei UI", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var valFont = new Font("Consolas", 12.5f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var titleBrush = new SolidBrush(Color.FromArgb(24, 34, 51));
-        using var labelBrush = new SolidBrush(Color.FromArgb(55, 65, 81));
-        using var gridPen = new Pen(Color.FromArgb(229, 231, 235), 1f);
-        using var barBrush = new SolidBrush(barColor);
-
-        g.DrawString(title, titleFont, titleBrush, 20, 16);
-
-        double maxVal = Math.Max(1.0, items.Max(i => i.Value));
-        int chartLeft = leftLabelWidth;
-        int chartWidth = width - leftLabelWidth - rightValWidth - 20;
-
-        // Vertical grid lines
-        for (int s = 0; s <= 4; s++)
-        {
-            int gx = chartLeft + (int)(chartWidth * (s / 4.0));
-            g.DrawLine(gridPen, gx, topPad - 6, gx, height - bottomPad);
-        }
-
-        using var labelFmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
-        using var valFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
-
-        for (int i = 0; i < items.Count; i++)
-        {
-            var item = items[i];
-            int y = topPad + i * rowHeight;
-            int barW = Math.Max(2, (int)Math.Round((item.Value / maxVal) * chartWidth));
-
-            g.DrawString(item.Label, labelFont, labelBrush, new RectangleF(10, y, leftLabelWidth - 20, rowHeight), labelFmt);
-
-            var rect = new Rectangle(chartLeft, y + 5, barW, rowHeight - 10);
-            g.FillRectangle(barBrush, rect);
-
-            string vTxt = unit == "W" ? $"{item.Value:F1} W" : $"{item.Value:F1} {unit}";
-            g.DrawString(vTxt, valFont, titleBrush, new RectangleF(chartLeft + barW + 8, y, rightValWidth + 10, rowHeight), valFmt);
-        }
-
-        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
-        bmp.Save(outputPath, ImageFormat.Png);
-        return true;
-    }
-
-    public static bool SaveMatrixTableImage(string outputPath, BenchmarkSessionReport report)
-    {
-        using var bmp = RenderMatrixTableBitmap(report, minWidth: 1180);
-        if (bmp == null) return false;
-        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
-        bmp.Save(outputPath, ImageFormat.Png);
-        return true;
-    }
+    private static readonly Typeface YaHeiRegular = new(new FontFamily("Microsoft YaHei UI"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+    private static readonly Typeface YaHeiBold = new(new FontFamily("Microsoft YaHei UI"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+    private static readonly Typeface ConsolasBold = new(new FontFamily("Consolas"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
 
     /// <summary>
     /// 将全格式结果矩阵图 + 解码/编码 FPS 柱状图 + 解码/编码功耗柱状图合并为一张统一深色风格总览大图 (PNG 字节流)，不落盘散落 PNG。
+    /// 纯 WPF DrawingVisual 渲染（零 WinForms / System.Drawing 依赖）。
     /// </summary>
     public static byte[]? RenderCombinedDashboardPngBytes(BenchmarkSessionReport report)
     {
-        using var matrixBmp = RenderMatrixTableBitmap(report, minWidth: 1360);
-        if (matrixBmp == null) return null;
-
-        var decFps = BuildBarItems(report, CodecDirection.Decode, r => r.Fps);
-        var encFps = BuildBarItems(report, CodecDirection.Encode, r => r.Fps);
-        var decPwr = BuildBarItems(report, CodecDirection.Decode, r => r.PowerAvgW);
-        var encPwr = BuildBarItems(report, CodecDirection.Encode, r => r.PowerAvgW);
-
-        var rows = new List<List<(string Title, string Unit, Color Color, List<BarItem> Items)>>();
-
-        var fpsRow = new List<(string, string, Color, List<BarItem>)>();
-        if (decFps.Count > 0) fpsRow.Add(("解码吞吐帧率 (FPS)", "FPS", Color.FromArgb(56, 189, 248), decFps));
-        if (encFps.Count > 0) fpsRow.Add(("编码吞吐帧率 (FPS)", "FPS", Color.FromArgb(52, 211, 153), encFps));
-        if (fpsRow.Count > 0) rows.Add(fpsRow);
-
-        var pwrRow = new List<(string, string, Color, List<BarItem>)>();
-        if (decPwr.Count > 0) pwrRow.Add(("解码平均功耗 (W)", "W", Color.FromArgb(245, 158, 11), decPwr));
-        if (encPwr.Count > 0) pwrRow.Add(("编码平均功耗 (W)", "W", Color.FromArgb(248, 113, 113), encPwr));
-        if (pwrRow.Count > 0) rows.Add(pwrRow);
-
-        int outerPad = 24;
-        int sectionGap = 18;
-        int colGap = 18;
-        int totalWidth = matrixBmp.Width;
-
-        var rowHeights = new List<int>();
-        foreach (var row in rows)
-        {
-            int maxItems = row.Max(p => p.Items.Count);
-            int h = Math.Max(180, 56 + maxItems * 26 + 20);
-            rowHeights.Add(h);
-        }
-
-        int extraH = rows.Count == 0 ? 0 : rowHeights.Sum() + rows.Count * sectionGap + outerPad;
-        int totalHeight = matrixBmp.Height + extraH;
-
-        using var canvas = new Bitmap(totalWidth, totalHeight, PixelFormat.Format32bppArgb);
-        canvas.SetResolution(96f, 96f);
-        using var g = Graphics.FromImage(canvas);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        g.Clear(Color.FromArgb(11, 17, 32)); // #0B1120
-
-        // 1. Top: Full 2D Matrix Table
-        g.DrawImageUnscaled(matrixBmp, 0, 0);
-
-        // 2. Bottom: Unified Bar Chart Rows (FPS row + optional Power row)
-        int curY = matrixBmp.Height;
-        int innerW = totalWidth - outerPad * 2;
-        for (int ri = 0; ri < rows.Count; ri++)
-        {
-            var row = rows[ri];
-            int panelH = rowHeights[ri];
-            int count = row.Count;
-            int panelW = count == 1 ? innerW : (innerW - colGap * (count - 1)) / count;
-
-            for (int ci = 0; ci < count; ci++)
-            {
-                int px = outerPad + ci * (panelW + colGap);
-                var p = row[ci];
-                DrawDarkBarPanel(g, new Rectangle(px, curY, panelW, panelH), p.Title, p.Unit, p.Items, p.Color);
-            }
-            curY += panelH + sectionGap;
-        }
-
-        using var ms = new MemoryStream();
-        canvas.Save(ms, ImageFormat.Png);
-        return ms.ToArray();
-    }
-
-    private static List<BarItem> BuildBarItems(
-        BenchmarkSessionReport report,
-        CodecDirection dir,
-        Func<BenchCellResult, double?> selector)
-    {
-        return report.Rows
-            .Where(r => r.Direction == dir && r.Supported && selector(r) is > 0)
-            .Select(r => new BarItem($"{r.CodecTitle} {r.ResolutionName} {r.BitLabel} {r.ChromaLabel}", selector(r)!.Value))
-            .ToList();
-    }
-
-    private static void DrawDarkBarPanel(
-        Graphics g,
-        Rectangle bounds,
-        string title,
-        string unit,
-        IReadOnlyList<BarItem> items,
-        Color barColor)
-    {
-        using var cardBg = new SolidBrush(Color.FromArgb(17, 24, 39));        // #111827
-        using var borderPen = new Pen(Color.FromArgb(51, 65, 85), 1.2f);      // #334155
-        using var gridPen = new Pen(Color.FromArgb(30, 41, 59), 1f);          // #1E293B
-        using var titleFont = new Font("Microsoft YaHei UI", 15f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var labelFont = new Font("Microsoft YaHei UI", 12f, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var valFont = new Font("Consolas", 12f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var titleBrush = new SolidBrush(Color.FromArgb(248, 250, 252)); // #F8FAFC
-        using var labelBrush = new SolidBrush(Color.FromArgb(203, 213, 225)); // #CBD5E1
-        using var valBrush = new SolidBrush(Color.FromArgb(241, 245, 249));   // #F1F5F9
-        using var barBrush = new SolidBrush(barColor);
-        using var barTrackBrush = new SolidBrush(Color.FromArgb(26, 36, 56));
-        using var accentBrush = new SolidBrush(barColor);
-
-        g.FillRectangle(cardBg, bounds);
-        g.DrawRectangle(borderPen, bounds);
-
-        // Panel title with colored left accent pill
-        g.FillRectangle(accentBrush, bounds.X + 14, bounds.Y + 16, 4, 18);
-        g.DrawString(title, titleFont, titleBrush, bounds.X + 24, bounds.Y + 14);
-
-        int topPad = 48;
-        int rowHeight = 26;
-        int leftLabelW = Math.Min(215, Math.Max(165, bounds.Width / 3));
-        int rightValW = 92;
-        int chartLeft = bounds.X + leftLabelW;
-        int chartW = Math.Max(80, bounds.Width - leftLabelW - rightValW - 18);
-        int chartBottom = bounds.Y + topPad + items.Count * rowHeight;
-
-        for (int s = 0; s <= 4; s++)
-        {
-            int gx = chartLeft + (int)Math.Round(chartW * (s / 4.0));
-            g.DrawLine(gridPen, gx, bounds.Y + topPad - 4, gx, chartBottom);
-        }
-
-        double maxVal = Math.Max(1.0, items.Max(i => i.Value));
-        using var labelFmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
-        using var valFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
-
-        for (int i = 0; i < items.Count; i++)
-        {
-            var item = items[i];
-            int y = bounds.Y + topPad + i * rowHeight;
-            int barW = Math.Max(3, (int)Math.Round((item.Value / maxVal) * chartW));
-
-            g.DrawString(item.Label, labelFont, labelBrush, new RectangleF(bounds.X + 8, y, leftLabelW - 18, rowHeight), labelFmt);
-            g.FillRectangle(barTrackBrush, chartLeft, y + 6, chartW, rowHeight - 12);
-            g.FillRectangle(barBrush, chartLeft, y + 6, barW, rowHeight - 12);
-
-            string vTxt = unit == "W" ? $"{item.Value:F1} W" : $"{item.Value:F1} {unit}";
-            g.DrawString(vTxt, valFont, valBrush, new RectangleF(chartLeft + barW + 8, y, rightValW, rowHeight), valFmt);
-        }
-    }
-
-    private static Bitmap? RenderMatrixTableBitmap(BenchmarkSessionReport report, int minWidth)
-    {
         if (report.Rows.Count == 0) return null;
 
+        if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+            return RenderCombinedDashboardCore(report);
+
+        byte[]? result = null;
+        Exception? captured = null;
+        var thread = new Thread(() =>
+        {
+            try { result = RenderCombinedDashboardCore(report); }
+            catch (Exception ex) { captured = ex; }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.IsBackground = true;
+        thread.Start();
+        thread.Join();
+
+        if (captured != null)
+            throw new InvalidOperationException("WPF 图表渲染失败", captured);
+        return result;
+    }
+
+    private static byte[]? RenderCombinedDashboardCore(BenchmarkSessionReport report)
+    {
         // Preserve exact display order of directions, codecs, resolutions, and combos
         var dirs = new List<CodecDirection>();
         if (report.Rows.Any(r => r.Direction == CodecDirection.Decode)) dirs.Add(CodecDirection.Decode);
@@ -275,6 +82,120 @@ public static class PngChartRenderer
                 colSpecs.Add((res, cb));
         }
 
+        // Layout metrics (96 DPI logical pixels)
+        const int outerPad = 24;
+        const int headerAreaH = 114;
+        const int leftColW = 156;
+        int cellW = colSpecs.Count <= 12 ? 96 : 84;
+        const int groupHdrH = 30;
+        const int subHdrH = 28;
+        const int rowH = 46;
+        const int footerH = 44;
+
+        int tableW = leftColW + colSpecs.Count * cellW;
+        int totalWidth = Math.Max(1360, tableW + outerPad * 2);
+        if (tableW + outerPad * 2 < totalWidth && colSpecs.Count > 0)
+        {
+            cellW = (totalWidth - outerPad * 2 - leftColW) / colSpecs.Count;
+            tableW = leftColW + colSpecs.Count * cellW;
+            totalWidth = tableW + outerPad * 2;
+        }
+        int tableH = groupHdrH + subHdrH + rowSpecs.Count * rowH;
+        int matrixHeight = outerPad + headerAreaH + tableH + footerH + outerPad;
+
+        // Bar chart rows (FPS + optional Power)
+        var decFps = BuildBarItems(report, CodecDirection.Decode, r => r.Fps);
+        var encFps = BuildBarItems(report, CodecDirection.Encode, r => r.Fps);
+        var decPwr = BuildBarItems(report, CodecDirection.Decode, r => r.PowerAvgW);
+        var encPwr = BuildBarItems(report, CodecDirection.Encode, r => r.PowerAvgW);
+
+        var chartRows = new List<List<(string Title, string Unit, Color Color, List<BarItem> Items)>>();
+        var fpsRow = new List<(string, string, Color, List<BarItem>)>();
+        if (decFps.Count > 0) fpsRow.Add(("解码吞吐帧率 (FPS)", "FPS", Rgb(56, 189, 248), decFps));
+        if (encFps.Count > 0) fpsRow.Add(("编码吞吐帧率 (FPS)", "FPS", Rgb(52, 211, 153), encFps));
+        if (fpsRow.Count > 0) chartRows.Add(fpsRow);
+
+        var pwrRow = new List<(string, string, Color, List<BarItem>)>();
+        if (decPwr.Count > 0) pwrRow.Add(("解码平均功耗 (W)", "W", Rgb(245, 158, 11), decPwr));
+        if (encPwr.Count > 0) pwrRow.Add(("编码平均功耗 (W)", "W", Rgb(248, 113, 113), encPwr));
+        if (pwrRow.Count > 0) chartRows.Add(pwrRow);
+
+        const int sectionGap = 18;
+        const int colGap = 18;
+        var rowHeights = new List<int>();
+        foreach (var row in chartRows)
+        {
+            int maxItems = row.Max(p => p.Items.Count);
+            rowHeights.Add(Math.Max(180, 56 + maxItems * 26 + 20));
+        }
+
+        int extraH = chartRows.Count == 0 ? 0 : rowHeights.Sum() + chartRows.Count * sectionGap + outerPad;
+        int totalHeight = matrixHeight + extraH;
+
+        var visual = new DrawingVisual();
+        TextOptions.SetTextFormattingMode(visual, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(visual, TextRenderingMode.ClearType);
+
+        using (var dc = visual.RenderOpen())
+        {
+            // Full canvas dark background #0B1120
+            dc.DrawRectangle(BrushOf(11, 17, 32), null, new Rect(0, 0, totalWidth, totalHeight));
+
+            // 1. Top: Full 2D Matrix Table
+            DrawMatrixSection(dc, report, resolutions, combos, rowSpecs, colSpecs,
+                outerPad, headerAreaH, leftColW, cellW, groupHdrH, subHdrH, rowH, tableW, tableH);
+
+            // 2. Bottom: Unified Bar Chart Rows (FPS row + optional Power row)
+            int curY = matrixHeight;
+            int innerW = totalWidth - outerPad * 2;
+            for (int ri = 0; ri < chartRows.Count; ri++)
+            {
+                var row = chartRows[ri];
+                int panelH = rowHeights[ri];
+                int count = row.Count;
+                int panelW = count == 1 ? innerW : (innerW - colGap * (count - 1)) / count;
+
+                for (int ci = 0; ci < count; ci++)
+                {
+                    int px = outerPad + ci * (panelW + colGap);
+                    var p = row[ci];
+                    DrawDarkBarPanel(dc, new Rect(px, curY, panelW, panelH), p.Title, p.Unit, p.Items, p.Color);
+                }
+                curY += panelH + sectionGap;
+            }
+        }
+
+        var rtb = new RenderTargetBitmap(totalWidth, totalHeight, 96.0, 96.0, PixelFormats.Pbgra32);
+        rtb.Render(visual);
+
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(rtb));
+        using var ms = new MemoryStream();
+        encoder.Save(ms);
+        return ms.ToArray();
+    }
+
+    private static List<BarItem> BuildBarItems(
+        BenchmarkSessionReport report,
+        CodecDirection dir,
+        Func<BenchCellResult, double?> selector)
+    {
+        return report.Rows
+            .Where(r => r.Direction == dir && r.Supported && selector(r) is > 0)
+            .Select(r => new BarItem($"{r.CodecTitle} {r.ResolutionName} {r.BitLabel} {r.ChromaLabel}", selector(r)!.Value))
+            .ToList();
+    }
+
+    private static void DrawMatrixSection(
+        DrawingContext dc,
+        BenchmarkSessionReport report,
+        List<string> resolutions,
+        List<string> combos,
+        List<(CodecDirection Dir, string CodecKey, string RowLabel)> rowSpecs,
+        List<(string Res, string Combo)> colSpecs,
+        int outerPad, int headerAreaH, int leftColW, int cellW,
+        int groupHdrH, int subHdrH, int rowH, int tableW, int tableH)
+    {
         var cellLookup = new Dictionary<string, BenchCellResult>(StringComparer.OrdinalIgnoreCase);
         foreach (var r in report.Rows)
             cellLookup[$"{r.Direction}|{r.CodecKey}|{r.ResolutionName}|{r.ComboKey}"] = r;
@@ -282,99 +203,52 @@ public static class PngChartRenderer
         var decSum = SummaryCalculator.SummarizeDirection(report.Rows.Where(r => r.Direction == CodecDirection.Decode));
         var encSum = SummaryCalculator.SummarizeDirection(report.Rows.Where(r => r.Direction == CodecDirection.Encode));
 
-        int outerPad = 24;
-        int headerAreaH = 114;
-        int leftColW = 156;
-        int cellW = colSpecs.Count <= 12 ? 96 : 84;
-        int groupHdrH = 30;
-        int subHdrH = 28;
-        int rowH = 46;
-        int footerH = 44;
+        var textPrimary = BrushOf(248, 250, 252);
+        var textSecondary = BrushOf(148, 163, 184);
+        var textMuted = BrushOf(100, 116, 139);
+        var decAccent = BrushOf(56, 189, 248);
+        var encAccent = BrushOf(52, 211, 153);
 
-        int tableW = leftColW + colSpecs.Count * cellW;
-        int width = Math.Max(minWidth, tableW + outerPad * 2);
-        // If table is narrower than min width, distribute extra space cleanly into cells
-        if (tableW + outerPad * 2 < width && colSpecs.Count > 0)
-        {
-            cellW = (width - outerPad * 2 - leftColW) / colSpecs.Count;
-            tableW = leftColW + colSpecs.Count * cellW;
-            width = tableW + outerPad * 2;
-        }
-        int tableH = groupHdrH + subHdrH + rowSpecs.Count * rowH;
-        int height = outerPad + headerAreaH + tableH + footerH + outerPad;
+        var supBg = BrushOf(14, 52, 37);
+        var supFg = BrushOf(74, 222, 128);
+        var supUnitFg = BrushOf(134, 239, 172);
+        var unsupBg = BrushOf(56, 21, 33);
+        var unsupFg = BrushOf(248, 113, 113);
+        var errBg = BrushOf(46, 34, 16);
+        var errFg = BrushOf(251, 191, 36);
+        var pendBg = BrushOf(22, 32, 50);
 
-        var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-        bmp.SetResolution(96f, 96f);
-        using var g = Graphics.FromImage(bmp);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        g.Clear(Color.FromArgb(11, 17, 32)); // #0B1120
+        var cardBg = BrushOf(17, 24, 39);
+        var hdrBgA = BrushOf(30, 41, 59);
+        var hdrBgB = BrushOf(23, 37, 68);
+        var subHdrBg = BrushOf(20, 29, 47);
+        var rowHdrBg = BrushOf(24, 34, 52);
 
-        // Use GraphicsUnit.Pixel + 96 DPI bitmap so Windows HiDPI scaling (150%/200%) never inflates fonts
-        using var titleFont = new Font("Microsoft YaHei UI", 20f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var subFont = new Font("Microsoft YaHei UI", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var summaryFont = new Font("Microsoft YaHei UI", 12.5f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var grpHdrFont = new Font("Microsoft YaHei UI", 13.5f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var subHdrFont = new Font("Consolas", 11.5f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var rowHdrFont = new Font("Microsoft YaHei UI", 13f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var fpsFont = new Font("Consolas", 13.5f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var unitFont = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var statusFont = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var footerFont = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
-
-        using var textPrimary = new SolidBrush(Color.FromArgb(248, 250, 252));
-        using var textSecondary = new SolidBrush(Color.FromArgb(148, 163, 184));
-        using var textMuted = new SolidBrush(Color.FromArgb(100, 116, 139));
-        using var decAccent = new SolidBrush(Color.FromArgb(56, 189, 248));
-        using var encAccent = new SolidBrush(Color.FromArgb(52, 211, 153));
-
-        using var supBg = new SolidBrush(Color.FromArgb(14, 52, 37));
-        using var supFg = new SolidBrush(Color.FromArgb(74, 222, 128));
-        using var supUnitFg = new SolidBrush(Color.FromArgb(134, 239, 172));
-        using var unsupBg = new SolidBrush(Color.FromArgb(56, 21, 33));
-        using var unsupFg = new SolidBrush(Color.FromArgb(248, 113, 113));
-        using var errBg = new SolidBrush(Color.FromArgb(46, 34, 16));
-        using var errFg = new SolidBrush(Color.FromArgb(251, 191, 36));
-        using var pendBg = new SolidBrush(Color.FromArgb(22, 32, 50));
-
-        using var cardBg = new SolidBrush(Color.FromArgb(17, 24, 39));
-        using var hdrBgA = new SolidBrush(Color.FromArgb(30, 41, 59));
-        using var hdrBgB = new SolidBrush(Color.FromArgb(23, 37, 68));
-        using var subHdrBg = new SolidBrush(Color.FromArgb(20, 29, 47));
-        using var rowHdrBg = new SolidBrush(Color.FromArgb(24, 34, 52));
-        using var gridPen = new Pen(Color.FromArgb(38, 51, 74), 1f);
-        using var sepPen = new Pen(Color.FromArgb(71, 85, 105), 2f);
-        using var errBorderPen = new Pen(Color.FromArgb(217, 119, 6), 1.2f);
-        using var outerBorderPen = new Pen(Color.FromArgb(51, 65, 85), 1.5f);
-
-        using var centerFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
-        using var leftMidFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
-        using var rightMidFmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
+        var gridPen = PenOf(38, 51, 74, 1.0);
+        var sepPen = PenOf(71, 85, 105, 2.0);
+        var errBorderPen = PenOf(217, 119, 6, 1.2);
+        var outerBorderPen = PenOf(51, 65, 85, 1.5);
 
         // Header Block
         int hx = outerPad;
         int hy = outerPad;
-        string titleText = $"{report.Target.FullName} — GPU 编解码全格式评测矩阵";
-        g.DrawString(titleText, titleFont, textPrimary, new RectangleF(hx, hy, tableW, 28), leftMidFmt);
+        DrawTextInRect(dc, $"{report.Target.FullName} — GPU 编解码全格式评测矩阵", YaHeiBold, 20, textPrimary, new Rect(hx, hy, tableW, 28), TextAlignment.Left);
 
         string modeShort = report.Options.PipelineMode == BenchPipelineMode.GpuOnly ? "纯显卡性能 (显存零拷贝)" : "平台综合 (内存回传/喂帧)";
         string metaText = $"引擎: {report.Options.EngineModeLabel}   |   模式: {modeShort}   |   时间: {report.GeneratedAt:yyyy-MM-dd HH:mm:ss}";
-        g.DrawString(metaText, subFont, textSecondary, new RectangleF(hx, hy + 34, tableW, 20), leftMidFmt);
+        DrawTextInRect(dc, metaText, YaHeiRegular, 12.5, textSecondary, new Rect(hx, hy + 34, tableW, 20), TextAlignment.Left);
 
-        string decLine = $"解码汇总: {decSum.CompactText}";
-        string encLine = $"编码汇总: {encSum.CompactText}";
-        g.DrawString(decLine, summaryFont, decAccent, new RectangleF(hx, hy + 60, tableW, 20), leftMidFmt);
-        g.DrawString(encLine, summaryFont, encAccent, new RectangleF(hx, hy + 82, tableW, 20), leftMidFmt);
+        DrawTextInRect(dc, $"解码汇总: {decSum.CompactText}", YaHeiBold, 12.5, decAccent, new Rect(hx, hy + 60, tableW, 20), TextAlignment.Left);
+        DrawTextInRect(dc, $"编码汇总: {encSum.CompactText}", YaHeiBold, 12.5, encAccent, new Rect(hx, hy + 82, tableW, 20), TextAlignment.Left);
 
         // Table origin
         int tx = outerPad;
         int ty = outerPad + headerAreaH;
-        g.FillRectangle(cardBg, tx, ty, tableW, tableH);
+        dc.DrawRectangle(cardBg, null, new Rect(tx, ty, tableW, tableH));
 
         // Top-left corner header
-        g.FillRectangle(hdrBgA, tx, ty, leftColW, groupHdrH + subHdrH);
-        g.DrawString("格式 / 分辨率·规格", grpHdrFont, textPrimary, new RectangleF(tx + 8, ty, leftColW - 12, groupHdrH + subHdrH), leftMidFmt);
-        g.DrawRectangle(gridPen, tx, ty, leftColW, groupHdrH + subHdrH);
+        dc.DrawRectangle(hdrBgA, gridPen, new Rect(tx, ty, leftColW, groupHdrH + subHdrH));
+        DrawTextInRect(dc, "格式 / 分辨率·规格", YaHeiBold, 13.5, textPrimary, new Rect(tx + 8, ty, leftColW - 12, groupHdrH + subHdrH), TextAlignment.Left);
 
         // Resolution group headers + Combo sub-headers
         int colIdx = 0;
@@ -383,17 +257,15 @@ public static class PngChartRenderer
             string res = resolutions[ri];
             int gx = tx + leftColW + colIdx * cellW;
             int gw = combos.Count * cellW;
-            g.FillRectangle((ri % 2 == 0) ? hdrBgB : hdrBgA, gx, ty, gw, groupHdrH);
-            g.DrawString(res, grpHdrFont, textPrimary, new RectangleF(gx, ty, gw, groupHdrH), centerFmt);
-            g.DrawRectangle(gridPen, gx, ty, gw, groupHdrH);
+            dc.DrawRectangle((ri % 2 == 0) ? hdrBgB : hdrBgA, gridPen, new Rect(gx, ty, gw, groupHdrH));
+            DrawTextInRect(dc, res, YaHeiBold, 13.5, textPrimary, new Rect(gx, ty, gw, groupHdrH), TextAlignment.Center);
 
             for (int ci = 0; ci < combos.Count; ci++)
             {
                 int cx = tx + leftColW + (colIdx + ci) * cellW;
                 int cy = ty + groupHdrH;
-                g.FillRectangle(subHdrBg, cx, cy, cellW, subHdrH);
-                g.DrawString(combos[ci], subHdrFont, textSecondary, new RectangleF(cx, cy, cellW, subHdrH), centerFmt);
-                g.DrawRectangle(gridPen, cx, cy, cellW, subHdrH);
+                dc.DrawRectangle(subHdrBg, gridPen, new Rect(cx, cy, cellW, subHdrH));
+                DrawTextInRect(dc, combos[ci], ConsolasBold, 11.5, textSecondary, new Rect(cx, cy, cellW, subHdrH), TextAlignment.Center);
             }
             colIdx += combos.Count;
         }
@@ -406,51 +278,49 @@ public static class PngChartRenderer
             if (dir == CodecDirection.Encode && firstEncodeRow < 0) firstEncodeRow = rIdx;
             int ry = ty + groupHdrH + subHdrH + rIdx * rowH;
 
-            g.FillRectangle(rowHdrBg, tx, ry, leftColW, rowH);
-            g.DrawString(rowLabel, rowHdrFont, dir == CodecDirection.Decode ? decAccent : encAccent,
-                new RectangleF(tx + 10, ry, leftColW - 14, rowH), leftMidFmt);
-            g.DrawRectangle(gridPen, tx, ry, leftColW, rowH);
+            dc.DrawRectangle(rowHdrBg, gridPen, new Rect(tx, ry, leftColW, rowH));
+            DrawTextInRect(dc, rowLabel, YaHeiBold, 13, dir == CodecDirection.Decode ? decAccent : encAccent,
+                new Rect(tx + 10, ry, leftColW - 14, rowH), TextAlignment.Left);
 
             for (int cIdx = 0; cIdx < colSpecs.Count; cIdx++)
             {
                 var (res, cb) = colSpecs[cIdx];
                 int cx = tx + leftColW + cIdx * cellW;
-                var cellRect = new Rectangle(cx + 1, ry + 1, cellW - 2, rowH - 2);
+                var cellRect = new Rect(cx + 1, ry + 1, cellW - 2, rowH - 2);
                 cellLookup.TryGetValue($"{dir}|{codecKey}|{res}|{cb}", out var cell);
 
                 if (cell == null || cell.State == CellRunState.Pending || cell.State == CellRunState.Skipped)
                 {
-                    g.FillRectangle(pendBg, cellRect);
-                    g.DrawString("未测", statusFont, textMuted, cellRect, centerFmt);
+                    dc.DrawRectangle(pendBg, null, cellRect);
+                    DrawTextInRect(dc, "未测", YaHeiBold, 12, textMuted, cellRect, TextAlignment.Center);
                 }
                 else if (cell.State == CellRunState.Error)
                 {
-                    g.FillRectangle(errBg, cellRect);
-                    g.DrawRectangle(errBorderPen, cellRect);
-                    g.DrawString("异常", statusFont, errFg, cellRect, centerFmt);
+                    dc.DrawRectangle(errBg, errBorderPen, cellRect);
+                    DrawTextInRect(dc, "异常", YaHeiBold, 12, errFg, cellRect, TextAlignment.Center);
                 }
                 else if (cell.Supported)
                 {
-                    g.FillRectangle(supBg, cellRect);
+                    dc.DrawRectangle(supBg, null, cellRect);
                     if (cell.Fps is > 0)
                     {
-                        g.DrawString($"{cell.Fps:F1}", fpsFont, supFg,
-                            new RectangleF(cx + 1, ry + 5, cellW - 2, 20), centerFmt);
+                        DrawTextInRect(dc, $"{cell.Fps:F1}", ConsolasBold, 13.5, supFg,
+                            new Rect(cx + 1, ry + 5, cellW - 2, 20), TextAlignment.Center);
                         string sub = cell.PowerAvgW is > 0 ? $"FPS · {cell.PowerAvgW:F0}W" : "FPS";
-                        g.DrawString(sub, unitFont, supUnitFg,
-                            new RectangleF(cx + 1, ry + 24, cellW - 2, 15), centerFmt);
+                        DrawTextInRect(dc, sub, YaHeiRegular, 10.5, supUnitFg,
+                            new Rect(cx + 1, ry + 24, cellW - 2, 15), TextAlignment.Center);
                     }
                     else
                     {
-                        g.DrawString("支持", statusFont, supFg, cellRect, centerFmt);
+                        DrawTextInRect(dc, "支持", YaHeiBold, 12, supFg, cellRect, TextAlignment.Center);
                     }
                 }
                 else
                 {
-                    g.FillRectangle(unsupBg, cellRect);
-                    g.DrawString("不支持", statusFont, unsupFg, cellRect, centerFmt);
+                    dc.DrawRectangle(unsupBg, null, cellRect);
+                    DrawTextInRect(dc, "不支持", YaHeiBold, 12, unsupFg, cellRect, TextAlignment.Center);
                 }
-                g.DrawRectangle(gridPen, cx, ry, cellW, rowH);
+                dc.DrawRectangle(null, gridPen, new Rect(cx, ry, cellW, rowH));
             }
         }
 
@@ -458,71 +328,128 @@ public static class PngChartRenderer
         if (firstEncodeRow > 0)
         {
             int sepY = ty + groupHdrH + subHdrH + firstEncodeRow * rowH;
-            g.DrawLine(sepPen, tx, sepY, tx + tableW, sepY);
+            dc.DrawLine(sepPen, new Point(tx, sepY), new Point(tx + tableW, sepY));
         }
 
-        g.DrawRectangle(outerBorderPen, tx, ty, tableW, tableH);
+        dc.DrawRectangle(null, outerBorderPen, new Rect(tx, ty, tableW, tableH));
 
         // Footer legend
         int fy = ty + tableH + 12;
-        g.FillRectangle(supBg, tx, fy + 4, 12, 12);
-        g.DrawString("支持 (实测 FPS)", footerFont, textSecondary, new RectangleF(tx + 18, fy, 128, 22), leftMidFmt);
+        dc.DrawRectangle(supBg, null, new Rect(tx, fy + 4, 12, 12));
+        DrawTextInRect(dc, "支持 (实测 FPS)", YaHeiRegular, 11.5, textSecondary, new Rect(tx + 18, fy, 128, 22), TextAlignment.Left);
 
-        g.FillRectangle(unsupBg, tx + 150, fy + 4, 12, 12);
-        g.DrawString("不支持", footerFont, textSecondary, new RectangleF(tx + 168, fy, 60, 22), leftMidFmt);
+        dc.DrawRectangle(unsupBg, null, new Rect(tx + 150, fy + 4, 12, 12));
+        DrawTextInRect(dc, "不支持", YaHeiRegular, 11.5, textSecondary, new Rect(tx + 168, fy, 60, 22), TextAlignment.Left);
 
-        g.FillRectangle(errBg, tx + 234, fy + 4, 12, 12);
-        g.DrawRectangle(errBorderPen, tx + 234, fy + 4, 12, 12);
-        g.DrawString("异常 / 缺素材", footerFont, textSecondary, new RectangleF(tx + 252, fy, 110, 22), leftMidFmt);
+        dc.DrawRectangle(errBg, errBorderPen, new Rect(tx + 234, fy + 4, 12, 12));
+        DrawTextInRect(dc, "异常 / 缺素材", YaHeiRegular, 11.5, textSecondary, new Rect(tx + 252, fy, 110, 22), TextAlignment.Left);
 
         string rightFoot = string.IsNullOrWhiteSpace(report.CpuModel)
             ? "硬件保护协会 GPU 编解码全格式评测工具"
             : $"CPU: {report.CpuModel}  |  硬件保护协会 GPU 编解码全格式评测工具";
-        g.DrawString(rightFoot, footerFont, textMuted, new RectangleF(tx + 370, fy, tableW - 370, 22), rightMidFmt);
-
-        return bmp;
+        DrawTextInRect(dc, rightFoot, YaHeiRegular, 11.5, textMuted, new Rect(tx + 370, fy, Math.Max(100, tableW - 370), 22), TextAlignment.Right);
     }
 
-    public static List<(string KindLabel, string MetricLabel, string FilePath)> RenderSuiteCharts(
-        string outputDir,
-        string filePrefix,
-        BenchmarkSessionReport report)
+    private static void DrawDarkBarPanel(
+        DrawingContext dc,
+        Rect bounds,
+        string title,
+        string unit,
+        IReadOnlyList<BarItem> items,
+        Color barColor)
     {
-        var saved = new List<(string, string, string)>();
+        var cardBg = BrushOf(17, 24, 39);
+        var borderPen = PenOf(51, 65, 85, 1.2);
+        var gridPen = PenOf(30, 41, 59, 1.0);
+        var titleBrush = BrushOf(248, 250, 252);
+        var labelBrush = BrushOf(203, 213, 225);
+        var valBrush = BrushOf(241, 245, 249);
+        var barBrush = new SolidColorBrush(barColor);
+        barBrush.Freeze();
+        var barTrackBrush = BrushOf(26, 36, 56);
 
-        // 0. Full 2D Matrix Summary Image (matches the WPF application's matrix view)
-        string matrixFile = Path.Combine(outputDir, $"{filePrefix}-结果矩阵图.png");
-        if (SaveMatrixTableImage(matrixFile, report))
+        dc.DrawRectangle(cardBg, borderPen, bounds);
+
+        // Panel title with colored left accent pill
+        dc.DrawRectangle(barBrush, null, new Rect(bounds.X + 14, bounds.Y + 16, 4, 18));
+        DrawTextInRect(dc, title, YaHeiBold, 15, titleBrush, new Rect(bounds.X + 24, bounds.Y + 12, bounds.Width - 36, 26), TextAlignment.Left);
+
+        const int topPad = 48;
+        const int rowHeight = 26;
+        double leftLabelW = Math.Min(215, Math.Max(165, bounds.Width / 3.0));
+        const double rightValW = 92;
+        double chartLeft = bounds.X + leftLabelW;
+        double chartW = Math.Max(80, bounds.Width - leftLabelW - rightValW - 18);
+        double chartBottom = bounds.Y + topPad + items.Count * rowHeight;
+
+        for (int s = 0; s <= 4; s++)
         {
-            saved.Add(("全格式", "结果矩阵图", matrixFile));
+            double gx = Math.Round(chartLeft + chartW * (s / 4.0)) + 0.5;
+            dc.DrawLine(gridPen, new Point(gx, bounds.Y + topPad - 4), new Point(gx, chartBottom));
         }
 
-        var defs = new[]
+        double maxVal = Math.Max(1.0, items.Max(i => i.Value));
+        for (int i = 0; i < items.Count; i++)
         {
-            (CodecDirection.Decode, "解码", "FPS", "FPS", Color.FromArgb(37, 99, 235), (Func<BenchCellResult, double?>)(r => r.Fps)),
-            (CodecDirection.Encode, "编码", "FPS", "FPS", Color.FromArgb(16, 185, 129), (Func<BenchCellResult, double?>)(r => r.Fps)),
-            (CodecDirection.Decode, "解码", "功耗", "W", Color.FromArgb(245, 158, 11), (Func<BenchCellResult, double?>)(r => r.PowerAvgW)),
-            (CodecDirection.Encode, "编码", "功耗", "W", Color.FromArgb(239, 68, 68), (Func<BenchCellResult, double?>)(r => r.PowerAvgW))
+            var item = items[i];
+            double y = bounds.Y + topPad + i * rowHeight;
+            double barW = Math.Max(3, Math.Round((item.Value / maxVal) * chartW));
+
+            DrawTextInRect(dc, item.Label, YaHeiRegular, 12, labelBrush,
+                new Rect(bounds.X + 8, y, leftLabelW - 18, rowHeight), TextAlignment.Right);
+
+            dc.DrawRectangle(barTrackBrush, null, new Rect(chartLeft, y + 6, chartW, rowHeight - 12));
+            dc.DrawRectangle(barBrush, null, new Rect(chartLeft, y + 6, barW, rowHeight - 12));
+
+            string vTxt = unit == "W" ? $"{item.Value:F1} W" : $"{item.Value:F1} {unit}";
+            DrawTextInRect(dc, vTxt, ConsolasBold, 12, valBrush,
+                new Rect(chartLeft + barW + 8, y, rightValW, rowHeight), TextAlignment.Left);
+        }
+    }
+
+    private static void DrawTextInRect(
+        DrawingContext dc,
+        string text,
+        Typeface typeface,
+        double emSize,
+        Brush brush,
+        Rect rect,
+        TextAlignment alignment)
+    {
+        if (string.IsNullOrEmpty(text) || rect.Width <= 1 || rect.Height <= 1) return;
+
+        var ft = new FormattedText(
+            text,
+            CultureInfo.CurrentUICulture,
+            FlowDirection.LeftToRight,
+            typeface,
+            emSize,
+            brush,
+            1.0)
+        {
+            MaxTextWidth = rect.Width,
+            MaxLineCount = 1,
+            Trimming = TextTrimming.CharacterEllipsis,
+            TextAlignment = alignment
         };
 
-        foreach (var (dir, dirLabel, metric, unit, color, selector) in defs)
-        {
-            var items = report.Rows
-                .Where(r => r.Direction == dir && r.Supported && selector(r) is > 0)
-                .Select(r => new BarItem($"{r.CodecTitle} {r.ResolutionName} {r.BitLabel} {r.ChromaLabel}", selector(r)!.Value))
-                .ToList();
+        double y = rect.Y + Math.Max(0, (rect.Height - ft.Height) / 2.0);
+        dc.DrawText(ft, new Point(rect.X, y));
+    }
 
-            if (items.Count == 0) continue; // Skip empty charts (e.g. N/A power)
+    private static Color Rgb(byte r, byte g, byte b) => Color.FromRgb(r, g, b);
 
-            string safeMetric = metric == "FPS" ? "FPS" : "Power";
-            string safeDir = dir == CodecDirection.Decode ? "Decode" : "Encode";
-            string file = Path.Combine(outputDir, $"{filePrefix}-{safeDir}-{safeMetric}.png");
-            string title = $"{report.Target.ShortName} — {dirLabel} {metric} ({report.Options.EngineModeLabel})";
-            if (SaveHorizontalBarChart(file, title, unit, items, color))
-            {
-                saved.Add((dirLabel, metric, file));
-            }
-        }
-        return saved;
+    private static SolidColorBrush BrushOf(byte r, byte g, byte b)
+    {
+        var bsh = new SolidColorBrush(Color.FromRgb(r, g, b));
+        bsh.Freeze();
+        return bsh;
+    }
+
+    private static Pen PenOf(byte r, byte g, byte b, double thickness)
+    {
+        var pen = new Pen(BrushOf(r, g, b), thickness);
+        pen.Freeze();
+        return pen;
     }
 }

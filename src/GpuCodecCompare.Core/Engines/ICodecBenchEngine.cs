@@ -34,14 +34,3 @@ public interface ICodecBenchEngine
         CancellationToken ct,
         Func<IDisposable?>? beginSteadyPowerScope = null);
 }
-
-/// <summary>
-/// Extension interface for future vendor-specific direct SDK backends (NVENC/NVDEC, Intel oneVPL, AMD AMF).
-/// </summary>
-public interface INativeVendorBackend
-{
-    GpuVendor Vendor { get; }
-    string BackendName { get; }
-    bool IsAvailable(GpuTargetInfo target);
-    Task<bool> TryRunCellAsync(BenchCellResult cell, BenchOptions options, string? sourceFile, CancellationToken ct);
-}
