@@ -29,14 +29,15 @@ public static class PngChartRenderer
         int height = Math.Max(220, topPad + items.Count * rowHeight + bottomPad);
 
         using var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        bmp.SetResolution(96f, 96f);
         using var g = Graphics.FromImage(bmp);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         g.Clear(Color.FromArgb(255, 255, 255));
 
-        using var titleFont = new Font("Microsoft YaHei UI", 13f, FontStyle.Bold);
-        using var labelFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular);
-        using var valFont = new Font("Consolas", 9.5f, FontStyle.Bold);
+        using var titleFont = new Font("Microsoft YaHei UI", 17f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var labelFont = new Font("Microsoft YaHei UI", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        using var valFont = new Font("Consolas", 12.5f, FontStyle.Bold, GraphicsUnit.Pixel);
         using var titleBrush = new SolidBrush(Color.FromArgb(24, 34, 51));
         using var labelBrush = new SolidBrush(Color.FromArgb(55, 65, 81));
         using var gridPen = new Pen(Color.FromArgb(229, 231, 235), 1f);
@@ -126,16 +127,16 @@ public static class PngChartRenderer
         var encSum = SummaryCalculator.SummarizeDirection(report.Rows.Where(r => r.Direction == CodecDirection.Encode));
 
         int outerPad = 24;
-        int headerAreaH = 108;
-        int leftColW = 148;
-        int cellW = colSpecs.Count <= 12 ? 92 : 78;
-        int groupHdrH = 28;
+        int headerAreaH = 114;
+        int leftColW = 156;
+        int cellW = colSpecs.Count <= 12 ? 96 : 84;
+        int groupHdrH = 30;
         int subHdrH = 28;
-        int rowH = 44;
+        int rowH = 46;
         int footerH = 44;
 
         int tableW = leftColW + colSpecs.Count * cellW;
-        int width = Math.Max(1140, tableW + outerPad * 2);
+        int width = Math.Max(1180, tableW + outerPad * 2);
         // If table is narrower than min width, distribute extra space cleanly into cells
         if (tableW + outerPad * 2 < width && colSpecs.Count > 0)
         {
@@ -147,21 +148,23 @@ public static class PngChartRenderer
         int height = outerPad + headerAreaH + tableH + footerH + outerPad;
 
         using var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        bmp.SetResolution(96f, 96f);
         using var g = Graphics.FromImage(bmp);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         g.Clear(Color.FromArgb(11, 17, 32)); // #0B1120
 
-        using var titleFont = new Font("Microsoft YaHei UI", 15f, FontStyle.Bold);
-        using var subFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular);
-        using var summaryFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
-        using var grpHdrFont = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
-        using var subHdrFont = new Font("Consolas", 9f, FontStyle.Bold);
-        using var rowHdrFont = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
-        using var fpsFont = new Font("Consolas", 10.5f, FontStyle.Bold);
-        using var unitFont = new Font("Microsoft YaHei UI", 7.8f, FontStyle.Regular);
-        using var statusFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
-        using var footerFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular);
+        // Use GraphicsUnit.Pixel + 96 DPI bitmap so Windows HiDPI scaling (150%/200%) never inflates fonts
+        using var titleFont = new Font("Microsoft YaHei UI", 20f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var subFont = new Font("Microsoft YaHei UI", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        using var summaryFont = new Font("Microsoft YaHei UI", 12.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var grpHdrFont = new Font("Microsoft YaHei UI", 13.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var subHdrFont = new Font("Consolas", 11.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var rowHdrFont = new Font("Microsoft YaHei UI", 13f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var fpsFont = new Font("Consolas", 13.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var unitFont = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        using var statusFont = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var footerFont = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel);
 
         using var textPrimary = new SolidBrush(Color.FromArgb(248, 250, 252));
         using var textSecondary = new SolidBrush(Color.FromArgb(148, 163, 184));
@@ -188,15 +191,15 @@ public static class PngChartRenderer
         using var errBorderPen = new Pen(Color.FromArgb(217, 119, 6), 1.2f);
         using var outerBorderPen = new Pen(Color.FromArgb(51, 65, 85), 1.5f);
 
-        using var centerFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-        using var leftMidFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
-        using var rightMidFmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+        using var centerFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
+        using var leftMidFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
+        using var rightMidFmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
 
         // Header Block
         int hx = outerPad;
         int hy = outerPad;
         string titleText = $"{report.Target.FullName} — GPU 编解码全格式评测矩阵";
-        g.DrawString(titleText, titleFont, textPrimary, hx, hy);
+        g.DrawString(titleText, titleFont, textPrimary, new RectangleF(hx, hy, tableW, 28), leftMidFmt);
 
         string modeShort = report.Options.PipelineMode == BenchPipelineMode.GpuOnly ? "纯显卡性能 (显存零拷贝)" : "平台综合 (内存回传/喂帧)";
         string metaText = $"引擎: {report.Options.EngineModeLabel}   |   模式: {modeShort}   |   时间: {report.GeneratedAt:yyyy-MM-dd HH:mm:ss}";
@@ -204,8 +207,8 @@ public static class PngChartRenderer
 
         string decLine = $"解码汇总: {decSum.CompactText}";
         string encLine = $"编码汇总: {encSum.CompactText}";
-        g.DrawString(decLine, summaryFont, decAccent, hx, hy + 60);
-        g.DrawString(encLine, summaryFont, encAccent, hx, hy + 80);
+        g.DrawString(decLine, summaryFont, decAccent, new RectangleF(hx, hy + 60, tableW, 20), leftMidFmt);
+        g.DrawString(encLine, summaryFont, encAccent, new RectangleF(hx, hy + 82, tableW, 20), leftMidFmt);
 
         // Table origin
         int tx = outerPad;
@@ -307,19 +310,19 @@ public static class PngChartRenderer
         // Footer legend
         int fy = ty + tableH + 12;
         g.FillRectangle(supBg, tx, fy + 4, 12, 12);
-        g.DrawString("支持 (实测 FPS)", footerFont, textSecondary, tx + 18, fy + 2);
+        g.DrawString("支持 (实测 FPS)", footerFont, textSecondary, new RectangleF(tx + 18, fy, 128, 22), leftMidFmt);
 
-        g.FillRectangle(unsupBg, tx + 130, fy + 4, 12, 12);
-        g.DrawString("不支持", footerFont, textSecondary, tx + 148, fy + 2);
+        g.FillRectangle(unsupBg, tx + 150, fy + 4, 12, 12);
+        g.DrawString("不支持", footerFont, textSecondary, new RectangleF(tx + 168, fy, 60, 22), leftMidFmt);
 
-        g.FillRectangle(errBg, tx + 206, fy + 4, 12, 12);
-        g.DrawRectangle(errBorderPen, tx + 206, fy + 4, 12, 12);
-        g.DrawString("异常 / 缺素材", footerFont, textSecondary, tx + 224, fy + 2);
+        g.FillRectangle(errBg, tx + 234, fy + 4, 12, 12);
+        g.DrawRectangle(errBorderPen, tx + 234, fy + 4, 12, 12);
+        g.DrawString("异常 / 缺素材", footerFont, textSecondary, new RectangleF(tx + 252, fy, 110, 22), leftMidFmt);
 
         string rightFoot = string.IsNullOrWhiteSpace(report.CpuModel)
             ? "硬件保护协会 GPU 编解码全格式评测工具"
             : $"CPU: {report.CpuModel}  |  硬件保护协会 GPU 编解码全格式评测工具";
-        g.DrawString(rightFoot, footerFont, textMuted, new RectangleF(tx + 340, fy, tableW - 340, 22), rightMidFmt);
+        g.DrawString(rightFoot, footerFont, textMuted, new RectangleF(tx + 370, fy, tableW - 370, 22), rightMidFmt);
 
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         bmp.Save(outputPath, ImageFormat.Png);

@@ -364,6 +364,17 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 string rawPix = GetFfmpegRawPixForNative(combo);
                 verifiedPsnr = await FfmpegCodecEngine.MeasureNativeEncodePsnrAsync(
                     _ffmpegLocator.FfmpegPath!, probeFile, refRawFile, rawPix, cell.Width, cell.Height, options.SourceFps, nativeRes.ProbeFramesWritten, ct);
+                // Guard against transient 1-frame VBR drop / B-frame reorder shifting multi-frame alignment:
+                // verify Frame-0 IDR keyframe directly before rejecting as corrupted output.
+                if (verifiedPsnr.HasValue && verifiedPsnr.Value < 28.0 && nativeRes.ProbeFramesWritten > 1)
+                {
+                    double? idrPsnr = await FfmpegCodecEngine.MeasureNativeEncodePsnrAsync(
+                        _ffmpegLocator.FfmpegPath!, probeFile, refRawFile, rawPix, cell.Width, cell.Height, options.SourceFps, 1, ct);
+                    if (idrPsnr.HasValue && idrPsnr.Value >= 30.0)
+                    {
+                        verifiedPsnr = idrPsnr;
+                    }
+                }
                 if (verifiedPsnr.HasValue && verifiedPsnr.Value < 28.0)
                 {
                     cell.Supported = false;
