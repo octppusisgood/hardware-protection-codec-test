@@ -58,7 +58,7 @@ public static class HtmlReportWriter
         sb.AppendLine("<div class=\"cards\">");
         AppendCard(sb, "被测显卡", $"{report.Target.FullName}{(string.IsNullOrEmpty(report.Target.PciBadge) ? "" : $" ({report.Target.PciBadge})")}");
         AppendCard(sb, "测试引擎与版本", $"{report.Options.EngineModeLabel} · {report.EngineVersionInfo}");
-        AppendCard(sb, "测试模式与档位", $"{report.Options.PipelineModeLabel} · {report.Options.SpeedTierLabel}{(report.Options.UniformBitrate ? " · 同码率对齐" : "")}");
+        AppendCard(sb, "测试模式与档位", $"{report.Options.PipelineModeLabel} · {report.Options.SpeedTierLabel}{(report.Options.UniformBitrate ? " · 分辨率×色度×位深同码率对齐" : "")}");
         AppendCard(sb, "处理器与功耗基线", $"{report.CpuModel} · {(report.IdleWatts.HasValue ? $"待机 {report.IdleWatts:F1}W ({report.PowerSourceName})" : "功耗 N/A")}");
         AppendCard(sb, "解码综合摘要", decSum.CompactText);
         AppendCard(sb, "编码综合摘要", encSum.CompactText);

@@ -189,7 +189,7 @@
                     <StackPanel Orientation="Horizontal" Margin="0,0,0,8" IsEnabled="{Binding CanEditOptions}">
                         <RadioButton GroupName="PipeMode" Content="纯显卡性能 (显存零拷贝)" Style="{StaticResource SegmentPill}" IsChecked="{Binding IsGpuOnlyMode}"/>
                         <RadioButton GroupName="PipeMode" Content="平台综合 (内存回传/喂帧)" Style="{StaticResource SegmentPill}" IsChecked="{Binding IsPlatformMode}"/>
-                        <CheckBox Content="同码率对齐" Style="{StaticResource CheckPill}" IsChecked="{Binding UniformBitrate}"/>
+                        <CheckBox Content="同码率对齐" ToolTip="按 分辨率×色度×位深 公式对齐目标码率与 VBV/GOP (1080p=15M / 4K=50M / 8K=150M × 4:2:0=1.0 / 4:2:2=1.25 / 4:4:4=1.5 × 8b=1.0 / 10b=1.2)" Style="{StaticResource CheckPill}" IsChecked="{Binding UniformBitrate}"/>
                         <CheckBox Content="功耗采样" Style="{StaticResource CheckPill}" IsChecked="{Binding EnablePower}"/>
                     </StackPanel>
 

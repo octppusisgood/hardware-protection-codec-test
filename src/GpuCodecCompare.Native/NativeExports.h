@@ -92,6 +92,8 @@ struct NativeBenchResult {
     double  elapsedSec;
     double  fps;
     double  bitrateMbps;
+    int32_t psnrVerified;
+    double  psnrDb;
     char    toolName[128];
     char    note[512];
     char    errorMessage[512];

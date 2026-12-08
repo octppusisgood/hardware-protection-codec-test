@@ -76,19 +76,44 @@ public static class CodecCatalog
         _ => 99
     };
 
-    public static string GetTargetBitrateString(int w, int h)
+    public static double GetTargetBitrateMbps(int w, int h, string comboKey = "420-8")
     {
-        if (w > 3840 || h > 2160) return "120M";
-        if (w > 1920 || h > 1080) return "50M";
-        return "15M";
+        if (w <= 640 && h <= 384) return 6.0;
+        double baseMbps = (w > 3840 || h > 2160) ? 150.0
+                        : (w > 1920 || h > 1080) ? 50.0
+                        : 15.0;
+
+        string chromaKey = "420";
+        int bitDepth = 8;
+        if (!string.IsNullOrWhiteSpace(comboKey) && Combos.TryGetValue(comboKey, out var combo))
+        {
+            chromaKey = combo.ChromaKey;
+            bitDepth = combo.BitDepth;
+        }
+
+        double chromaMult = chromaKey switch
+        {
+            "422" => 1.25,
+            "444" => 1.50,
+            _ => 1.00
+        };
+        double bitDepthMult = bitDepth switch
+        {
+            >= 12 => 1.40,
+            >= 10 => 1.20,
+            _ => 1.00
+        };
+
+        return Math.Round(baseMbps * chromaMult * bitDepthMult, 2);
     }
 
-    public static int GetTargetBitrateBps(int w, int h)
-    {
-        if (w > 3840 || h > 2160) return 120_000_000;
-        if (w > 1920 || h > 1080) return 50_000_000;
-        return 15_000_000;
-    }
+    public static string FormatBitrateK(double mbps) => $"{Math.Max(500, (int)Math.Round(mbps * 1000.0))}k";
+
+    public static string GetTargetBitrateString(int w, int h, string comboKey = "420-8") =>
+        FormatBitrateK(GetTargetBitrateMbps(w, h, comboKey));
+
+    public static int GetTargetBitrateBps(int w, int h, string comboKey = "420-8") =>
+        (int)Math.Round(GetTargetBitrateMbps(w, h, comboKey) * 1_000_000.0);
 
     public static string GetGpuShortName(string? name)
     {

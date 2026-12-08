@@ -17,7 +17,7 @@ public static class CsvReportWriter
             [
                 report.Target.ShortName,
                 report.Options.EngineModeLabel,
-                report.Options.PipelineModeLabel,
+                report.Options.PipelineModeLabel + (report.Options.UniformBitrate ? " · 分辨率×色度×位深同码率对齐" : ""),
                 report.Options.SpeedTierLabel,
                 r.DirectionLabel,
                 r.CodecTitle,

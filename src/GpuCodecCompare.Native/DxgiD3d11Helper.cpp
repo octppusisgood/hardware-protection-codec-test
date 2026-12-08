@@ -624,3 +624,405 @@ void FillDynamicTestFrame(
         }
     }
 }
+
+namespace {
+
+class BitReader {
+public:
+    BitReader(const uint8_t* data, size_t size) : data_(data), bitLen_(size * 8) {}
+
+    bool Eof() const { return bitPos_ >= bitLen_; }
+
+    uint32_t ReadBit() {
+        if (bitPos_ >= bitLen_) return 0;
+        uint32_t b = (data_[bitPos_ >> 3] >> (7 - (bitPos_ & 7))) & 1u;
+        ++bitPos_;
+        return b;
+    }
+
+    uint32_t ReadBits(int n) {
+        uint32_t v = 0;
+        for (int i = 0; i < n; ++i) {
+            v = (v << 1) | ReadBit();
+        }
+        return v;
+    }
+
+    void SkipBits(int n) {
+        if (n <= 0) return;
+        bitPos_ = std::min(bitLen_, bitPos_ + (size_t)n);
+    }
+
+    uint32_t ReadUE() {
+        int zeros = 0;
+        while (!Eof() && ReadBit() == 0 && zeros < 31) ++zeros;
+        if (zeros == 0) return 0;
+        return ((1u << zeros) - 1u) + ReadBits(zeros);
+    }
+
+    uint32_t ReadAv1Uvlc() {
+        int zeros = 0;
+        while (!Eof() && ReadBit() == 0 && zeros < 32) ++zeros;
+        if (zeros >= 32) return 0xFFFFFFFFu;
+        return ReadBits(zeros) + ((1u << zeros) - 1u);
+    }
+
+private:
+    const uint8_t* data_;
+    size_t bitLen_;
+    size_t bitPos_ = 0;
+};
+
+std::vector<uint8_t> RemoveEmulationPrevention(const uint8_t* data, size_t len) {
+    std::vector<uint8_t> out;
+    out.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+        if (i + 2 < len && data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x03) {
+            out.push_back(0x00);
+            out.push_back(0x00);
+            i += 2; // skip 0x03
+        } else {
+            out.push_back(data[i]);
+        }
+    }
+    return out;
+}
+
+struct NalSlice {
+    const uint8_t* ptr;
+    size_t len;
+};
+
+std::vector<NalSlice> SplitAnnexBNals(const uint8_t* data, size_t size) {
+    std::vector<NalSlice> nals;
+    auto findStart = [&](size_t from, size_t& scLen) -> size_t {
+        for (size_t i = from; i + 2 < size; ++i) {
+            if (data[i] == 0 && data[i + 1] == 0) {
+                if (data[i + 2] == 1) { scLen = 3; return i; }
+                if (i + 3 < size && data[i + 2] == 0 && data[i + 3] == 1) { scLen = 4; return i; }
+            }
+        }
+        scLen = 0;
+        return size;
+    };
+
+    size_t scLen = 0;
+    size_t pos = findStart(0, scLen);
+    while (pos < size) {
+        size_t nalStart = pos + scLen;
+        size_t nextScLen = 0;
+        size_t nextPos = findStart(nalStart, nextScLen);
+        if (nextPos > nalStart) {
+            nals.push_back({ data + nalStart, nextPos - nalStart });
+        }
+        pos = nextPos;
+        scLen = nextScLen;
+    }
+    return nals;
+}
+
+int32_t MapChromaFormatIdc(uint32_t idc) {
+    switch (idc) {
+        case 1: return CHROMA_420;
+        case 2: return CHROMA_422;
+        case 3: return CHROMA_444;
+        default: return 0;
+    }
+}
+
+bool ParseH264Sps(const uint8_t* data, size_t size, int32_t& outChroma, int32_t& outBitDepth) {
+    for (const auto& nal : SplitAnnexBNals(data, size)) {
+        if (nal.len < 4) continue;
+        uint8_t nalType = nal.ptr[0] & 0x1Fu;
+        if (nalType != 7) continue;
+
+        auto rbsp = RemoveEmulationPrevention(nal.ptr + 1, nal.len - 1);
+        if (rbsp.size() < 3) continue;
+        BitReader br(rbsp.data(), rbsp.size());
+        uint32_t profileIdc = br.ReadBits(8);
+        br.SkipBits(16); // constraint flags + level_idc
+        (void)br.ReadUE(); // seq_parameter_set_id
+
+        uint32_t chromaIdc = 1;
+        uint32_t bitDepthLumaMinus8 = 0;
+        if (profileIdc == 100 || profileIdc == 110 || profileIdc == 122 || profileIdc == 244 ||
+            profileIdc == 44 || profileIdc == 83 || profileIdc == 86 || profileIdc == 118 ||
+            profileIdc == 128 || profileIdc == 138 || profileIdc == 139 || profileIdc == 134 || profileIdc == 135) {
+            chromaIdc = br.ReadUE();
+            if (chromaIdc == 3) {
+                (void)br.ReadBit(); // separate_colour_plane_flag
+            }
+            bitDepthLumaMinus8 = br.ReadUE();
+            (void)br.ReadUE(); // bit_depth_chroma_minus8
+        }
+        outChroma = MapChromaFormatIdc(chromaIdc);
+        outBitDepth = (int32_t)(8 + bitDepthLumaMinus8);
+        return outChroma != 0;
+    }
+    return false;
+}
+
+bool ParseHevcSps(const uint8_t* data, size_t size, int32_t& outChroma, int32_t& outBitDepth) {
+    for (const auto& nal : SplitAnnexBNals(data, size)) {
+        if (nal.len < 16) continue;
+        uint8_t nalType = (nal.ptr[0] >> 1) & 0x3Fu;
+        if (nalType != 33) continue;
+
+        auto rbsp = RemoveEmulationPrevention(nal.ptr + 2, nal.len - 2);
+        if (rbsp.size() < 14) continue;
+        BitReader br(rbsp.data(), rbsp.size());
+        br.SkipBits(4); // sps_video_parameter_set_id
+        uint32_t maxSubLayersMinus1 = br.ReadBits(3);
+        br.SkipBits(1); // sps_temporal_id_nesting_flag
+
+        // profile_tier_level(1, maxSubLayersMinus1)
+        br.SkipBits(8 + 32 + 48 + 8); // general profile + compat + constraints + level
+        uint8_t subProf[8]{}, subLvl[8]{};
+        for (uint32_t i = 0; i < maxSubLayersMinus1 && i < 8; ++i) {
+            subProf[i] = (uint8_t)br.ReadBit();
+            subLvl[i] = (uint8_t)br.ReadBit();
+        }
+        if (maxSubLayersMinus1 > 0) {
+            for (uint32_t i = maxSubLayersMinus1; i < 8; ++i) br.SkipBits(2);
+        }
+        for (uint32_t i = 0; i < maxSubLayersMinus1 && i < 8; ++i) {
+            if (subProf[i]) br.SkipBits(88);
+            if (subLvl[i]) br.SkipBits(8);
+        }
+
+        (void)br.ReadUE(); // sps_seq_parameter_set_id
+        uint32_t chromaIdc = br.ReadUE();
+        if (chromaIdc == 3) {
+            (void)br.ReadBit(); // separate_colour_plane_flag
+        }
+        (void)br.ReadUE(); // pic_width_in_luma_samples
+        (void)br.ReadUE(); // pic_height_in_luma_samples
+        if (br.ReadBit()) { // conformance_window_flag
+            (void)br.ReadUE(); (void)br.ReadUE(); (void)br.ReadUE(); (void)br.ReadUE();
+        }
+        uint32_t bitDepthLumaMinus8 = br.ReadUE();
+        (void)br.ReadUE(); // bit_depth_chroma_minus8
+        if (br.Eof()) continue;
+
+        outChroma = MapChromaFormatIdc(chromaIdc);
+        outBitDepth = (int32_t)(8 + bitDepthLumaMinus8);
+        return outChroma != 0;
+    }
+    return false;
+}
+
+bool ParseAv1SeqHeader(const uint8_t* data, size_t size, int32_t& outChroma, int32_t& outBitDepth) {
+    size_t pos = 0;
+    while (pos < size) {
+        uint8_t hdr = data[pos++];
+        if (hdr & 0x80u) break; // forbidden bit
+        uint8_t obuType = (hdr >> 3) & 0x0Fu;
+        bool hasExt = (hdr & 0x04u) != 0;
+        bool hasSize = (hdr & 0x02u) != 0;
+        if (hasExt) {
+            if (pos >= size) break;
+            ++pos;
+        }
+        size_t obuSize = 0;
+        if (hasSize) {
+            int shift = 0;
+            bool ok = false;
+            while (pos < size && shift < 56) {
+                uint8_t b = data[pos++];
+                obuSize |= (size_t)(b & 0x7Fu) << shift;
+                if ((b & 0x80u) == 0) { ok = true; break; }
+                shift += 7;
+            }
+            if (!ok || pos + obuSize > size) break;
+        } else {
+            obuSize = size - pos;
+        }
+
+        if (obuType == 1 && obuSize >= 4) { // OBU_SEQUENCE_HEADER
+            BitReader br(data + pos, obuSize);
+            uint32_t seqProfile = br.ReadBits(3);
+            (void)br.ReadBit(); // still_picture
+            uint32_t reducedHdr = br.ReadBit();
+            if (reducedHdr) {
+                br.SkipBits(5); // seq_level_idx[0]
+            } else {
+                uint32_t timingPresent = br.ReadBit();
+                uint32_t decModelPresent = 0;
+                uint32_t bufDelayLenMinus1 = 0;
+                if (timingPresent) {
+                    br.SkipBits(64); // num_units_in_display_tick + time_scale
+                    if (br.ReadBit()) (void)br.ReadAv1Uvlc(); // equal_picture_interval
+                    decModelPresent = br.ReadBit();
+                    if (decModelPresent) {
+                        bufDelayLenMinus1 = br.ReadBits(5);
+                        br.SkipBits(32 + 5 + 5);
+                    }
+                }
+                uint32_t initDelayPresent = br.ReadBit();
+                uint32_t opCntMinus1 = br.ReadBits(5);
+                for (uint32_t i = 0; i <= opCntMinus1; ++i) {
+                    br.SkipBits(12); // operating_point_idc
+                    uint32_t lvl = br.ReadBits(5);
+                    if (lvl > 7) br.SkipBits(1); // seq_tier
+                    if (decModelPresent && br.ReadBit()) {
+                        br.SkipBits((int)(2 * (bufDelayLenMinus1 + 1) + 1));
+                    }
+                    if (initDelayPresent && br.ReadBit()) {
+                        br.SkipBits(4);
+                    }
+                }
+            }
+
+            uint32_t fwBits = br.ReadBits(4) + 1;
+            uint32_t fhBits = br.ReadBits(4) + 1;
+            br.SkipBits((int)(fwBits + fhBits));
+            if (!reducedHdr) {
+                if (br.ReadBit()) br.SkipBits(7); // frame_id_numbers_present_flag
+            }
+            br.SkipBits(3); // sb128 + filter_intra + intra_edge_filter
+            if (!reducedHdr) {
+                br.SkipBits(4); // interintra + masked + warped + dual_filter
+                uint32_t orderHint = br.ReadBit();
+                if (orderHint) br.SkipBits(2); // jnt_comp + ref_frame_mvs
+                uint32_t chooseSc = br.ReadBit();
+                uint32_t forceSc = chooseSc ? 2u : br.ReadBit();
+                if (forceSc > 0) {
+                    if (!br.ReadBit()) br.SkipBits(1); // integer_mv
+                }
+                if (orderHint) br.SkipBits(3); // order_hint_bits_minus_1
+            }
+            br.SkipBits(3); // superres + cdef + restoration
+
+            // color_config()
+            uint32_t highBitdepth = br.ReadBit();
+            int32_t bitDepth = 8;
+            if (seqProfile == 2 && highBitdepth) {
+                uint32_t twelveBit = br.ReadBit();
+                bitDepth = twelveBit ? 12 : 10;
+            } else {
+                bitDepth = highBitdepth ? 10 : 8;
+            }
+            uint32_t mono = (seqProfile == 1) ? 0u : br.ReadBit();
+            uint32_t colorDescPresent = br.ReadBit();
+            uint32_t cp = 2, tc = 2, mc = 2;
+            if (colorDescPresent) {
+                cp = br.ReadBits(8);
+                tc = br.ReadBits(8);
+                mc = br.ReadBits(8);
+            }
+            if (br.Eof()) return false;
+
+            int32_t chroma = CHROMA_420;
+            if (mono) {
+                chroma = 0;
+            } else if (cp == 1 && tc == 13 && mc == 0) {
+                chroma = CHROMA_444;
+            } else {
+                (void)br.ReadBit(); // color_range
+                if (seqProfile == 0) {
+                    chroma = CHROMA_420;
+                } else if (seqProfile == 1) {
+                    chroma = CHROMA_444;
+                } else {
+                    uint32_t subX = 1, subY = 0;
+                    if (bitDepth == 12) {
+                        subX = br.ReadBit();
+                        subY = subX ? br.ReadBit() : 0u;
+                    }
+                    if (subX == 1 && subY == 1) chroma = CHROMA_420;
+                    else if (subX == 1 && subY == 0) chroma = CHROMA_422;
+                    else if (subX == 0 && subY == 0) chroma = CHROMA_444;
+                    else chroma = 0;
+                }
+            }
+            if (chroma != 0) {
+                outChroma = chroma;
+                outBitDepth = bitDepth;
+                return true;
+            }
+        }
+        pos += obuSize;
+    }
+    return false;
+}
+
+bool ParseVp9UncompressedHeader(const uint8_t* data, size_t size, int32_t& outChroma, int32_t& outBitDepth) {
+    if (!data || size < 6) return false;
+    BitReader br(data, size);
+    uint32_t frameMarker = br.ReadBits(2);
+    if (frameMarker != 2) return false;
+    uint32_t profLow = br.ReadBit();
+    uint32_t profHigh = br.ReadBit();
+    uint32_t profile = profLow | (profHigh << 1);
+    if (profile == 3) (void)br.ReadBit(); // reserved_zero
+    if (br.ReadBit() != 0) return false; // show_existing_frame
+    uint32_t frameType = br.ReadBit(); // 0 = KEY_FRAME
+    if (frameType != 0) return false;
+    (void)br.ReadBit(); // show_frame
+    (void)br.ReadBit(); // error_resilient_mode
+
+    uint32_t s0 = br.ReadBits(8), s1 = br.ReadBits(8), s2 = br.ReadBits(8);
+    if (s0 != 0x49 || s1 != 0x83 || s2 != 0x42) return false;
+
+    int32_t bitDepth = 8;
+    if (profile >= 2) {
+        bitDepth = br.ReadBit() ? 12 : 10;
+    }
+    uint32_t colorSpace = br.ReadBits(3);
+    int32_t chroma = CHROMA_420;
+    if (colorSpace != 7) { // not CS_RGB
+        (void)br.ReadBit(); // color_range
+        if (profile == 1 || profile == 3) {
+            uint32_t subX = br.ReadBit();
+            uint32_t subY = br.ReadBit();
+            (void)br.ReadBit(); // reserved_zero
+            if (subX == 0 && subY == 0) chroma = CHROMA_444;
+            else if (subX == 1 && subY == 0) chroma = CHROMA_422;
+            else if (subX == 1 && subY == 1) chroma = CHROMA_420;
+            else return false;
+        } else {
+            chroma = CHROMA_420;
+        }
+    } else {
+        chroma = CHROMA_444;
+    }
+    if (br.Eof()) return false;
+    outChroma = chroma;
+    outBitDepth = bitDepth;
+    return true;
+}
+
+} // namespace
+
+bool VerifyEncodedBitstreamFormat(
+    int32_t codecId,
+    const uint8_t* data,
+    size_t size,
+    int32_t expectedChroma,
+    int32_t expectedBitDepth,
+    bool& outParsed,
+    int32_t& outActualChroma,
+    int32_t& outActualBitDepth)
+{
+    outParsed = false;
+    outActualChroma = 0;
+    outActualBitDepth = 0;
+    if (!data || size < 4) return true;
+
+    bool parsed = false;
+    if (codecId == CODEC_H264) {
+        parsed = ParseH264Sps(data, size, outActualChroma, outActualBitDepth);
+    } else if (codecId == CODEC_HEVC) {
+        parsed = ParseHevcSps(data, size, outActualChroma, outActualBitDepth);
+    } else if (codecId == CODEC_VP9) {
+        parsed = ParseVp9UncompressedHeader(data, size, outActualChroma, outActualBitDepth);
+    } else if (codecId == CODEC_AV1) {
+        parsed = ParseAv1SeqHeader(data, size, outActualChroma, outActualBitDepth);
+    } else {
+        return true;
+    }
+
+    if (!parsed) return true;
+    outParsed = true;
+    return outActualChroma == expectedChroma && outActualBitDepth == expectedBitDepth;
+}

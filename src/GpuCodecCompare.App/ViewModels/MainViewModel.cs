@@ -123,7 +123,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private GpuTargetInfo? _selectedGpu;
     private bool _isNativeEngine;
     private bool _isPlatformMode;
-    private bool _uniformBitrate;
+    private bool _uniformBitrate = true;
     private bool _enablePower = true;
     private bool _includeDecode = true;
     private bool _includeEncode = true;

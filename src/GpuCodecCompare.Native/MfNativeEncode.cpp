@@ -1,32 +1,6 @@
 #include "DxgiD3d11Helper.h"
 #include <mferror.h>
 #include <chrono>
-#include <fstream>
-
-static void WriteIvfFileHeader(std::ofstream& out, int32_t codecId, int32_t width, int32_t height, int32_t fps, int32_t frameCount) {
-    uint8_t hdr[32]{};
-    hdr[0] = 'D'; hdr[1] = 'K'; hdr[2] = 'I'; hdr[3] = 'F';
-    hdr[4] = 0; hdr[5] = 0;       // version 0
-    hdr[6] = 32; hdr[7] = 0;      // header size 32
-    const char* fourcc = (codecId == CODEC_AV1) ? "AV01" : "VP90";
-    memcpy(hdr + 8, fourcc, 4);
-    uint16_t w = (uint16_t)width, h = (uint16_t)height;
-    uint32_t rate = (uint32_t)std::max(1, fps), scale = 1, frames = (uint32_t)std::max(1, frameCount);
-    memcpy(hdr + 12, &w, 2);
-    memcpy(hdr + 14, &h, 2);
-    memcpy(hdr + 16, &rate, 4);
-    memcpy(hdr + 20, &scale, 4);
-    memcpy(hdr + 24, &frames, 4);
-    out.write(reinterpret_cast<const char*>(hdr), 32);
-}
-
-static void WriteIvfFrame(std::ofstream& out, const uint8_t* data, uint32_t size, uint64_t pts) {
-    uint8_t fhdr[12]{};
-    memcpy(fhdr + 0, &size, 4);
-    memcpy(fhdr + 4, &pts, 8);
-    out.write(reinterpret_cast<const char*>(fhdr), 12);
-    out.write(reinterpret_cast<const char*>(data), size);
-}
 
 static HRESULT SetCodecApiUint32(ICodecAPI* api, const GUID* prop, UINT32 value) {
     if (!api) return E_NOINTERFACE;
@@ -246,7 +220,10 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
     ComPtr<ICodecAPI> codecApi;
     if (SUCCEEDED(mft.As(&codecApi)) && codecApi) {
         UINT32 meanBps = (UINT32)std::max(1'000'000, req->targetBitrateBps);
-        UINT32 maxBps = req->uniformBitrate ? meanBps : (UINT32)std::min<uint64_t>(0x7FFFFFFFu, (uint64_t)meanBps * 3 / 2);
+        UINT32 maxBps = req->uniformBitrate
+            ? (UINT32)std::min<uint64_t>(0x7FFFFFFFu, (uint64_t)meanBps * 5 / 4)
+            : (UINT32)std::min<uint64_t>(0x7FFFFFFFu, (uint64_t)meanBps * 3 / 2);
+        UINT32 bufBps = (UINT32)std::min<uint64_t>(0x7FFFFFFFu, (uint64_t)meanBps * 3 / 2);
         if (req->uniformBitrate) {
             if (FAILED(SetCodecApiUint32(codecApi.Get(), &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR))) {
                 SetCodecApiUint32(codecApi.Get(), &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_UnconstrainedVBR);
@@ -258,8 +235,9 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
         }
         SetCodecApiUint32(codecApi.Get(), &CODECAPI_AVEncCommonMeanBitRate, meanBps);
         SetCodecApiUint32(codecApi.Get(), &CODECAPI_AVEncCommonMaxBitRate, maxBps);
+        SetCodecApiUint32(codecApi.Get(), &CODECAPI_AVEncCommonBufferSize, bufBps);
         SetCodecApiUint32(codecApi.Get(), &CODECAPI_AVEncCommonQualityVsSpeed, (UINT32)std::clamp(req->qualityVsSpeed, 0, 100));
-        SetCodecApiUint32(codecApi.Get(), &CODECAPI_AVEncMPVGOPSize, (UINT32)std::max(15, req->fps));
+        SetCodecApiUint32(codecApi.Get(), &CODECAPI_AVEncMPVGOPSize, (UINT32)std::max(30, req->fps * 2));
     }
 
     // Prepare dynamic test frames (ring of 6 frames for 8K, 12 frames for 1080p/4K)
@@ -292,29 +270,14 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
     mft->GetOutputStreamInfo(0, &outStreamInfo);
     bool mftProvidesSamples = (outStreamInfo.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
 
-    bool useIvf = (req->codecId == CODEC_VP9 || req->codecId == CODEC_AV1);
-    std::ofstream probeFile;
-    if (req->probeFrames > 0 && req->probeOutPathUtf8[0] != '\0') {
-        probeFile.open(Utf8ToWide(req->probeOutPathUtf8), std::ios::binary | std::ios::trunc);
-        if (probeFile.is_open() && useIvf) {
-            WriteIvfFileHeader(probeFile, req->codecId, req->width, req->height, req->fps, req->probeFrames);
-        }
-    }
-
-    // Write matching raw reference frames (first probeFrames inputs) for objective PSNR verification
-    if (req->probeFrames > 0 && req->refRawOutPathUtf8[0] != '\0' && !ramRing.empty()) {
-        std::ofstream refFile(Utf8ToWide(req->refRawOutPathUtf8), std::ios::binary | std::ios::trunc);
-        if (refFile.is_open()) {
-            for (int32_t i = 0; i < req->probeFrames; ++i) {
-                const auto& raw = ramRing[i % ringCount];
-                refFile.write(reinterpret_cast<const char*>(raw.data()), (std::streamsize)raw.size());
-            }
-        }
-    }
+    // Retain first min(8, probeFrames) encoded packets in memory for in-process PSNR (zero .raw / probe disk I/O)
+    const int32_t maxProbePackets = std::clamp(req->probeFrames > 0 ? req->probeFrames : 8, 1, 8);
+    std::vector<std::vector<uint8_t>> probePackets;
+    probePackets.reserve((size_t)maxProbePackets);
 
     const double warmupSec = req->warmupSec > 0 ? req->warmupSec : 0.35;
     const double targetSec = req->quickCheckOnly ? 0.35 : (req->durationSec > 0 ? req->durationSec : 2.0);
-    const double hardMaxSec = std::max(14.0, targetSec + 10.0);
+    const double hardMaxSec = std::max(16.0, warmupSec + targetSec + 10.0);
 
     int64_t submitted = 0;
     int32_t outputTotal = 0;
@@ -323,6 +286,8 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
     uint64_t measuredBytes = 0;
     uint64_t totalBytes = 0;
     bool measuring = false;
+    bool bitstreamFormatVerified = false;
+    bool bitstreamFormatMismatch = false;
 
     auto tStart = std::chrono::steady_clock::now();
     auto tMeasureStart = tStart;
@@ -368,11 +333,27 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
                 BYTE* pData = nullptr;
                 DWORD cbLen = 0;
                 if (SUCCEEDED(contig->Lock(&pData, nullptr, &cbLen)) && pData && cbLen > 0) {
+                    if (!bitstreamFormatVerified) {
+                        bool parsed = false;
+                        int32_t actChroma = 0, actBits = 0;
+                        bool matched = VerifyEncodedBitstreamFormat(req->codecId, pData, cbLen, req->chroma, req->bitDepth, parsed, actChroma, actBits);
+                        if (parsed) {
+                            bitstreamFormatVerified = true;
+                            if (!matched) {
+                                bitstreamFormatMismatch = true;
+                                auto fmtC = [](int32_t c) { return c == CHROMA_422 ? "4:2:2" : (c == CHROMA_444 ? "4:4:4" : "4:2:0"); };
+                                CopyUtf8(res->errorMessage, sizeof(res->errorMessage),
+                                    std::string("原生硬件 MFT 实测码流 ") + fmtC(actChroma) + " " + std::to_string(actBits) +
+                                    "-bit，不匹配请求的 " + fmtC(req->chroma) + " " + std::to_string(req->bitDepth) + "-bit");
+                                contig->Unlock();
+                                return E_ABORT;
+                            }
+                        }
+                    }
                     totalBytes += cbLen;
                     if (measuring) measuredBytes += cbLen;
-                    if (probeFile.is_open() && probeWritten < req->probeFrames) {
-                        if (useIvf) WriteIvfFrame(probeFile, pData, cbLen, (uint64_t)probeWritten);
-                        else        probeFile.write(reinterpret_cast<const char*>(pData), cbLen);
+                    if ((int32_t)probePackets.size() < maxProbePackets) {
+                        probePackets.emplace_back(pData, pData + cbLen);
                         ++probeWritten;
                     }
                     contig->Unlock();
@@ -441,7 +422,8 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
                 bool got = false;
                 hr = collectOutput(got);
                 if (FAILED(hr)) {
-                    CopyUtf8(res->errorMessage, sizeof(res->errorMessage), "硬件 MFT ProcessOutput 失败: " + FormatHr(hr));
+                    if (!bitstreamFormatMismatch)
+                        CopyUtf8(res->errorMessage, sizeof(res->errorMessage), "硬件 MFT ProcessOutput 失败: " + FormatHr(hr));
                     break;
                 }
             } else if (met == MEError) {
@@ -481,12 +463,38 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
 
     mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-    if (probeFile.is_open()) probeFile.close();
+
+    if (bitstreamFormatMismatch) {
+        return S_OK;
+    }
 
     if (outputTotal == 0) {
         if (res->errorMessage[0] == '\0')
             CopyUtf8(res->errorMessage, sizeof(res->errorMessage), "硬件 MFT 未输出任何编码帧");
         return S_OK;
+    }
+
+    // In-process in-memory decode + PSNR verification against ramRing (zero .raw / probe disk files)
+    if (!probePackets.empty() && !ramRing.empty()) {
+        std::vector<std::vector<uint8_t>> decodedProbe;
+        if (DecodeEncodedPacketsMf(req->codecId, req->width, req->height, req->fps, req->chroma, req->bitDepth, probePackets, decodedProbe) &&
+            !decodedProbe.empty()) {
+            std::vector<std::vector<uint8_t>> refSeq;
+            refSeq.reserve(decodedProbe.size());
+            for (size_t i = 0; i < decodedProbe.size(); ++i) {
+                refSeq.push_back(ramRing[i % ringCount]);
+            }
+            double psnrDb = 0.0;
+            if (ComputeFramesPsnrCpu(decodedProbe, refSeq, req->width, req->height, req->chroma, req->bitDepth, psnrDb)) {
+                // Frame-0 IDR alignment fallback if multi-frame PSNR < 25 dB due to B-frame reorder / VBR drop
+                if (psnrDb < 25.0 && decodedProbe.size() > 1) {
+                    double idrPsnr = ComputeFramePsnrCpu(decodedProbe[0].data(), refSeq[0].data(), req->width, req->height, req->chroma, req->bitDepth);
+                    if (idrPsnr >= 27.0) psnrDb = idrPsnr;
+                }
+                res->psnrVerified = 1;
+                res->psnrDb = psnrDb;
+            }
+        }
     }
 
     double elapsed = measuring

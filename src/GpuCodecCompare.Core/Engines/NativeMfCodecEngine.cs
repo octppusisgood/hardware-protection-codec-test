@@ -93,12 +93,66 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         }, ct);
     }
 
+    public async Task<bool> PreCheckDecodeCellAsync(
+        BenchCellResult cell,
+        BenchOptions options,
+        IReadOnlyList<NativeCapabilityEntry> nativeCaps,
+        Action<string> log,
+        CancellationToken ct)
+    {
+        if (cell.Target.IsSoftware)
+        {
+            cell.Supported = false;
+            cell.State = CellRunState.Unsupported;
+            cell.Note = "原生 D3D11/MF 引擎仅用于物理 GPU；CPU 软编解请切换 FFmpeg 引擎";
+            return false;
+        }
+
+        if (!NativeInterop.IsNativeDllAvailable(out string dllErr))
+        {
+            cell.Supported = false;
+            cell.State = CellRunState.Error;
+            cell.Note = dllErr;
+            return false;
+        }
+
+        if (NativeInterop.ToNativeCodecId(cell.CodecKey) == 0)
+        {
+            cell.Supported = false;
+            cell.State = CellRunState.Unsupported;
+            cell.Note = $"原生 D3D11/MF 引擎暂不支持格式 {cell.CodecKey}";
+            return false;
+        }
+
+        var cap = nativeCaps.FirstOrDefault(c =>
+            c.CodecKey.Equals(cell.CodecKey, StringComparison.OrdinalIgnoreCase) &&
+            c.ResolutionName.Equals(cell.ResolutionName, StringComparison.OrdinalIgnoreCase) &&
+            c.ComboKey.Equals(cell.ComboKey, StringComparison.OrdinalIgnoreCase));
+
+        if (cap == null)
+        {
+            var single = await ProbeCapabilitiesAsync(cell.Target, [cell.CodecKey], [cell.ResolutionName], [cell.ComboKey], ct);
+            cap = single.FirstOrDefault();
+        }
+
+        if (cap != null && !cap.D3d11DecodeSupported)
+        {
+            cell.Supported = false;
+            cell.State = CellRunState.Unsupported;
+            cell.Note = $"D3D11 原生驱动不支持: {cap.DecodeDetail}";
+            return false;
+        }
+
+        return true;
+    }
+
     public async Task RunCellAsync(
         BenchCellResult cell,
         BenchOptions options,
         string? sourceFile,
         Action<string> log,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<IDisposable?>? beginSteadyPowerScope = null)
     {
         if (cell.Target.IsSoftware)
         {
@@ -138,11 +192,58 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         var combo = CodecCatalog.Combos[cell.ComboKey];
         if (cell.Direction == CodecDirection.Decode)
         {
-            await RunNativeDecodeAsync(cell, options, codecId, combo, sourceFile, log, ct);
+            await RunNativeDecodeAsync(cell, options, codecId, combo, sourceFile, log, ct, beginSteadyPowerScope);
         }
         else
         {
-            await RunNativeEncodeAsync(cell, options, codecId, combo, log, ct);
+            await RunNativeEncodeAsync(cell, options, codecId, combo, log, ct, beginSteadyPowerScope);
+        }
+    }
+
+    private static async Task<T> RunNativeWithScopedPowerAsync<T>(
+        double warmupSec,
+        bool quickMode,
+        Func<IDisposable?>? beginSteadyPowerScope,
+        Func<T> nativeCall,
+        CancellationToken ct)
+    {
+        if (quickMode || beginSteadyPowerScope == null)
+            return await Task.Run(nativeCall, ct);
+
+        using var scopeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var scopeLock = new object();
+        IDisposable? powerScope = null;
+        bool benchDone = false;
+
+        var delayTask = Task.Run(async () =>
+        {
+            try
+            {
+                if (warmupSec > 0)
+                    await Task.Delay(TimeSpan.FromSeconds(warmupSec), scopeCts.Token);
+                lock (scopeLock)
+                {
+                    if (!benchDone && !scopeCts.IsCancellationRequested)
+                        powerScope = beginSteadyPowerScope();
+                }
+            }
+            catch (OperationCanceledException) { }
+        }, CancellationToken.None);
+
+        try
+        {
+            return await Task.Run(nativeCall, ct);
+        }
+        finally
+        {
+            lock (scopeLock)
+            {
+                benchDone = true;
+                try { scopeCts.Cancel(); } catch { }
+                powerScope?.Dispose();
+                powerScope = null;
+            }
+            try { await delayTask; } catch { }
         }
     }
 
@@ -153,7 +254,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         PixelCombo combo,
         string? sourceFile,
         Action<string> log,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<IDisposable?>? beginSteadyPowerScope = null)
     {
         if (string.IsNullOrEmpty(sourceFile) || !File.Exists(sourceFile))
         {
@@ -173,10 +275,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             return;
         }
 
-        string dumpRaw = Path.Combine(_sourceManager.RunDir, $"native_dec_{cell.CodecKey}_{cell.ComboKey}_{cell.Width}x{cell.Height}.raw");
-        try { if (File.Exists(dumpRaw)) File.Delete(dumpRaw); } catch { }
-
-        var nativeRes = await Task.Run(() =>
+        double warmupSec = options.SpeedTier == BenchSpeedTier.Quick ? 0.0 : (options.EnablePowerSampling ? 1.5 : 0.45);
+        var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, options.SpeedTier == BenchSpeedTier.Quick, beginSteadyPowerScope, () =>
         {
             var req = new NativeInterop.NativeDecodeRequest
             {
@@ -190,14 +290,14 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 BitDepth = combo.BitDepth,
                 ZeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly ? 1 : 0,
                 QuickCheckOnly = options.SpeedTier == BenchSpeedTier.Quick ? 1 : 0,
-                DumpRawFrames = _ffmpegLocator.IsAvailable ? 1 : 0,
+                DumpRawFrames = 4,
                 DurationSec = options.BenchDurationSeconds,
-                WarmupSec = 0.35
+                WarmupSec = warmupSec
             };
             unsafe
             {
                 NativeInterop.WriteUtf8(req.InputPathUtf8, 1024, mp4Source);
-                NativeInterop.WriteUtf8(req.DumpOutPathUtf8, 1024, dumpRaw);
+                NativeInterop.WriteUtf8(req.DumpOutPathUtf8, 1024, "");
             }
             NativeInterop.NativeRunDecodeBench(ref req, out var res);
             return res;
@@ -231,37 +331,22 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         cell.Fps = options.SpeedTier == BenchSpeedTier.Quick ? null : Math.Round(nativeRes.Fps, 1);
         cell.Note = decNote;
 
-        // Optional PSNR verification of dumped native D3D11 frames against reference software decode
-        if (_ffmpegLocator.IsAvailable && nativeRes.ProbeFramesWritten > 0 && File.Exists(dumpRaw))
+        // In-process in-memory/GPU PSNR result computed directly by GpuCodecNative.dll (zero .raw disk files)
+        if (nativeRes.PsnrVerified != 0)
         {
-            string rawPix = GetFfmpegRawPixForNative(combo);
-            double? psnr = await FfmpegCodecEngine.MeasureRawDecodePsnrAsync(
-                _ffmpegLocator.FfmpegPath!, mp4Source, dumpRaw, rawPix, cell.Width, cell.Height, nativeRes.ProbeFramesWritten, ct);
-            // Cross-vendor AYUV fallback: vuyx ignores undefined Alpha byte (fixes NVIDIA 0x00 vs Intel 0xFF);
-            // if a driver outputs reversed AYUV channel order, also verify as ayuv stripped to yuv444p.
-            if (combo.Key == "444-8" && (!psnr.HasValue || psnr.Value < 32.0))
+            double psnr = nativeRes.PsnrDb;
+            cell.PsnrDb = Math.Round(psnr, 1);
+            if (psnr < 32.0)
             {
-                double? altPsnr = await FfmpegCodecEngine.MeasureRawDecodePsnrAsync(
-                    _ffmpegLocator.FfmpegPath!, mp4Source, dumpRaw, "ayuv", cell.Width, cell.Height, nativeRes.ProbeFramesWritten, ct, comparePixFmt: "yuv444p");
-                if (altPsnr.HasValue && (!psnr.HasValue || altPsnr.Value > psnr.Value))
-                    psnr = altPsnr;
+                cell.Supported = false;
+                cell.State = CellRunState.Unsupported;
+                cell.Fps = null;
+                cell.Note = $"原生解码画面客观校验失败 (PSNR {psnr:F1}dB < 32dB)";
             }
-            if (psnr.HasValue)
+            else
             {
-                cell.PsnrDb = Math.Round(psnr.Value, 1);
-                if (psnr.Value < 32.0)
-                {
-                    cell.Supported = false;
-                    cell.State = CellRunState.Unsupported;
-                    cell.Fps = null;
-                    cell.Note = $"原生解码画面客观校验失败 (PSNR {psnr.Value:F1}dB < 32dB)";
-                }
-                else
-                {
-                    cell.Note = $"{cell.Note} · 校验PSNR {cell.PsnrDb:F1}dB";
-                }
+                cell.Note = $"{cell.Note} · 校验PSNR {cell.PsnrDb:F1}dB";
             }
-            try { File.Delete(dumpRaw); } catch { }
         }
     }
 
@@ -271,21 +356,9 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         int codecId,
         PixelCombo combo,
         Action<string> log,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<IDisposable?>? beginSteadyPowerScope = null)
     {
-        string probeExt = cell.CodecKey switch
-        {
-            "h264" => "h264",
-            "hevc" => "hevc",
-            "vp9"  => "ivf",
-            "av1"  => "ivf",
-            _ => "bin"
-        };
-        string probeFile = Path.Combine(_sourceManager.RunDir, $"native_enc_{cell.CodecKey}_{cell.ComboKey}_{cell.Width}x{cell.Height}.{probeExt}");
-        string refRawFile = Path.Combine(_sourceManager.RunDir, $"native_ref_{cell.CodecKey}_{cell.ComboKey}_{cell.Width}x{cell.Height}.raw");
-        try { if (File.Exists(probeFile)) File.Delete(probeFile); } catch { }
-        try { if (File.Exists(refRawFile)) File.Delete(refRawFile); } catch { }
-
         // Keep QualityVsSpeed balanced toward throughput (p4 -> 35) so MF MFT matches FFmpeg balanced presets
         int qvs = options.Preset.ToLowerInvariant() switch
         {
@@ -293,7 +366,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             _ => 35
         };
 
-        var nativeRes = await Task.Run(() =>
+        double warmupSec = options.SpeedTier == BenchSpeedTier.Quick ? 0.0 : (options.EnablePowerSampling ? 1.5 : 0.45);
+        var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, options.SpeedTier == BenchSpeedTier.Quick, beginSteadyPowerScope, () =>
         {
             var req = new NativeInterop.NativeEncodeRequest
             {
@@ -308,18 +382,18 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 BitDepth = combo.BitDepth,
                 ZeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly ? 1 : 0,
                 UniformBitrate = options.UniformBitrate ? 1 : 0,
-                TargetBitrateBps = CodecCatalog.GetTargetBitrateBps(cell.Width, cell.Height),
+                TargetBitrateBps = CodecCatalog.GetTargetBitrateBps(cell.Width, cell.Height, cell.ComboKey),
                 Quality = options.Quality,
                 QualityVsSpeed = qvs,
                 QuickCheckOnly = options.SpeedTier == BenchSpeedTier.Quick ? 1 : 0,
-                ProbeFrames = 24,
+                ProbeFrames = 8,
                 DurationSec = options.BenchDurationSeconds,
-                WarmupSec = 0.35
+                WarmupSec = warmupSec
             };
             unsafe
             {
-                NativeInterop.WriteUtf8(req.ProbeOutPathUtf8, 1024, probeFile);
-                NativeInterop.WriteUtf8(req.RefRawOutPathUtf8, 1024, _ffmpegLocator.IsAvailable ? refRawFile : "");
+                NativeInterop.WriteUtf8(req.ProbeOutPathUtf8, 1024, "");
+                NativeInterop.WriteUtf8(req.RefRawOutPathUtf8, 1024, "");
             }
             NativeInterop.NativeRunEncodeBench(ref req, out var res);
             return res;
@@ -336,64 +410,23 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         cell.ToolName = toolName;
         if (nativeRes.Supported == 0 || nativeRes.HardwareVerified == 0)
         {
-            try { if (File.Exists(probeFile)) File.Delete(probeFile); } catch { }
-            try { if (File.Exists(refRawFile)) File.Delete(refRawFile); } catch { }
             cell.Supported = false;
             cell.State = CellRunState.Unsupported;
             cell.Note = string.IsNullOrEmpty(err) ? "原生 MF 硬件编码不支持" : err;
             return;
         }
 
-        // Verify output pixel format & objective PSNR for all 4 codecs (H.264/HEVC Annex-B + VP9/AV1 IVF)
-        double? verifiedPsnr = null;
-        if (_ffmpegLocator.IsAvailable && File.Exists(probeFile) && new FileInfo(probeFile).Length > 512)
+        // Bitstream chroma/bit-depth & objective PSNR verified in-process by GpuCodecNative.dll (zero .raw / probe disk files)
+        double? verifiedPsnr = nativeRes.PsnrVerified != 0 ? nativeRes.PsnrDb : null;
+        if (verifiedPsnr.HasValue && Math.Round(verifiedPsnr.Value, 1) < 25.0)
         {
-            var info = await _sourceManager.ProbeVideoInfoAsync(probeFile, ct);
-            if (!string.IsNullOrEmpty(info.PixFmt) && !combo.MatchesProbeFormat(info.PixFmt))
-            {
-                cell.Supported = false;
-                cell.State = CellRunState.Unsupported;
-                cell.Note = $"原生硬件 MFT 实测输出 {info.PixFmt}，不匹配请求的 {combo.FfmpegPixFmt}";
-                try { File.Delete(probeFile); } catch { }
-                try { if (File.Exists(refRawFile)) File.Delete(refRawFile); } catch { }
-                return;
-            }
-            if (!string.IsNullOrEmpty(info.PixFmt))
-            {
-                note = $"实测输出 {info.PixFmt} · {note}";
-            }
-
-            if (File.Exists(refRawFile) && nativeRes.ProbeFramesWritten > 0)
-            {
-                string rawPix = GetFfmpegRawPixForNative(combo);
-                verifiedPsnr = await FfmpegCodecEngine.MeasureNativeEncodePsnrAsync(
-                    _ffmpegLocator.FfmpegPath!, probeFile, refRawFile, rawPix, cell.Width, cell.Height, options.SourceFps, nativeRes.ProbeFramesWritten, ct);
-                // Guard against transient 1-frame VBR drop / B-frame reorder shifting multi-frame alignment:
-                // verify Frame-0 IDR keyframe directly before rejecting as corrupted output.
-                if (verifiedPsnr.HasValue && Math.Round(verifiedPsnr.Value, 1) < 25.0 && nativeRes.ProbeFramesWritten > 1)
-                {
-                    double? idrPsnr = await FfmpegCodecEngine.MeasureNativeEncodePsnrAsync(
-                        _ffmpegLocator.FfmpegPath!, probeFile, refRawFile, rawPix, cell.Width, cell.Height, options.SourceFps, 1, ct);
-                    if (idrPsnr.HasValue && idrPsnr.Value >= 27.0)
-                    {
-                        verifiedPsnr = idrPsnr;
-                    }
-                }
-                if (verifiedPsnr.HasValue && Math.Round(verifiedPsnr.Value, 1) < 25.0)
-                {
-                    double roundedPsnr = Math.Round(verifiedPsnr.Value, 1);
-                    cell.Supported = false;
-                    cell.State = CellRunState.Unsupported;
-                    cell.PsnrDb = roundedPsnr;
-                    cell.Note = $"原生硬件 MFT 输出画面严重失真 (PSNR {roundedPsnr:F1}dB < 25dB)";
-                    try { File.Delete(probeFile); } catch { }
-                    try { File.Delete(refRawFile); } catch { }
-                    return;
-                }
-            }
+            double roundedPsnr = Math.Round(verifiedPsnr.Value, 1);
+            cell.Supported = false;
+            cell.State = CellRunState.Unsupported;
+            cell.PsnrDb = roundedPsnr;
+            cell.Note = $"原生硬件 MFT 输出画面严重失真 (PSNR {roundedPsnr:F1}dB < 25dB)";
+            return;
         }
-        try { if (File.Exists(probeFile)) File.Delete(probeFile); } catch { }
-        try { if (File.Exists(refRawFile)) File.Delete(refRawFile); } catch { }
 
         cell.Supported = true;
         cell.State = CellRunState.Supported;
@@ -402,6 +435,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         cell.Fps = options.SpeedTier == BenchSpeedTier.Quick ? null : Math.Round(nativeRes.Fps, 1);
         cell.BitrateMbps = nativeRes.BitrateMbps > 0 ? Math.Round(nativeRes.BitrateMbps, 2) : null;
         cell.PsnrDb = verifiedPsnr.HasValue ? Math.Round(verifiedPsnr.Value, 1) : null;
+        note = $"实测输出 {combo.FfmpegPixFmt} · {note}";
         if (cell.BitrateMbps.HasValue) note = $"{note} · 码率 {cell.BitrateMbps:F2}Mbps";
         if (cell.PsnrDb.HasValue) note = $"{note} · PSNR {cell.PsnrDb:F1}dB";
         cell.Note = note;

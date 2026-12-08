@@ -21,7 +21,7 @@ if (args.Length >= 2 && args[0].Equals("--run", StringComparison.OrdinalIgnoreCa
         PipelineMode = BenchPipelineMode.GpuOnly,
         SpeedTier = BenchSpeedTier.Standard,
         EnablePowerSampling = true,
-        UniformBitrate = false
+        UniformBitrate = true
     };
     var plan = br.BuildMatrixPlan(gpu, opts);
     Console.WriteLine($"=== FULL 144-CELL BENCHMARK: {gpu.FullName} | Engine={opts.EngineMode} ===");
@@ -79,18 +79,54 @@ Assert(amdAv1Str.Contains("-rc cqp") && amdAv1Str.Contains("-preanalysis false")
 Assert(FfmpegCodecEngine.GetNonZeroCopyInputPixFmt(GpuVendor.Amd, CodecCatalog.Combos["420-8"]) == "nv12", "AMD non-ZeroCopy 4:2:0 8-bit uses nv12");
 Assert(FfmpegCodecEngine.GetNonZeroCopyInputPixFmt(GpuVendor.Amd, CodecCatalog.Combos["420-10"]) == "p010le", "AMD non-ZeroCopy 4:2:0 10-bit uses p010le");
 Assert(string.Join(" ", FfmpegCodecEngine.BuildHwDecodeRamArgs(amdGpu, "h264")).Contains("-hwaccel_output_format d3d11"), "AMD D3D11VA PSNR verification enforces hardware d3d11 surface output");
+var nvGpu = new GpuTargetInfo { Key = "nv0", FullName = "NVIDIA GeForce RTX 4070 SUPER", ShortName = "RTX 4070 SUPER", Vendor = GpuVendor.Nvidia, NvIndex = 0, DxgiIndex = 0 };
+Assert(string.Join(" ", FfmpegCodecEngine.BuildHwDecodeRamArgs(nvGpu, "h264")).Contains("-hwaccel_output_format cuda"), "NVIDIA CUDA PSNR verification enforces hardware cuda surface output");
+Assert(string.Join(" ", FfmpegCodecEngine.BuildEncodeHwDeviceArgs(nvGpu)).Contains("-filter_hw_device cu"), "NVIDIA encode device args bind -filter_hw_device cu");
+Assert(string.Join(" ", FfmpegCodecEngine.BuildEncodeHwDeviceArgs(amdGpu)).Contains("-filter_hw_device d3d"), "AMD encode device args bind -filter_hw_device d3d");
+Assert(string.Join(" ", FfmpegCodecEngine.BuildEncodeHwDeviceArgs(intelGpu)).Contains("-filter_hw_device d3d"), "Intel encode device args bind -filter_hw_device d3d");
+Assert(FfmpegCodecEngine.BuildVramUploadFilter(GpuVendor.Nvidia, "nv12") == "format=nv12,hwupload_cuda", "NVIDIA VRAM upload filter uses valid hwupload_cuda syntax");
+Assert(FfmpegCodecEngine.BuildVramUploadFilter(GpuVendor.Amd, "nv12") == "format=nv12,hwupload", "AMD VRAM upload filter uses valid hwupload syntax");
+Assert(FfmpegCodecEngine.BuildVramUploadFilter(GpuVendor.Intel, "nv12") == "format=nv12,hwupload,hwmap=derive_device=qsv:extra_hw_frames=16,format=qsv", "Intel VRAM upload filter uses valid hwupload + hwmap syntax");
 string d3d11SilentSwFallbackStderr =
     "[D3D11VA @ 000001] Using device 1002:15bf (AMD Radeon 780M Graphics).\n" +
     "Stream mapping:\n  Stream #0:0 -> #0:0 (h264 (native) -> wrapped_avframe (native))\n" +
     "Output #0, null, to 'pipe:':\n  Stream #0:0(und): Video: wrapped_avframe, yuv420p10le(progressive), 640x360";
 Assert(FfmpegCodecEngine.TestDecodeSwFallback(d3d11SilentSwFallbackStderr, expectHwSurface: true), "TestDecodeSwFallback catches silent D3D11VA CPU fallback despite D3D11VA device header");
+Assert(FfmpegCodecEngine.TestDecodeSwFallback("[h264 @ 0x1] Video width 7680 not within range from 48 to 4096", expectHwSurface: false), "TestDecodeSwFallback catches NVDEC not within range");
+Assert(FfmpegCodecEngine.TestDecodeSwFallback("[d3d11va @ 0x1] No valid decoder configuration available", expectHwSurface: false), "TestDecodeSwFallback catches D3D11VA No valid decoder configuration");
 string d3d11GenuineHwStderr =
     "[D3D11VA @ 000001] Using device 1002:15bf (AMD Radeon 780M Graphics).\n" +
     "Stream mapping:\n  Stream #0:0 -> #0:0 (h264 (native) -> wrapped_avframe (native))\n" +
     "Output #0, null, to 'pipe:':\n  Stream #0:0(und): Video: wrapped_avframe, d3d11(progressive), 640x360";
 Assert(!FfmpegCodecEngine.TestDecodeSwFallback(d3d11GenuineHwStderr, expectHwSurface: true), "TestDecodeSwFallback accepts genuine D3D11VA d3d11 hardware surface output");
 
-// 4. Source Bitrate Spec lengths (1800 / 960 / 360)
+// 4. Source Bitrate Spec lengths (1800 / 960 / 360) & Optimization ⑤ Resolution×Chroma×BitDepth formula
+Assert(new BenchOptions().UniformBitrate, "BenchOptions.UniformBitrate defaults to true");
+Assert(CodecCatalog.GetTargetBitrateMbps(640, 360, "420-8") == 6.0, "640x360 pre-screen bitrate = 6.0 Mbps");
+Assert(CodecCatalog.GetTargetBitrateMbps(1920, 1080, "420-8") == 15.0 &&
+       CodecCatalog.GetTargetBitrateMbps(1920, 1080, "420-10") == 18.0 &&
+       CodecCatalog.GetTargetBitrateMbps(1920, 1080, "422-8") == 18.75 &&
+       CodecCatalog.GetTargetBitrateMbps(1920, 1080, "422-10") == 22.5 &&
+       CodecCatalog.GetTargetBitrateMbps(1920, 1080, "444-8") == 22.5 &&
+       CodecCatalog.GetTargetBitrateMbps(1920, 1080, "444-10") == 27.0,
+    "1080p calibrated bitrate formula = 15/18/18.75/22.5/22.5/27 Mbps");
+Assert(CodecCatalog.GetTargetBitrateMbps(3840, 2160, "420-8") == 50.0 &&
+       CodecCatalog.GetTargetBitrateMbps(3840, 2160, "420-10") == 60.0 &&
+       CodecCatalog.GetTargetBitrateMbps(3840, 2160, "444-10") == 90.0,
+    "4K calibrated bitrate formula = 50/60/.../90 Mbps");
+Assert(CodecCatalog.GetTargetBitrateMbps(7680, 4320, "420-8") == 150.0 &&
+       CodecCatalog.GetTargetBitrateMbps(7680, 4320, "420-10") == 180.0 &&
+       CodecCatalog.GetTargetBitrateMbps(7680, 4320, "444-10") == 270.0,
+    "8K calibrated bitrate formula = 150/180/.../270 Mbps");
+var spec4k444 = SourceMediaManager.GetSourceBitrateSpec(3840, 2160, "444-10");
+Assert(spec4k444.TargetMbps == 90.0 && spec4k444.Max == "112500k" && spec4k444.Buf == "135000k",
+    "SourceBitrateSpec applies 1.25x maxrate and 1.5x bufsize");
+var nvFairArgs = string.Join(" ", FfmpegCodecEngine.BuildEncoderCodecArgs(nvGpu, "hevc", "420-10", 1920, 1080, new BenchOptions { UniformBitrate = true }));
+Assert(nvFairArgs.Contains("-b:v 18000k") && nvFairArgs.Contains("-maxrate 22500k") && nvFairArgs.Contains("-bufsize 27000k") && nvFairArgs.Contains("-g 60"),
+    "NVIDIA UniformBitrate aligns VBR + 1.25x maxrate + 1.5x bufsize + GOP 60");
+var amdFairArgs = string.Join(" ", FfmpegCodecEngine.BuildEncoderCodecArgs(amdGpu, "hevc", "420-10", 1920, 1080, new BenchOptions { UniformBitrate = true }));
+Assert(amdFairArgs.Contains("-rc vbr_peak") && amdFairArgs.Contains("-b:v 18000k") && amdFairArgs.Contains("-maxrate 22500k") && amdFairArgs.Contains("-bufsize 27000k") && amdFairArgs.Contains("-g 60"),
+    "AMD UniformBitrate aligns vbr_peak + 1.25x maxrate + 1.5x bufsize + GOP 60");
 Assert(SourceMediaManager.GetSourceBitrateSpec(1920, 1080).TargetFrames == 1800, "1080p single-file target frames = 1800");
 Assert(SourceMediaManager.GetSourceBitrateSpec(3840, 2160).TargetFrames == 960, "4K single-file target frames = 960");
 Assert(SourceMediaManager.GetSourceBitrateSpec(7680, 4320).TargetFrames == 360, "8K single-file target frames = 360");
@@ -217,6 +253,11 @@ if (locator.IsAvailable)
         };
         var nPlan = runner.BuildMatrixPlan(firstHwGpu, nativeOpts);
         var nReport = await runner.RunSuiteAsync(firstHwGpu, nativeOpts, nPlan, null, null, msg => Console.WriteLine("    " + msg), CancellationToken.None);
+        bool CapDec(string codec, string combo) =>
+            nReport.NativeCapabilities.Any(c => c.CodecKey == codec && c.ResolutionName == "1080p" && c.ComboKey == combo && c.D3d11DecodeSupported);
+        bool CapEnc(string codec, string combo) =>
+            nReport.NativeCapabilities.Any(c => c.CodecKey == codec && c.ResolutionName == "1080p" && c.ComboKey == combo && c.MfHwEncodeSupported);
+
         var nDec = nReport.Rows.First(r => r.Direction == CodecDirection.Decode && r.CodecKey == "h264" && r.ComboKey == "420-8");
         var nHevc422_10 = nReport.Rows.First(r => r.Direction == CodecDirection.Decode && r.CodecKey == "hevc" && r.ComboKey == "422-10");
         var nHevc444_8 = nReport.Rows.First(r => r.Direction == CodecDirection.Decode && r.CodecKey == "hevc" && r.ComboKey == "444-8");
@@ -224,15 +265,37 @@ if (locator.IsAvailable)
         var nEncH264 = nReport.Rows.First(r => r.Direction == CodecDirection.Encode && r.CodecKey == "h264" && r.ComboKey == "420-8");
         var nEncAv1 = nReport.Rows.First(r => r.Direction == CodecDirection.Encode && r.CodecKey == "av1" && r.ComboKey == "420-8");
         Assert(nDec.Supported && nDec.Fps is > 30, $"Live Native D3D11/MF HW Decode H.264 1080p passed ({nDec.Fps:F1} FPS, PSNR={nDec.PsnrDb:F1} dB)");
-        Assert(nHevc422_10.Supported && nHevc422_10.PsnrDb is >= 99.0, $"Live Native D3D11/MF HW Decode HEVC 1080p 10-bit 4:2:2 passed ({nHevc422_10.Fps:F1} FPS, PSNR={nHevc422_10.PsnrDb:F1} dB)");
-        Assert(nHevc444_8.Supported && nHevc444_8.PsnrDb is >= 99.0, $"Live Native D3D11/MF HW Decode HEVC 1080p 8-bit 4:4:4 (vuyx) passed ({nHevc444_8.Fps:F1} FPS, PSNR={nHevc444_8.PsnrDb:F1} dB)");
-        Assert(nHevc444_10.Supported && nHevc444_10.PsnrDb is >= 99.0, $"Live Native D3D11/MF HW Decode HEVC 1080p 10-bit 4:4:4 passed ({nHevc444_10.Fps:F1} FPS, PSNR={nHevc444_10.PsnrDb:F1} dB)");
+        if (CapDec("hevc", "422-10"))
+            Assert(nHevc422_10.Supported && nHevc422_10.PsnrDb is >= 99.0, $"Live Native D3D11/MF HW Decode HEVC 1080p 10-bit 4:2:2 passed ({nHevc422_10.Fps:F1} FPS, PSNR={nHevc422_10.PsnrDb:F1} dB)");
+        else
+            Assert(!nHevc422_10.Supported, $"Live Native D3D11/MF HW Decode HEVC 1080p 10-bit 4:2:2 properly rejected on {firstHwGpu.ShortName}");
+        if (CapDec("hevc", "444-8"))
+            Assert(nHevc444_8.Supported && nHevc444_8.PsnrDb is >= 99.0, $"Live Native D3D11/MF HW Decode HEVC 1080p 8-bit 4:4:4 (vuyx) passed ({nHevc444_8.Fps:F1} FPS, PSNR={nHevc444_8.PsnrDb:F1} dB)");
+        else
+            Assert(!nHevc444_8.Supported, $"Live Native D3D11/MF HW Decode HEVC 1080p 8-bit 4:4:4 properly rejected on {firstHwGpu.ShortName}");
+        if (CapDec("hevc", "444-10"))
+            Assert(nHevc444_10.Supported && nHevc444_10.PsnrDb is >= 99.0, $"Live Native D3D11/MF HW Decode HEVC 1080p 10-bit 4:4:4 passed ({nHevc444_10.Fps:F1} FPS, PSNR={nHevc444_10.PsnrDb:F1} dB)");
+        else
+            Assert(!nHevc444_10.Supported, $"Live Native D3D11/MF HW Decode HEVC 1080p 10-bit 4:4:4 properly rejected on {firstHwGpu.ShortName}");
         Assert(nEncH264.Supported && nEncH264.Fps is > 30 && nEncH264.PsnrDb is >= 28.0 && nEncH264.BitrateMbps is < 35.0,
             $"Live Native MF HW MFT Encode H.264 1080p passed ({nEncH264.Fps:F1} FPS, {nEncH264.BitrateMbps:F2} Mbps, PSNR={nEncH264.PsnrDb:F1} dB)");
-        Assert(nEncAv1.Supported && nEncAv1.Fps is > 30 && nEncAv1.PsnrDb is >= 28.0,
-            $"Live Native MF HW MFT Encode AV1 1080p passed ({nEncAv1.Fps:F1} FPS, {nEncAv1.BitrateMbps:F2} Mbps, PSNR={nEncAv1.PsnrDb:F1} dB)");
+        if (CapEnc("av1", "420-8"))
+            Assert(nEncAv1.Supported && nEncAv1.Fps is > 30 && nEncAv1.PsnrDb is >= 28.0,
+                $"Live Native MF HW MFT Encode AV1 1080p passed ({nEncAv1.Fps:F1} FPS, {nEncAv1.BitrateMbps:F2} Mbps, PSNR={nEncAv1.PsnrDb:F1} dB)");
+        else
+            Assert(!nEncAv1.Supported, $"Live Native MF HW MFT Encode AV1 1080p properly rejected on {firstHwGpu.ShortName}");
+        Assert(!Directory.EnumerateFiles(srcMgr.RunDir, "*.raw").Any(),
+            "Opt 3 live: Native Decode + Encode computed in-memory PSNR with 0 .raw files written to RunDir");
 
-        // 9. Live FFmpeg Engine hardware decode E2E verification (catches QSV hwdownload PSNR bugs!)
+        // Fix 5 check: Native MF Probe must reject HEVC 4:2:2 silent down-conversion on NVIDIA Ada / Ampere / Turing
+        if (firstHwGpu.Vendor == GpuVendor.Nvidia && !firstHwGpu.OfficialArch.Contains("Blackwell", StringComparison.OrdinalIgnoreCase))
+        {
+            var nvHevc422Caps = await nativeEngine.ProbeCapabilitiesAsync(firstHwGpu, ["hevc"], ["1080p"], ["422-8", "422-10"], CancellationToken.None);
+            Assert(nvHevc422Caps.All(c => !c.MfHwEncodeSupported),
+                $"Native MF Probe rejects HEVC 4:2:2 8/10-bit silent down-conversion on {firstHwGpu.ShortName} ({string.Join("; ", nvHevc422Caps.Select(c => $"{c.ComboKey}:{c.EncodeDetail}"))})");
+        }
+
+        // 9. Live FFmpeg Engine hardware decode + VRAM zero-copy encode + fail-closed 8K H.264 + scoped power verification
         var ffHwOpts = new BenchOptions
         {
             EngineMode = BenchEngineMode.Ffmpeg,
@@ -251,10 +314,86 @@ if (locator.IsAvailable)
         var ffHevc444 = ffReport.Rows.First(r => r.CodecKey == "hevc" && r.ComboKey == "444-8");
         var ffAv1 = ffReport.Rows.First(r => r.CodecKey == "av1" && r.ComboKey == "420-8");
         Assert(ffH264.Supported && ffH264.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode H.264 1080p 4:2:0 passed (PSNR={ffH264.PsnrDb:F1} dB)");
-        Assert(ffHevc444.Supported && ffHevc444.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode HEVC 1080p 4:4:4 passed (PSNR={ffHevc444.PsnrDb:F1} dB)");
+        if (CapDec("hevc", "444-8"))
+            Assert(ffHevc444.Supported && ffHevc444.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode HEVC 1080p 4:4:4 passed (PSNR={ffHevc444.PsnrDb:F1} dB)");
+        else
+            Assert(!ffHevc444.Supported, $"Live FFmpeg HW Decode HEVC 1080p 4:4:4 properly rejected on {firstHwGpu.ShortName}");
         Assert(ffAv1.Supported && ffAv1.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode AV1 1080p 4:2:0 passed (PSNR={ffAv1.PsnrDb:F1} dB)");
+
+        // Fix 1 + Fix 3 + Fix 4 live check: FFmpeg Standard 1080p HEVC 8-bit 4:2:0 encode uses VRAM zero-copy, normalized PSNR >= 34 dB, and invokes scoped power callback
+        int scopeOpens = 0;
+        int scopeDisposes = 0;
+        var vramTestCell = new BenchCellResult
+        {
+            Id = "test-vram-hevc", Target = firstHwGpu, EngineMode = BenchEngineMode.Ffmpeg, Direction = CodecDirection.Encode,
+            CodecKey = "hevc", CodecTitle = "HEVC", ResolutionName = "1080p", Width = 1920, Height = 1080,
+            ComboKey = "420-8", ChromaLabel = "4:2:0", BitLabel = "8-bit"
+        };
+        var ffStdOpts = new BenchOptions
+        {
+            EngineMode = BenchEngineMode.Ffmpeg,
+            PipelineMode = BenchPipelineMode.GpuOnly,
+            SpeedTier = BenchSpeedTier.Standard,
+            EnablePowerSampling = false
+        };
+        var ffEngine = new FfmpegCodecEngine(locator, srcMgr);
+        await ffEngine.RunCellAsync(vramTestCell, ffStdOpts, null, _ => { }, CancellationToken.None, () =>
+        {
+            scopeOpens++;
+            return new ActionDisposable(() => scopeDisposes++);
+        });
+        Assert(vramTestCell.Supported && vramTestCell.Note.Contains("显存驻留零拷贝"),
+            $"Fix 1 live: FFmpeg HW Encode HEVC 1080p uses true VRAM zero-copy ({vramTestCell.Fps:F1} FPS, {vramTestCell.Note})");
+        Assert(vramTestCell.PsnrDb is >= 34.0,
+            $"Fix 3 live: Normalized encode PSNR >= 34.0 dB (actual {vramTestCell.PsnrDb:F1} dB)");
+        Assert(vramTestCell.BitrateMbps is >= 12.0 and <= 18.5,
+            $"Opt 5 live: Steady-state HEVC 1080p bitrate tracks 15.0 Mbps target ({vramTestCell.BitrateMbps:F2} Mbps)");
+        Assert(scopeOpens == 1 && scopeDisposes == 1,
+            $"Fix 4 live: Steady-state power scope opened once and disposed once (opens={scopeOpens}, disposes={scopeDisposes})");
+
+        // Opt 2 + Fix 2 live check: Cold-cache PreCheckDecodeCellAsync prunes unsupported formats & 8K H.264 with 0 full-res sources generated
+        var h264_8kCaps = await nativeEngine.ProbeCapabilitiesAsync(firstHwGpu, ["h264"], ["8K"], ["420-8"], CancellationToken.None);
+        if (h264_8kCaps.Count == 1 && !h264_8kCaps[0].D3d11DecodeSupported)
+        {
+            string coldDir = Path.Combine(Path.GetTempPath(), $"gpu-codec-cold-prune-{Guid.NewGuid():N}");
+            try
+            {
+                var coldSm = new SourceMediaManager(locator, coldDir);
+                var coldRunner = new BenchmarkRunner(locator, coldSm, powerSvc);
+                var coldOpts = new BenchOptions
+                {
+                    EngineMode = BenchEngineMode.Ffmpeg,
+                    PipelineMode = BenchPipelineMode.GpuOnly,
+                    SpeedTier = BenchSpeedTier.Quick,
+                    EnablePowerSampling = false,
+                    Codecs = ["h264"],
+                    Resolutions = ["8K"],
+                    Combos = ["420-8", "444-8"],
+                    IncludeDecode = true,
+                    IncludeEncode = false
+                };
+                var coldPlan = coldRunner.BuildMatrixPlan(firstHwGpu, coldOpts);
+                var coldRep = await coldRunner.RunSuiteAsync(firstHwGpu, coldOpts, coldPlan, null, null, null, CancellationToken.None);
+                var cold8k420 = coldRep.Rows.First(r => r.ComboKey == "420-8");
+                var cold8k444 = coldRep.Rows.First(r => r.ComboKey == "444-8");
+                bool anyFullResCreated = Directory.EnumerateFiles(coldSm.SrcDir, "src_v6_*_7680x4320_*").Any();
+                Assert(!cold8k420.Supported && cold8k420.Note.Contains("拦截回退软解") && !cold8k444.Supported,
+                    $"Opt 2 + Fix 2 live: Cold-cache PreCheck pruned 8K H.264 420-8 & 444-8 ({cold8k420.Note})");
+                Assert(!anyFullResCreated,
+                    "Opt 2 live: Cold-cache PreCheck created 0 full-res 8K source files");
+            }
+            finally
+            {
+                try { if (Directory.Exists(coldDir)) Directory.Delete(coldDir, true); } catch { }
+            }
+        }
     }
 }
 
 Console.WriteLine($"=== Done: {passed} passed, {failed} failed ===");
 return failed == 0 ? 0 : 1;
+
+sealed class ActionDisposable(Action onDispose) : IDisposable
+{
+    public void Dispose() => onDispose();
+}

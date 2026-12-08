@@ -153,7 +153,7 @@ public sealed class BenchOptions
     public BenchEngineMode EngineMode { get; set; } = BenchEngineMode.Ffmpeg;
     public BenchPipelineMode PipelineMode { get; set; } = BenchPipelineMode.GpuOnly;
     public BenchSpeedTier SpeedTier { get; set; } = BenchSpeedTier.Standard;
-    public bool UniformBitrate { get; set; } = false;
+    public bool UniformBitrate { get; set; } = true;
     public bool EnablePowerSampling { get; set; } = true;
     public string Preset { get; set; } = "p4";
     public int Quality { get; set; } = 23;

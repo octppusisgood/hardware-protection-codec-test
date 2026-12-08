@@ -91,6 +91,8 @@ internal static class NativeInterop
         public double ElapsedSec;
         public double Fps;
         public double BitrateMbps;
+        public int PsnrVerified;
+        public double PsnrDb;
         public fixed byte ToolName[128];
         public fixed byte Note[512];
         public fixed byte ErrorMessage[512];

@@ -3,63 +3,6 @@
 #include <mferror.h>
 #include <propvarutil.h>
 #include <chrono>
-#include <fstream>
-
-static bool CopyDxgiTextureToRawFile(
-    ID3D11Device* dev,
-    ID3D11DeviceContext* ctx,
-    ID3D11Texture2D* srcTex,
-    UINT subresource,
-    int32_t width,
-    int32_t height,
-    int32_t chroma,
-    int32_t bitDepth,
-    std::ofstream& out,
-    ComPtr<ID3D11Texture2D>& stagingCache)
-{
-    D3D11_TEXTURE2D_DESC desc{};
-    srcTex->GetDesc(&desc);
-
-    if (!stagingCache) {
-        D3D11_TEXTURE2D_DESC st{};
-        st.Width = desc.Width;
-        st.Height = desc.Height;
-        st.MipLevels = 1;
-        st.ArraySize = 1;
-        st.Format = desc.Format;
-        st.SampleDesc.Count = 1;
-        st.Usage = D3D11_USAGE_STAGING;
-        st.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(dev->CreateTexture2D(&st, nullptr, &stagingCache))) return false;
-    }
-
-    ctx->CopySubresourceRegion(stagingCache.Get(), 0, 0, 0, 0, srcTex, subresource, nullptr);
-
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(ctx->Map(stagingCache.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
-
-    bool ok = true;
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(mapped.pData);
-    if (chroma == CHROMA_420 && bitDepth == 8) {
-        // NV12
-        for (int y = 0; y < height; ++y) out.write(reinterpret_cast<const char*>(base + (size_t)y * mapped.RowPitch), width);
-        const uint8_t* uvBase = base + (size_t)desc.Height * mapped.RowPitch;
-        for (int y = 0; y < height / 2; ++y) out.write(reinterpret_cast<const char*>(uvBase + (size_t)y * mapped.RowPitch), width);
-    } else if (chroma == CHROMA_420 && bitDepth >= 10) {
-        // P010
-        size_t rowBytes = (size_t)width * 2;
-        for (int y = 0; y < height; ++y) out.write(reinterpret_cast<const char*>(base + (size_t)y * mapped.RowPitch), (std::streamsize)rowBytes);
-        const uint8_t* uvBase = base + (size_t)desc.Height * mapped.RowPitch;
-        for (int y = 0; y < height / 2; ++y) out.write(reinterpret_cast<const char*>(uvBase + (size_t)y * mapped.RowPitch), (std::streamsize)rowBytes);
-    } else {
-        size_t bpp = (chroma == CHROMA_422 && bitDepth == 8) ? 2 : 4;
-        size_t rowBytes = (size_t)width * bpp;
-        for (int y = 0; y < height; ++y) out.write(reinterpret_cast<const char*>(base + (size_t)y * mapped.RowPitch), (std::streamsize)rowBytes);
-    }
-
-    ctx->Unmap(stagingCache.Get(), 0);
-    return ok && out.good();
-}
 
 static bool ReadbackTextureOnce(
     ID3D11Device* dev,
@@ -191,23 +134,21 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
         }
     }
 
-    std::ofstream dumpFile;
-    if (req->dumpRawFrames > 0 && req->dumpOutPathUtf8[0] != '\0') {
-        dumpFile.open(Utf8ToWide(req->dumpOutPathUtf8), std::ios::binary | std::ios::trunc);
-    }
+    const int32_t maxProbeFrames = std::clamp(req->dumpRawFrames > 0 ? req->dumpRawFrames : 4, 1, 4);
+    std::vector<std::vector<uint8_t>> hwProbeFrames;
+    hwProbeFrames.reserve((size_t)maxProbeFrames);
 
     ComPtr<ID3D11Texture2D> stagingTex;
     volatile uint8_t readbackSink = 0;
 
     bool hwVerified = false;
     int32_t totalDecoded = 0;
-    int32_t dumpedFrames = 0;
     int32_t measuredFrames = 0;
     bool measuring = false;
 
     const double warmupSec = req->warmupSec > 0 ? req->warmupSec : 0.35;
     const double targetSec = req->quickCheckOnly ? 0.25 : (req->durationSec > 0 ? req->durationSec : 2.0);
-    const double hardMaxSec = std::max(12.0, targetSec + 10.0);
+    const double hardMaxSec = std::max(16.0, warmupSec + targetSec + 10.0);
 
     auto tStart = std::chrono::steady_clock::now();
     auto tMeasureStart = tStart;
@@ -262,10 +203,11 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
                         }
                         hwVerified = true;
                     }
-                    if (dumpFile.is_open() && dumpedFrames < req->dumpRawFrames) {
-                        if (CopyDxgiTextureToRawFile(device.Get(), ctx.Get(), tex2d.Get(), subres,
-                                                     req->width, req->height, req->chroma, req->bitDepth, dumpFile, stagingTex)) {
-                            ++dumpedFrames;
+                    if ((int32_t)hwProbeFrames.size() < maxProbeFrames) {
+                        std::vector<uint8_t> memFrame;
+                        if (CopyDxgiTextureToMemory(device.Get(), ctx.Get(), tex2d.Get(), subres,
+                                                    req->width, req->height, req->chroma, req->bitDepth, memFrame, stagingTex)) {
+                            hwProbeFrames.push_back(std::move(memFrame));
                         }
                     }
                     if (!req->zeroCopy && measuring) {
@@ -310,12 +252,23 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
         }
     }
 
-    if (dumpFile.is_open()) dumpFile.close();
-
     if (!hwVerified || totalDecoded == 0) {
         if (res->errorMessage[0] == '\0')
             CopyUtf8(res->errorMessage, sizeof(res->errorMessage), "原生 D3D11/MF 解码未产出有效硬件帧");
         return S_OK;
+    }
+
+    // In-process in-memory PSNR verification against CPU SW Media Foundation SourceReader (zero .raw disk files)
+    if (!hwProbeFrames.empty()) {
+        std::vector<std::vector<uint8_t>> swRefFrames;
+        if (DecodeReferenceFramesSwMf(req->inputPathUtf8, req->width, req->height, req->chroma, req->bitDepth,
+                                      (int32_t)hwProbeFrames.size(), swRefFrames)) {
+            double psnrDb = 0.0;
+            if (ComputeFramesPsnrCpu(hwProbeFrames, swRefFrames, req->width, req->height, req->chroma, req->bitDepth, psnrDb)) {
+                res->psnrVerified = 1;
+                res->psnrDb = psnrDb;
+            }
+        }
     }
 
     double elapsed = measuring
@@ -328,7 +281,7 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
     res->supported = 1;
     res->hardwareVerified = 1;
     res->frames = finalFrames;
-    res->probeFramesWritten = dumpedFrames;
+    res->probeFramesWritten = (int32_t)hwProbeFrames.size();
     res->elapsedSec = elapsed;
     res->fps = req->quickCheckOnly ? 0.0 : (finalFrames / elapsed);
 

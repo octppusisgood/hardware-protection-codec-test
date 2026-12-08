@@ -79,3 +79,76 @@ void FillDynamicTestFrame(
     int32_t frameIdx,
     std::vector<uint8_t>& buffer,
     uint32_t& outRowPitch);
+
+// Pure-C++ bitstream format verifier (H.264 SPS, HEVC SPS, AV1 Sequence Header OBU).
+// Sets outParsed=true when SPS/SeqHdr is found and populates outActualChroma (420/422/444) and outActualBitDepth (8/10/12).
+// Returns true if outParsed==false (header not in this packet) or if actual (chroma, bitDepth) matches expected.
+bool VerifyEncodedBitstreamFormat(
+    int32_t codecId,
+    const uint8_t* data,
+    size_t size,
+    int32_t expectedChroma,
+    int32_t expectedBitDepth,
+    bool& outParsed,
+    int32_t& outActualChroma,
+    int32_t& outActualBitDepth);
+
+// In-process GPU/SIMD PSNR helpers (NativePsnr.cpp — zero .raw disk I/O)
+bool CopyDxgiTextureToMemory(
+    ID3D11Device* dev,
+    ID3D11DeviceContext* ctx,
+    ID3D11Texture2D* srcTex,
+    UINT subresource,
+    int32_t width,
+    int32_t height,
+    int32_t chroma,
+    int32_t bitDepth,
+    std::vector<uint8_t>& outFrame,
+    ComPtr<ID3D11Texture2D>& stagingCache);
+
+bool ComputeD3d11TexturePsnr(
+    ID3D11Device* dev,
+    ID3D11DeviceContext* ctx,
+    ID3D11Texture2D* texA,
+    ID3D11Texture2D* texB,
+    int32_t width,
+    int32_t height,
+    int32_t chroma,
+    int32_t bitDepth,
+    double& outPsnrDb);
+
+double ComputeFramePsnrCpu(
+    const uint8_t* frameA,
+    const uint8_t* frameB,
+    int32_t width,
+    int32_t height,
+    int32_t chroma,
+    int32_t bitDepth);
+
+bool ComputeFramesPsnrCpu(
+    const std::vector<std::vector<uint8_t>>& framesA,
+    const std::vector<std::vector<uint8_t>>& framesB,
+    int32_t width,
+    int32_t height,
+    int32_t chroma,
+    int32_t bitDepth,
+    double& outAvgPsnrDb);
+
+bool DecodeReferenceFramesSwMf(
+    const char* inputPathUtf8,
+    int32_t width,
+    int32_t height,
+    int32_t chroma,
+    int32_t bitDepth,
+    int32_t maxFrames,
+    std::vector<std::vector<uint8_t>>& outFrames);
+
+bool DecodeEncodedPacketsMf(
+    int32_t codecId,
+    int32_t width,
+    int32_t height,
+    int32_t fps,
+    int32_t chroma,
+    int32_t bitDepth,
+    const std::vector<std::vector<uint8_t>>& packets,
+    std::vector<std::vector<uint8_t>>& outFrames);

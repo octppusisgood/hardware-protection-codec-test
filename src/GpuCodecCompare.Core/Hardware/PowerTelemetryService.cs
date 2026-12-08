@@ -63,6 +63,22 @@ public sealed class PowerTelemetryService : IDisposable
         }
     }
 
+    private sealed class ScopedPowerSampler(CancellationTokenSource cts) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
+    }
+
+    public IDisposable StartScopedCellPowerSampling(GpuTargetInfo target, List<double> samples, Action<string>? onSourceDetected = null)
+    {
+        return new ScopedPowerSampler(StartCellPowerSampling(target, samples, onSourceDetected));
+    }
+
     public CancellationTokenSource StartCellPowerSampling(GpuTargetInfo target, List<double> samples, Action<string>? onSourceDetected = null)
     {
         string detectedSource = "";
@@ -74,10 +90,19 @@ public sealed class PowerTelemetryService : IDisposable
             try
             {
                 _reader.Reset();
-                _ = ReadOnce(target);
+                var first = ReadOnce(target);
+                if (first.Available)
+                {
+                    lock (samples) { samples.Add(first.Watts); }
+                    if (string.IsNullOrEmpty(detectedSource) && !string.IsNullOrEmpty(first.Source))
+                    {
+                        detectedSource = first.Source;
+                        onSourceDetected?.Invoke(detectedSource);
+                    }
+                }
                 while (!cts.Token.IsCancellationRequested)
                 {
-                    await Task.Delay(250, cts.Token);
+                    await Task.Delay(200, cts.Token);
                     var r = ReadOnce(target);
                     if (r.Available)
                     {

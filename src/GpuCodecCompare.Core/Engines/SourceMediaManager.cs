@@ -58,12 +58,19 @@ public sealed class SourceMediaManager
 
     public static int GetSeedFrames(int w, int h) => (w > 3840 || h > 2160) ? 45 : 60;
 
-    public static SourceBitrateSpec GetSourceBitrateSpec(int w, int h)
+    public static SourceBitrateSpec GetSourceBitrateSpec(int w, int h, string comboKey = "420-8")
     {
-        if (w > 3840 || h > 2160) return new(120.0, "120M", "160M", "240M", 360);
-        if (w > 1920 || h > 1080) return new(50.0, "50M", "68M", "100M", 960);
-        if (w <= 640 && h <= 384) return new(6.0, "6M", "9M", "18M", 0);
-        return new(15.0, "15M", "22M", "30M", 1800);
+        double targetMbps = CodecCatalog.GetTargetBitrateMbps(w, h, comboKey);
+        int targetFrames = (w > 3840 || h > 2160) ? 360
+                         : (w > 1920 || h > 1080) ? 960
+                         : (w <= 640 && h <= 384) ? 0
+                         : 1800;
+        return new(
+            targetMbps,
+            CodecCatalog.FormatBitrateK(targetMbps),
+            CodecCatalog.FormatBitrateK(targetMbps * 1.25),
+            CodecCatalog.FormatBitrateK(targetMbps * 1.50),
+            targetFrames);
     }
 
     public static int GetTotalFrames(int w, int h, int seedFrames = 0)
@@ -72,6 +79,76 @@ public sealed class SourceMediaManager
         var spec = GetSourceBitrateSpec(w, h);
         if (spec.TargetFrames <= seedFrames) return seedFrames;
         return (int)(Math.Ceiling(spec.TargetFrames / (double)seedFrames) * seedFrames);
+    }
+
+    public string? TryGetExistingSource(string codecKey, int w, int h, int fps, string comboKey, int customFrames = 0)
+    {
+        if (!CodecCatalog.Codecs.TryGetValue(codecKey, out var codec)) return null;
+        int seedFrames = customFrames > 0 ? customFrames : GetSeedFrames(w, h);
+        var spec = GetSourceBitrateSpec(w, h, comboKey);
+        int totalFrames = (customFrames > 0 || spec.TargetFrames <= seedFrames)
+            ? seedFrames
+            : (int)(Math.Ceiling(spec.TargetFrames / (double)seedFrames) * seedFrames);
+        string fileName = $"src_v6_{codecKey}_{w}x{h}_{fps}_{totalFrames}_{comboKey}.{codec.ContainerExt}";
+
+        if (Directory.Exists(SharedSamplesDir))
+        {
+            string shared = Path.Combine(SharedSamplesDir, fileName);
+            if (File.Exists(shared) && new FileInfo(shared).Length > 4096)
+                return shared;
+        }
+        string file = Path.Combine(SrcDir, fileName);
+        if (File.Exists(file) && new FileInfo(file).Length > 4096)
+            return file;
+        return null;
+    }
+
+    public async Task<string?> EnsureEphemeralProbeClipAsync(
+        string codecKey,
+        int w,
+        int h,
+        int fps,
+        string comboKey,
+        CancellationToken ct = default)
+    {
+        if (!_locator.IsAvailable) return null;
+        var codec = CodecCatalog.Codecs[codecKey];
+        var combo = CodecCatalog.Combos[comboKey];
+        string mux = codec.ContainerExt == "webm" ? "webm" : "matroska";
+        string probePath = Path.Combine(RunDir, $"ephemeral_probe_{codecKey}_{w}x{h}_{comboKey}_{Guid.NewGuid():N}.{codec.ContainerExt}");
+        double reqMbps = CodecCatalog.GetTargetBitrateMbps(w, h, comboKey);
+        var (enc, extra, altEnc, altExtra) = GetSourceEncPlan(codecKey, comboKey, reqMbps);
+        string lavfi = $"testsrc2=s={w}x{h}:r={fps},format={combo.FfmpegPixFmt},noise=alls=6:allf=t:all_seed=42,trim=end_frame=2";
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            TryDelete(probePath);
+            var args = new List<string>
+            {
+                "-hide_banner", "-y", "-nostdin", "-nostats",
+                "-f", "lavfi", "-i", lavfi,
+                "-frames:v", "2",
+                "-pix_fmt", combo.FfmpegPixFmt,
+                "-g", "2",
+                "-c:v", enc
+            };
+            args.AddRange(extra);
+            args.AddRange(["-f", mux, probePath]);
+
+            await RunProcessAsync(_locator.FfmpegPath!, args, timeoutMs: 45_000, ct);
+            if (File.Exists(probePath) && new FileInfo(probePath).Length > 512)
+                return probePath;
+
+            TryDelete(probePath);
+            if (attempt == 0 && !string.IsNullOrEmpty(altEnc) && altEnc != enc)
+            {
+                enc = altEnc;
+                extra = altExtra;
+                continue;
+            }
+            break;
+        }
+        return null;
     }
 
     public async Task<ProbedVideoInfo> ProbeVideoInfoAsync(string path, CancellationToken ct)
@@ -117,13 +194,13 @@ public sealed class SourceMediaManager
         var codec = CodecCatalog.Codecs[codecKey];
         var combo = CodecCatalog.Combos[comboKey];
         int seedFrames = customFrames > 0 ? customFrames : GetSeedFrames(w, h);
-        var spec = GetSourceBitrateSpec(w, h);
+        var spec = GetSourceBitrateSpec(w, h, comboKey);
         int totalFrames = (customFrames > 0 || spec.TargetFrames <= seedFrames)
             ? seedFrames
             : (int)(Math.Ceiling(spec.TargetFrames / (double)seedFrames) * seedFrames);
         int loopCount = Math.Max(0, (totalFrames / Math.Max(1, seedFrames)) - 1);
 
-        string fileName = $"src_v5_{codecKey}_{w}x{h}_{fps}_{totalFrames}_{comboKey}.{codec.ContainerExt}";
+        string fileName = $"src_v6_{codecKey}_{w}x{h}_{fps}_{totalFrames}_{comboKey}.{codec.ContainerExt}";
 
         // Check shared samples folder first
         if (Directory.Exists(SharedSamplesDir))
@@ -310,9 +387,9 @@ public sealed class SourceMediaManager
     private static (string Enc, string[] Extra, string AltEnc, string[] AltExtra) GetSourceEncPlan(string codecKey, string comboKey, double reqMbps)
     {
         int brK = Math.Max(500, (int)Math.Round(reqMbps * 1000.0));
-        int mxK = (int)Math.Round(brK * 1.35);
-        int bfK = (int)Math.Round(brK * 2.0);
-        int aomMxK = (int)Math.Round(brK * 1.20);
+        int mxK = (int)Math.Round(brK * 1.25);
+        int bfK = (int)Math.Round(brK * 1.50);
+        int aomMxK = (int)Math.Round(brK * 1.25);
 
         return codecKey.ToLowerInvariant() switch
         {
@@ -321,8 +398,8 @@ public sealed class SourceMediaManager
             "vp9"  => ("libvpx-vp9", ["-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1", "-tile-columns", "2", "-b:v", $"{brK}k", "-maxrate", $"{mxK}k", "-bufsize", $"{bfK}k"], "", []),
             "av1"  => comboKey is "420-8" or "420-10"
                 ? ("libsvtav1", ["-preset", "12", "-rc", "1", "-b:v", $"{brK}k", "-svtav1-params", "tile-columns=1:tile-rows=1"],
-                   "libaom-av1", ["-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-tiles", "2x2", "-b:v", $"{brK}k", "-maxrate", $"{aomMxK}k", "-bufsize", $"{brK}k"])
-                : ("libaom-av1", ["-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-tiles", "2x2", "-b:v", $"{brK}k", "-maxrate", $"{aomMxK}k", "-bufsize", $"{brK}k"], "", []),
+                   "libaom-av1", ["-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-tiles", "2x2", "-b:v", $"{brK}k", "-maxrate", $"{aomMxK}k", "-bufsize", $"{bfK}k"])
+                : ("libaom-av1", ["-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-tiles", "2x2", "-b:v", $"{brK}k", "-maxrate", $"{aomMxK}k", "-bufsize", $"{bfK}k"], "", []),
             _ => ("libx264", ["-preset", "superfast", "-crf", "22"], "", [])
         };
     }
@@ -341,8 +418,8 @@ public sealed class SourceMediaManager
         foreach (string a in args) psi.ArgumentList.Add(a);
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"无法启动进程: {exe}");
-        var outTask = proc.StandardOutput.ReadToEndAsync(ct);
-        var errTask = proc.StandardError.ReadToEndAsync(ct);
+        var outTask = proc.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        var errTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
         linked.CancelAfter(timeoutMs);
@@ -354,10 +431,17 @@ public sealed class SourceMediaManager
         {
             try { proc.Kill(entireProcessTree: true); } catch { }
             if (ct.IsCancellationRequested) throw;
+            try { await proc.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
         }
 
-        string stdout = outTask.IsCompletedSuccessfully ? outTask.Result : "";
-        string stderr = errTask.IsCompletedSuccessfully ? errTask.Result : "";
+        string stdout;
+        try { stdout = await outTask.WaitAsync(TimeSpan.FromSeconds(3)); }
+        catch { stdout = outTask.IsCompletedSuccessfully ? outTask.Result : ""; }
+
+        string stderr;
+        try { stderr = await errTask.WaitAsync(TimeSpan.FromSeconds(3)); }
+        catch { stderr = errTask.IsCompletedSuccessfully ? errTask.Result : ""; }
+
         return (proc.HasExited ? proc.ExitCode : -1, stdout, stderr);
     }
 

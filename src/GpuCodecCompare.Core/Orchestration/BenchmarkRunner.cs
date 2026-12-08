@@ -113,32 +113,28 @@ public sealed class BenchmarkRunner
             string? sourceFile = null;
             if (cell.Direction == CodecDirection.Decode)
             {
+                bool preOk = await engine.PreCheckDecodeCellAsync(cell, options, [], msg => onLog?.Invoke(msg), ct);
+                if (!preOk)
+                {
+                    var preCombo = CodecCatalog.Combos[cell.ComboKey];
+                    cell.FinalizeDerivedMetrics(preCombo, cell.PowerIdleW);
+                    onCellUpdated?.Invoke(cell);
+                    onLog?.Invoke($"  -> [单格完成] 不支持 | {cell.Note}");
+                    return;
+                }
                 sourceFile = await _sourceManager.EnsureSourceAsync(
                     cell.CodecKey, cell.Width, cell.Height, options.SourceFps, cell.ComboKey, 0, onLog, ct);
             }
 
             string detectedPowerSource = "";
-            CancellationTokenSource? powerCts = null;
-            if (options.EnablePowerSampling && !target.IsSoftware)
-            {
-                powerCts = _powerService.StartCellPowerSampling(target, cell.PowerSamples, src =>
+            Func<IDisposable?>? beginSteadyPowerScope = (options.EnablePowerSampling && !target.IsSoftware)
+                ? () => _powerService.StartScopedCellPowerSampling(target, cell.PowerSamples, src =>
                 {
                     if (string.IsNullOrEmpty(detectedPowerSource)) detectedPowerSource = src;
-                });
-            }
+                })
+                : null;
 
-            try
-            {
-                await engine.RunCellAsync(cell, options, sourceFile, msg => onLog?.Invoke(msg), ct);
-            }
-            finally
-            {
-                if (powerCts != null)
-                {
-                    powerCts.Cancel();
-                    powerCts.Dispose();
-                }
-            }
+            await engine.RunCellAsync(cell, options, sourceFile, msg => onLog?.Invoke(msg), ct, beginSteadyPowerScope);
 
             var combo = CodecCatalog.Combos[cell.ComboKey];
             cell.PowerSource = detectedPowerSource;
@@ -218,21 +214,33 @@ public sealed class BenchmarkRunner
                 string? sourceFile = null;
                 if (cell.Direction == CodecDirection.Decode)
                 {
-                    // Skip source generation if native engine already knows D3D11 doesn't support this combo!
-                    bool skipSrc = false;
-                    if (options.EngineMode == BenchEngineMode.NativeD3d11Mf && nativeCaps.Count > 0)
+                    bool preOk;
+                    try
                     {
-                        var cap = nativeCaps.FirstOrDefault(c => c.CodecKey == cell.CodecKey && c.ResolutionName == cell.ResolutionName && c.ComboKey == cell.ComboKey);
-                        if (cap != null && !cap.D3d11DecodeSupported)
-                        {
-                            cell.Supported = false;
-                            cell.State = CellRunState.Unsupported;
-                            cell.Note = $"D3D11 原生驱动不支持: {cap.DecodeDetail}";
-                            onCellUpdated?.Invoke(cell);
-                            skipSrc = true;
-                        }
+                        preOk = await engine.PreCheckDecodeCellAsync(cell, options, nativeCaps, msg => onLog?.Invoke(msg), ct);
                     }
-                    if (skipSrc) continue;
+                    catch (OperationCanceledException)
+                    {
+                        cell.State = CellRunState.Skipped;
+                        cell.Note = "已取消";
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        cell.Supported = false;
+                        cell.State = CellRunState.Error;
+                        cell.Note = $"预检异常: {ex.Message}";
+                        preOk = false;
+                    }
+
+                    if (!preOk)
+                    {
+                        var preCombo = CodecCatalog.Combos[cell.ComboKey];
+                        cell.FinalizeDerivedMetrics(preCombo, idleWatts);
+                        onCellUpdated?.Invoke(cell);
+                        onLog?.Invoke($"  -> {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}: {cell.SupportLabel} | {cell.Note}");
+                        continue;
+                    }
 
                     string srcKey = $"{cell.CodecKey}|{cell.Width}x{cell.Height}|{cell.ComboKey}";
                     if (!sourceCache.TryGetValue(srcKey, out sourceFile))
@@ -254,18 +262,16 @@ public sealed class BenchmarkRunner
                     }
                 }
 
-                CancellationTokenSource? powerCts = null;
-                if (options.EnablePowerSampling && !target.IsSoftware)
-                {
-                    powerCts = _powerService.StartCellPowerSampling(target, cell.PowerSamples, src =>
+                Func<IDisposable?>? beginSteadyPowerScope = (options.EnablePowerSampling && !target.IsSoftware)
+                    ? () => _powerService.StartScopedCellPowerSampling(target, cell.PowerSamples, src =>
                     {
                         if (string.IsNullOrEmpty(detectedPowerSource)) detectedPowerSource = src;
-                    });
-                }
+                    })
+                    : null;
 
                 try
                 {
-                    await engine.RunCellAsync(cell, options, sourceFile, msg => onLog?.Invoke(msg), ct);
+                    await engine.RunCellAsync(cell, options, sourceFile, msg => onLog?.Invoke(msg), ct, beginSteadyPowerScope);
                 }
                 catch (OperationCanceledException)
                 {
@@ -278,14 +284,6 @@ public sealed class BenchmarkRunner
                     cell.Supported = false;
                     cell.State = CellRunState.Error;
                     cell.Note = $"执行异常: {ex.Message}";
-                }
-                finally
-                {
-                    if (powerCts != null)
-                    {
-                        powerCts.Cancel();
-                        powerCts.Dispose();
-                    }
                 }
 
                 var combo = CodecCatalog.Combos[cell.ComboKey];

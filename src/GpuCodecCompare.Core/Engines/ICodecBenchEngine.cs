@@ -19,12 +19,20 @@ public interface ICodecBenchEngine
         IReadOnlyList<string> combos,
         CancellationToken ct);
 
+    Task<bool> PreCheckDecodeCellAsync(
+        BenchCellResult cell,
+        BenchOptions options,
+        IReadOnlyList<NativeCapabilityEntry> nativeCaps,
+        Action<string> log,
+        CancellationToken ct);
+
     Task RunCellAsync(
         BenchCellResult cell,
         BenchOptions options,
         string? sourceFile,
         Action<string> log,
-        CancellationToken ct);
+        CancellationToken ct,
+        Func<IDisposable?>? beginSteadyPowerScope = null);
 }
 
 /// <summary>
