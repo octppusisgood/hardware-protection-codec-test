@@ -220,6 +220,28 @@ if (locator.IsAvailable)
             $"Live Native MF HW MFT Encode H.264 1080p passed ({nEncH264.Fps:F1} FPS, {nEncH264.BitrateMbps:F2} Mbps, PSNR={nEncH264.PsnrDb:F1} dB)");
         Assert(nEncAv1.Supported && nEncAv1.Fps is > 30 && nEncAv1.PsnrDb is >= 28.0,
             $"Live Native MF HW MFT Encode AV1 1080p passed ({nEncAv1.Fps:F1} FPS, {nEncAv1.BitrateMbps:F2} Mbps, PSNR={nEncAv1.PsnrDb:F1} dB)");
+
+        // 9. Live FFmpeg Engine hardware decode E2E verification (catches QSV hwdownload PSNR bugs!)
+        var ffHwOpts = new BenchOptions
+        {
+            EngineMode = BenchEngineMode.Ffmpeg,
+            PipelineMode = BenchPipelineMode.GpuOnly,
+            SpeedTier = BenchSpeedTier.Quick,
+            EnablePowerSampling = false,
+            Codecs = ["h264", "hevc", "av1"],
+            Resolutions = ["1080p"],
+            Combos = ["420-8", "444-8"],
+            IncludeDecode = true,
+            IncludeEncode = false
+        };
+        var ffPlan = runner.BuildMatrixPlan(firstHwGpu, ffHwOpts);
+        var ffReport = await runner.RunSuiteAsync(firstHwGpu, ffHwOpts, ffPlan, null, null, msg => Console.WriteLine("    " + msg), CancellationToken.None);
+        var ffH264 = ffReport.Rows.First(r => r.CodecKey == "h264" && r.ComboKey == "420-8");
+        var ffHevc444 = ffReport.Rows.First(r => r.CodecKey == "hevc" && r.ComboKey == "444-8");
+        var ffAv1 = ffReport.Rows.First(r => r.CodecKey == "av1" && r.ComboKey == "420-8");
+        Assert(ffH264.Supported && ffH264.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode H.264 1080p 4:2:0 passed (PSNR={ffH264.PsnrDb:F1} dB)");
+        Assert(ffHevc444.Supported && ffHevc444.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode HEVC 1080p 4:4:4 passed (PSNR={ffHevc444.PsnrDb:F1} dB)");
+        Assert(ffAv1.Supported && ffAv1.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode AV1 1080p 4:2:0 passed (PSNR={ffAv1.PsnrDb:F1} dB)");
     }
 }
 

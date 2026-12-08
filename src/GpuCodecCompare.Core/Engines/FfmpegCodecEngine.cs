@@ -133,7 +133,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         return target.Vendor switch
         {
             GpuVendor.Nvidia => ["-init_hw_device", $"cuda=cu:{nvIdx}", "-hwaccel", "cuda", "-hwaccel_device", "cu", "-c:v", d.NvDecoder],
-            GpuVendor.Intel => [.. BuildD3d11DeviceInitArgs(target), "-init_hw_device", "qsv=hw@d3d", "-hwaccel", "qsv", "-hwaccel_device", "hw", "-c:v", d.IntelDecoder],
+            GpuVendor.Intel => [.. BuildD3d11DeviceInitArgs(target), "-init_hw_device", "qsv=hw@d3d", "-hwaccel", "qsv", "-hwaccel_device", "hw", "-hwaccel_output_format", "qsv", "-c:v", d.IntelDecoder],
             GpuVendor.Software => ["-c:v", d.SwDecoder],
             _ => [.. BuildD3d11DeviceInitArgs(target), "-hwaccel", "d3d11va", "-hwaccel_device", "d3d", "-c:v", d.D3d11Decoder]
         };
@@ -313,7 +313,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             if (!_tinyDecodeCache.TryGetValue(tinyKey, out var tinyRes))
             {
                 string tinySrc = await _sourceManager.EnsureSourceAsync(cell.CodecKey, 640, 360, options.SourceFps, cell.ComboKey, 12, null, ct);
-                tinyRes = await RunTinyDecodeProbeAsync(cell.Target, cell.CodecKey, tinySrc, ct);
+                tinyRes = await RunTinyDecodeProbeAsync(cell.Target, cell.CodecKey, cell.ComboKey, tinySrc, ct);
                 _tinyDecodeCache[tinyKey] = tinyRes;
             }
             if (!tinyRes.Ok)
@@ -368,7 +368,8 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
                 int timeoutMs = (cell.Width >= 7680 || cell.Height >= 4320) ? 45_000 : 25_000;
                 var hwArgs = BuildHwDecodeRamArgs(cell.Target, cell.CodecKey);
                 var swDec = CodecCatalog.Codecs[cell.CodecKey].SwDecoder;
-                double? psnr = await MeasureDecodePairPsnrAsync(_locator.FfmpegPath!, sourceFile, hwArgs, ["-c:v", swDec], 8, timeoutMs, ct);
+                string? qsvDownloadPix = cell.Target.Vendor == GpuVendor.Intel ? GetHwUploadPixFmt(GpuVendor.Intel, cell.ComboKey) : null;
+                double? psnr = await MeasureDecodePairPsnrAsync(_locator.FfmpegPath!, sourceFile, hwArgs, ["-c:v", swDec], 8, timeoutMs, ct, qsvDownloadPix);
                 if (!psnr.HasValue)
                     psnrRes = (false, null, "硬解画面客观校验失败 (PSNR 校验异常/超时)");
                 else if (psnr.Value < 32.0)
@@ -578,7 +579,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
     };
 
     private async Task<(bool Ok, double? Psnr, string Reason)> RunTinyDecodeProbeAsync(
-        GpuTargetInfo target, string codecKey, string tinySrc, CancellationToken ct)
+        GpuTargetInfo target, string codecKey, string comboKey, string tinySrc, CancellationToken ct)
     {
         var decArgs = BuildDecodeArgs(target, codecKey, tinySrc, zeroCopy: true, maxFrames: 8);
         var (exitCode, _, stderr) = await SourceMediaManager.RunProcessAsync(_locator.FfmpegPath!, decArgs, 20_000, ct);
@@ -587,7 +588,8 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
 
         var hwArgs = BuildHwDecodeRamArgs(target, codecKey);
         var swDec = CodecCatalog.Codecs[codecKey].SwDecoder;
-        double? psnr = await MeasureDecodePairPsnrAsync(_locator.FfmpegPath!, tinySrc, hwArgs, ["-c:v", swDec], 6, 20_000, ct);
+        string? qsvDownloadPix = target.Vendor == GpuVendor.Intel ? GetHwUploadPixFmt(GpuVendor.Intel, comboKey) : null;
+        double? psnr = await MeasureDecodePairPsnrAsync(_locator.FfmpegPath!, tinySrc, hwArgs, ["-c:v", swDec], 6, 20_000, ct, qsvDownloadPix);
         if (!psnr.HasValue)
             return (false, null, "硬解画面客观校验失败 (PSNR 校验异常/超时)");
         if (psnr.Value < 32.0)
@@ -725,13 +727,16 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
 
     public static async Task<double?> MeasureDecodePairPsnrAsync(
         string ffmpegExe, string srcFile, IReadOnlyList<string> hwDecArgs, IReadOnlyList<string> swDecArgs,
-        int frames, int timeoutMs, CancellationToken ct)
+        int frames, int timeoutMs, CancellationToken ct, string? hwDownloadPixFmt = null)
     {
+        string filterGraph = string.IsNullOrEmpty(hwDownloadPixFmt)
+            ? $"[0:v]trim=end_frame={frames},setpts=PTS-STARTPTS[a];[1:v]trim=end_frame={frames},setpts=PTS-STARTPTS[b];[a][b]psnr"
+            : $"[0:v]hwdownload,format={hwDownloadPixFmt},trim=end_frame={frames},setpts=PTS-STARTPTS[a];[1:v]format={hwDownloadPixFmt},trim=end_frame={frames},setpts=PTS-STARTPTS[b];[a][b]psnr";
         var args = new List<string> { "-hide_banner", "-y", "-nostdin", "-nostats" };
         args.AddRange(hwDecArgs);
         args.AddRange(["-i", srcFile]);
         args.AddRange(swDecArgs);
-        args.AddRange(["-i", srcFile, "-filter_complex", $"[0:v]trim=end_frame={frames},setpts=PTS-STARTPTS[a];[1:v]trim=end_frame={frames},setpts=PTS-STARTPTS[b];[a][b]psnr", "-f", "null", "-"]);
+        args.AddRange(["-i", srcFile, "-filter_complex", filterGraph, "-f", "null", "-"]);
         var (code, _, stderr) = await SourceMediaManager.RunProcessAsync(ffmpegExe, args, timeoutMs, ct);
         return code == 0 ? ParsePsnrAverage(stderr) : null;
     }
