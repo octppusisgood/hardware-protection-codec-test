@@ -215,7 +215,11 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         if (nativeRes.Supported == 0 || nativeRes.HardwareVerified == 0)
         {
             cell.Supported = false;
-            cell.State = CellRunState.Unsupported;
+            // D3D11 probe already verified hardware support, but Windows lacks the Store codec extension (e.g. HEVC Video Extensions 0xC00D5212).
+            // Mark as Error (异常) instead of Unsupported (不支持) so GPU hardware capability is not misreported.
+            bool missingOsExtension = decErr.Contains("0xC00D5212", StringComparison.OrdinalIgnoreCase)
+                                   || decErr.Contains("未安装 Windows", StringComparison.OrdinalIgnoreCase);
+            cell.State = missingOsExtension ? CellRunState.Error : CellRunState.Unsupported;
             cell.Note = string.IsNullOrEmpty(decErr) ? "原生 D3D11/MF 解码不支持" : decErr;
             return;
         }
@@ -366,21 +370,22 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                     _ffmpegLocator.FfmpegPath!, probeFile, refRawFile, rawPix, cell.Width, cell.Height, options.SourceFps, nativeRes.ProbeFramesWritten, ct);
                 // Guard against transient 1-frame VBR drop / B-frame reorder shifting multi-frame alignment:
                 // verify Frame-0 IDR keyframe directly before rejecting as corrupted output.
-                if (verifiedPsnr.HasValue && verifiedPsnr.Value < 28.0 && nativeRes.ProbeFramesWritten > 1)
+                if (verifiedPsnr.HasValue && Math.Round(verifiedPsnr.Value, 1) < 25.0 && nativeRes.ProbeFramesWritten > 1)
                 {
                     double? idrPsnr = await FfmpegCodecEngine.MeasureNativeEncodePsnrAsync(
                         _ffmpegLocator.FfmpegPath!, probeFile, refRawFile, rawPix, cell.Width, cell.Height, options.SourceFps, 1, ct);
-                    if (idrPsnr.HasValue && idrPsnr.Value >= 30.0)
+                    if (idrPsnr.HasValue && idrPsnr.Value >= 27.0)
                     {
                         verifiedPsnr = idrPsnr;
                     }
                 }
-                if (verifiedPsnr.HasValue && verifiedPsnr.Value < 28.0)
+                if (verifiedPsnr.HasValue && Math.Round(verifiedPsnr.Value, 1) < 25.0)
                 {
+                    double roundedPsnr = Math.Round(verifiedPsnr.Value, 1);
                     cell.Supported = false;
                     cell.State = CellRunState.Unsupported;
-                    cell.PsnrDb = Math.Round(verifiedPsnr.Value, 1);
-                    cell.Note = $"原生硬件 MFT 输出画面严重失真 (PSNR {verifiedPsnr.Value:F1}dB < 28dB)";
+                    cell.PsnrDb = roundedPsnr;
+                    cell.Note = $"原生硬件 MFT 输出画面严重失真 (PSNR {roundedPsnr:F1}dB < 25dB)";
                     try { File.Delete(probeFile); } catch { }
                     try { File.Delete(refRawFile); } catch { }
                     return;

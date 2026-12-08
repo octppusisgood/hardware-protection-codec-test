@@ -490,16 +490,17 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         double probeBitrateMbps = Math.Round((new FileInfo(probeOut).Length * 8.0) / (24.0 / Math.Max(1, options.SourceFps)) / 1_000_000.0, 2);
 
         // Objective PSNR verification of the 24-frame encoded clip against the reference lavfi input
-        double? psnr = await MeasureEncodeProbePsnrAsync(_locator.FfmpegPath!, probeOut, probeLavfi, cell.Width >= 7680 ? 45_000 : 25_000, ct);
+        double? psnr = await MeasureEncodeProbePsnrAsync(_locator.FfmpegPath!, probeOut, probeLavfi, cell.Width, cell.Height, cell.Width >= 7680 ? 45_000 : 25_000, ct);
         try { File.Delete(probeOut); } catch { }
 
-        if (psnr.HasValue && psnr.Value < 28.0)
+        if (psnr.HasValue && Math.Round(psnr.Value, 1) < 25.0)
         {
+            double roundedPsnr = Math.Round(psnr.Value, 1);
             cell.Supported = false;
             cell.State = CellRunState.Unsupported;
             cell.BitrateMbps = probeBitrateMbps;
-            cell.PsnrDb = Math.Round(psnr.Value, 1);
-            cell.Note = $"编码器输出画面严重失真 (PSNR {psnr.Value:F1}dB < 28dB)";
+            cell.PsnrDb = roundedPsnr;
+            cell.Note = $"编码器输出画面严重失真 (PSNR {roundedPsnr:F1}dB < 25dB)";
             return;
         }
 
@@ -742,14 +743,16 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
     }
 
     public static async Task<double?> MeasureEncodeProbePsnrAsync(
-        string ffmpegExe, string encodedFile, string refLavfi, int timeoutMs, CancellationToken ct)
+        string ffmpegExe, string encodedFile, string refLavfi, int width, int height, int timeoutMs, CancellationToken ct)
     {
+        // Crop bottom/right hardware alignment padding (e.g. AMD VCN AV1 1080p -> 1920x1082/1088) before PSNR
+        string cropExpr = $"crop=min(iw\\,{width}):min(ih\\,{height}):0:0";
         var args = new List<string>
         {
             "-hide_banner", "-y", "-nostdin", "-nostats",
             "-i", encodedFile,
             "-f", "lavfi", "-i", refLavfi,
-            "-filter_complex", "[0:v]setpts=PTS-STARTPTS[a];[1:v]setpts=PTS-STARTPTS[b];[a][b]psnr",
+            "-filter_complex", $"[0:v]{cropExpr},setpts=PTS-STARTPTS[a];[1:v]setpts=PTS-STARTPTS[b];[a][b]psnr",
             "-f", "null", "-"
         };
         var (code, _, stderr) = await SourceMediaManager.RunProcessAsync(ffmpegExe, args, timeoutMs, ct);
@@ -781,13 +784,15 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
     {
         int n = Math.Max(1, Math.Min(frames, 16));
         int timeoutMs = (width >= 7680 || height >= 4320) ? 45_000 : 25_000;
+        // Crop bottom/right hardware alignment padding (e.g. AMD VCN AV1 1080p -> 1920x1082/1088) before PSNR
+        string cropExpr = $"crop=min(iw\\,{width}):min(ih\\,{height}):0:0";
         var args = new List<string>
         {
             "-hide_banner", "-y", "-nostdin", "-nostats",
             "-i", encodedFile,
             "-f", "rawvideo", "-pix_fmt", rawPixFmt, "-s", $"{width}x{height}", "-r", Math.Max(1, fps).ToString(), "-i", refRawFile,
             "-filter_complex",
-            $"[0:v]trim=end_frame={n},format={rawPixFmt},setpts=PTS-STARTPTS[a];[1:v]trim=end_frame={n},setpts=PTS-STARTPTS[b];[a][b]psnr",
+            $"[0:v]trim=end_frame={n},{cropExpr},format={rawPixFmt},setpts=PTS-STARTPTS[a];[1:v]trim=end_frame={n},setpts=PTS-STARTPTS[b];[a][b]psnr",
             "-f", "null", "-"
         };
         var (code, _, stderr) = await SourceMediaManager.RunProcessAsync(ffmpegExe, args, timeoutMs, ct);

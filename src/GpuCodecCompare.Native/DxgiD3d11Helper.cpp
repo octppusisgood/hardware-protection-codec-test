@@ -467,9 +467,12 @@ void FillDynamicTestFrame(
     uint32_t shift = (uint32_t)(frameIdx * 17);
     uint32_t seed = 0x9E3779B9u ^ (uint32_t)(frameIdx * 2654435761u);
 
-    auto nextNoise = [&seed]() -> int32_t {
+    // Mild film-grain dither [-3, +3] in 8-bit (scaled 4x to [-12, +12] in 10-bit) combined with
+    // moving structured blocks/bars/gradients so encoders see realistic detail without incompressible
+    // white static capping denoised VCN/QSV/NVENC encodes below 28 dB.
+    auto nextDither = [&seed]() -> int32_t {
         seed = seed * 1664525u + 1013904223u;
-        return (int32_t)((seed >> 24) & 0x1F) - 16; // [-16, +15]
+        return (int32_t)((seed >> 24) & 0x07) - 3; // [-3, +4] -> clamped small grain
     };
 
     if (chroma == CHROMA_420 && bitDepth == 8) {
@@ -481,9 +484,13 @@ void FillDynamicTestFrame(
 
         for (int y = 0; y < height; ++y) {
             uint8_t* row = yPlane + (size_t)y * width;
-            int barBase = ((y + (int)shift) >> 4) & 0x7;
+            int ys = y + (int)shift;
+            int barBase = (ys >> 4) & 0x7;
+            int yBlk = (ys >> 4) & 1;
             for (int x = 0; x < width; ++x) {
-                int v = 32 + (((x + (int)shift) * 180) / width) + (barBase * 8) + nextNoise();
+                int xs = x + (int)shift;
+                int checker = (((xs >> 4) & 1) ^ yBlk) ? 14 : -14;
+                int v = 40 + ((xs * 140) / width) + (barBase * 7) + checker + nextDither();
                 row[x] = (uint8_t)std::clamp(v, 16, 235);
             }
         }
@@ -491,8 +498,8 @@ void FillDynamicTestFrame(
         for (int y = 0; y < uvH; ++y) {
             uint8_t* row = uvPlane + (size_t)y * width;
             for (int x = 0; x < width; x += 2) {
-                int u = 80 + (((x + (int)shift) * 96) / width) + (nextNoise() >> 1);
-                int v = 80 + (((y * 2 + (int)shift) * 96) / height) + (nextNoise() >> 1);
+                int u = 80 + (((x + (int)shift) * 96) / width) + (nextDither() >> 1);
+                int v = 80 + (((y * 2 + (int)shift) * 96) / height) + (nextDither() >> 1);
                 row[x]     = (uint8_t)std::clamp(u, 16, 240);
                 row[x + 1] = (uint8_t)std::clamp(v, 16, 240);
             }
@@ -509,9 +516,13 @@ void FillDynamicTestFrame(
 
         for (int y = 0; y < height; ++y) {
             uint16_t* row = yPlane + (size_t)y * width;
-            int barBase = ((y + (int)shift) >> 4) & 0x7;
+            int ys = y + (int)shift;
+            int barBase = (ys >> 4) & 0x7;
+            int yBlk = (ys >> 4) & 1;
             for (int x = 0; x < width; ++x) {
-                int v10 = 128 + (((x + (int)shift) * 720) / width) + (barBase * 32) + (nextNoise() * 3);
+                int xs = x + (int)shift;
+                int checker = (((xs >> 4) & 1) ^ yBlk) ? 56 : -56;
+                int v10 = 160 + ((xs * 560) / width) + (barBase * 28) + checker + (nextDither() * 4);
                 row[x] = (uint16_t)(std::clamp(v10, 64, 940) << 6);
             }
         }
@@ -519,8 +530,8 @@ void FillDynamicTestFrame(
         for (int y = 0; y < uvH; ++y) {
             uint16_t* row = uvPlane + (size_t)y * width;
             for (int x = 0; x < width; x += 2) {
-                int u10 = 320 + (((x + (int)shift) * 384) / width) + (nextNoise() * 2);
-                int v10 = 320 + (((y * 2 + (int)shift) * 384) / height) + (nextNoise() * 2);
+                int u10 = 320 + (((x + (int)shift) * 384) / width) + (nextDither() * 2);
+                int v10 = 320 + (((y * 2 + (int)shift) * 384) / height) + (nextDither() * 2);
                 row[x]     = (uint16_t)(std::clamp(u10, 64, 960) << 6);
                 row[x + 1] = (uint16_t)(std::clamp(v10, 64, 960) << 6);
             }
@@ -534,11 +545,15 @@ void FillDynamicTestFrame(
         buffer.resize((size_t)width * height * 2);
         for (int y = 0; y < height; ++y) {
             uint8_t* row = buffer.data() + (size_t)y * outRowPitch;
+            int ys = y + (int)shift;
+            int yBlk = (ys >> 4) & 1;
             for (int x = 0; x < width; x += 2) {
-                int y0 = std::clamp(32 + (((x + (int)shift) * 180) / width) + nextNoise(), 16, 235);
-                int y1 = std::clamp(y0 + (nextNoise() >> 2), 16, 235);
-                int u  = std::clamp(80 + (((x + (int)shift) * 96) / width), 16, 240);
-                int v  = std::clamp(80 + (((y + (int)shift) * 96) / height), 16, 240);
+                int xs = x + (int)shift;
+                int checker = (((xs >> 4) & 1) ^ yBlk) ? 14 : -14;
+                int y0 = std::clamp(40 + ((xs * 140) / width) + checker + nextDither(), 16, 235);
+                int y1 = std::clamp(y0 + (nextDither() >> 1), 16, 235);
+                int u  = std::clamp(80 + ((xs * 96) / width), 16, 240);
+                int v  = std::clamp(80 + ((ys * 96) / height), 16, 240);
                 row[x * 2 + 0] = (uint8_t)y0;
                 row[x * 2 + 1] = (uint8_t)u;
                 row[x * 2 + 2] = (uint8_t)y1;
@@ -554,11 +569,15 @@ void FillDynamicTestFrame(
         buffer.resize((size_t)width * height * 4);
         for (int y = 0; y < height; ++y) {
             uint16_t* row = reinterpret_cast<uint16_t*>(buffer.data() + (size_t)y * outRowPitch);
+            int ys = y + (int)shift;
+            int yBlk = (ys >> 4) & 1;
             for (int x = 0; x < width; x += 2) {
-                int y0 = std::clamp(128 + (((x + (int)shift) * 720) / width) + nextNoise() * 3, 64, 940);
-                int y1 = std::clamp(y0 + nextNoise(), 64, 940);
-                int u  = std::clamp(320 + (((x + (int)shift) * 384) / width), 64, 960);
-                int v  = std::clamp(320 + (((y + (int)shift) * 384) / height), 64, 960);
+                int xs = x + (int)shift;
+                int checker = (((xs >> 4) & 1) ^ yBlk) ? 56 : -56;
+                int y0 = std::clamp(160 + ((xs * 560) / width) + checker + nextDither() * 4, 64, 940);
+                int y1 = std::clamp(y0 + nextDither() * 2, 64, 940);
+                int u  = std::clamp(320 + ((xs * 384) / width), 64, 960);
+                int v  = std::clamp(320 + ((ys * 384) / height), 64, 960);
                 row[x * 2 + 0] = (uint16_t)(y0 << 6);
                 row[x * 2 + 1] = (uint16_t)(u << 6);
                 row[x * 2 + 2] = (uint16_t)(y1 << 6);
@@ -574,10 +593,14 @@ void FillDynamicTestFrame(
         buffer.resize((size_t)width * height * 4);
         for (int y = 0; y < height; ++y) {
             uint8_t* row = buffer.data() + (size_t)y * outRowPitch;
+            int ys = y + (int)shift;
+            int yBlk = (ys >> 4) & 1;
             for (int x = 0; x < width; ++x) {
-                row[x * 4 + 0] = (uint8_t)std::clamp(80 + (((y + (int)shift) * 96) / height), 16, 240);
-                row[x * 4 + 1] = (uint8_t)std::clamp(80 + (((x + (int)shift) * 96) / width), 16, 240);
-                row[x * 4 + 2] = (uint8_t)std::clamp(32 + (((x + (int)shift) * 180) / width) + nextNoise(), 16, 235);
+                int xs = x + (int)shift;
+                int checker = (((xs >> 4) & 1) ^ yBlk) ? 14 : -14;
+                row[x * 4 + 0] = (uint8_t)std::clamp(80 + ((ys * 96) / height), 16, 240);
+                row[x * 4 + 1] = (uint8_t)std::clamp(80 + ((xs * 96) / width), 16, 240);
+                row[x * 4 + 2] = (uint8_t)std::clamp(40 + ((xs * 140) / width) + checker + nextDither(), 16, 235);
                 row[x * 4 + 3] = 255;
             }
         }
@@ -589,10 +612,14 @@ void FillDynamicTestFrame(
     buffer.resize((size_t)width * height * 4);
     for (int y = 0; y < height; ++y) {
         uint32_t* row = reinterpret_cast<uint32_t*>(buffer.data() + (size_t)y * outRowPitch);
+        int ys = y + (int)shift;
+        int yBlk = (ys >> 4) & 1;
         for (int x = 0; x < width; ++x) {
-            uint32_t u = (uint32_t)std::clamp(320 + (((x + (int)shift) * 384) / width), 64, 960);
-            uint32_t l = (uint32_t)std::clamp(128 + (((x + (int)shift) * 720) / width) + nextNoise() * 3, 64, 940);
-            uint32_t v = (uint32_t)std::clamp(320 + (((y + (int)shift) * 384) / height), 64, 960);
+            int xs = x + (int)shift;
+            int checker = (((xs >> 4) & 1) ^ yBlk) ? 56 : -56;
+            uint32_t u = (uint32_t)std::clamp(320 + ((xs * 384) / width), 64, 960);
+            uint32_t l = (uint32_t)std::clamp(160 + ((xs * 560) / width) + checker + nextDither() * 4, 64, 940);
+            uint32_t v = (uint32_t)std::clamp(320 + ((ys * 384) / height), 64, 960);
             row[x] = (3u << 30) | (v << 20) | (l << 10) | u;
         }
     }

@@ -144,11 +144,22 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
     srAttrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, FALSE);
     srAttrs->SetUINT32(MF_LOW_LATENCY, FALSE);
 
+    auto missingOsExtMsg = [&](HRESULT errHr) -> std::string {
+        const char* extName = (req->codecId == CODEC_HEVC) ? "HEVC 视频扩展"
+                            : (req->codecId == CODEC_AV1)  ? "AV1 视频扩展"
+                            : (req->codecId == CODEC_VP9)  ? "VP9 视频扩展"
+                            : "对应视频解码扩展";
+        return "硬件驱动支持 " + profileName + "，但系统未安装 Windows「" + std::string(extName) + "」(" + FormatHr(errHr) + ")；请到 Microsoft Store 安装或改用 FFmpeg 引擎";
+    };
+
     std::wstring wPath = Utf8ToWide(req->inputPathUtf8);
     ComPtr<IMFSourceReader> reader;
     hr = MFCreateSourceReaderFromURL(wPath.c_str(), srAttrs.Get(), &reader);
     if (FAILED(hr) || !reader) {
-        CopyUtf8(res->errorMessage, sizeof(res->errorMessage), "MFCreateSourceReaderFromURL 失败 (请确认已安装系统对应编解码扩展): " + FormatHr(hr));
+        CopyUtf8(res->errorMessage, sizeof(res->errorMessage),
+            (hr == MF_E_TOPO_CODEC_NOT_FOUND)
+                ? missingOsExtMsg(hr)
+                : ("MFCreateSourceReaderFromURL 失败 (请确认已安装系统对应编解码扩展): " + FormatHr(hr)));
         return S_OK;
     }
 
@@ -163,7 +174,10 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
     outType->SetGUID(MF_MT_SUBTYPE, wantedPix);
     hr = reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.Get());
     if (FAILED(hr)) {
-        CopyUtf8(res->errorMessage, sizeof(res->errorMessage), "MF 原生解码器拒绝目标像素格式/未安装对应系统扩展: " + FormatHr(hr));
+        CopyUtf8(res->errorMessage, sizeof(res->errorMessage),
+            (hr == MF_E_TOPO_CODEC_NOT_FOUND)
+                ? missingOsExtMsg(hr)
+                : ("MF 原生解码器拒绝目标像素格式/未安装对应系统扩展: " + FormatHr(hr)));
         return S_OK;
     }
 

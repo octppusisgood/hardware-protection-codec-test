@@ -6,7 +6,7 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
 
 NATIVE_API void NativeGetEngineVersion(char* buf, int32_t bufLen) {
     if (!buf || bufLen <= 0) return;
-    CopyUtf8(buf, (size_t)bufLen, "Windows Native D3D11 Video + Media Foundation HW MFT v1.1 (x64)");
+    CopyUtf8(buf, (size_t)bufLen, "Windows Native D3D11 Video + Media Foundation HW MFT v1.2 (x64)");
 }
 
 NATIVE_API void NativeRequestStop(int32_t stop) {
