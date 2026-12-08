@@ -1,0 +1,124 @@
+name: Release Portable Build
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v2.0.8)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup MSBuild (MSVC x64)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Native C++20 DLL, .NET 10 WPF App & Tests
+        shell: pwsh
+        run: .\build.ps1 -Configuration Release -RunTests
+
+      - name: Publish Portable Single-File Package & ZIP
+        id: pkg
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG.Trim() } else { $env:GITHUB_REF_NAME.Trim() }
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw "Release tag is empty." }
+
+          $pubDir = Join-Path $PWD "artifacts\publish"
+          $pkgDir = Join-Path $PWD "artifacts\pkg\GpuCodecCompare-$tag-win-x64"
+          $zipPath = Join-Path $PWD "artifacts\GpuCodecCompare-$tag-win-x64.zip"
+
+          if (Test-Path "artifacts") { Remove-Item -Recurse -Force "artifacts" }
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+
+          dotnet publish src\GpuCodecCompare.App\GpuCodecCompare.App.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=None -p:DebugSymbols=false `
+            -o $pubDir
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+
+          $exeSrc = Join-Path $pubDir "GpuCodecCompare.exe"
+          $dllSrc = Join-Path $PWD "src\GpuCodecCompare.Native\bin\Release\GpuCodecNative.dll"
+          if (-not (Test-Path $exeSrc)) { throw "Missing published executable: $exeSrc" }
+          if (-not (Test-Path $dllSrc)) { throw "Missing native DLL: $dllSrc" }
+
+          $exeSize = (Get-Item $exeSrc).Length
+          if ($exeSize -le 30MB) { throw "Published GpuCodecCompare.exe is unexpectedly small: $exeSize bytes" }
+
+          Copy-Item $exeSrc $pkgDir -Force
+          Copy-Item $dllSrc $pkgDir -Force
+          Copy-Item "使用说明.txt" $pkgDir -Force
+          Copy-Item "版本说明.txt" $pkgDir -Force
+          Copy-Item "POWER-THIRD-PARTY-NOTICES.txt" $pkgDir -Force
+
+          Compress-Archive -Path $pkgDir -DestinationPath $zipPath -Force
+          if (-not (Test-Path $zipPath)) { throw "Failed to create archive: $zipPath" }
+          Write-Host "Packaged $zipPath ($([Math]::Round((Get-Item $zipPath).Length / 1MB, 2)) MB)"
+
+      - name: Extract Release Notes from 版本说明.txt
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_TAG.Trim() } else { $env:GITHUB_REF_NAME.Trim() }
+          $raw = Get-Content -Path "版本说明.txt" -Raw -Encoding UTF8
+          $escapedTag = [regex]::Escape($tag)
+          $pattern = "(?ms)^版本说明\s*—\s*${escapedTag}[^\r\n]*\r?\n=+\r?\n(.*?)(?=\r?\n-{10,}|\z)"
+          $m = [regex]::Match($raw, $pattern)
+
+          $title = "GpuCodecCompare $tag"
+          if ($m.Success) {
+            $headerLine = ($m.Value -split "\r?\n")[0].Trim()
+            $title = $headerLine -replace '^版本说明\s*—\s*', ''
+            $bodySection = $m.Groups[1].Value.Trim()
+          } else {
+            $bodySection = "Release $tag"
+          }
+
+          $notesLines = @(
+            $bodySection
+            ""
+            "### 便携版使用说明"
+            "- 下载并解压 ``GpuCodecCompare-$tag-win-x64.zip`` 后直接运行 ``GpuCodecCompare.exe``。"
+            "- 本压缩包已内置 .NET 10 运行时（单文件自包含）与原生硬件引擎 ``GpuCodecNative.dll``，无需额外安装 .NET 运行时。"
+          )
+          $notes = $notesLines -join "`n"
+
+          Set-Content -Path "artifacts\release_notes.md" -Value $notes -Encoding UTF8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding UTF8 -Append
+          "title=$title" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding UTF8 -Append
+          Write-Host "Release tag: $tag"
+          Write-Host "Release title: $title"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.title }}
+          body_path: artifacts/release_notes.md
+          files: artifacts/GpuCodecCompare-*.zip
+          fail_on_unmatched_files: true

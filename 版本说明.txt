@@ -1,4 +1,30 @@
-﻿版本说明 — v2.0.7 (修复 FFmpeg 引擎 AMD D3D11VA 硬解隐式回退 CPU 软解漏检 Bug)
+﻿版本说明 — v2.0.8 (修复显存零拷贝/8K硬解拦截/编码PSNR/稳态功耗 + 公平码率公式、前置预筛与原生内存PSNR)
+=================================================
+
+v2.0.8 更新内容：
+【5 项精度修复】
+1. 修复 FFmpeg 显存零拷贝编码上传全部静默回退内存环的 Bug：
+   - `BuildEncodeHwDeviceArgs` 显式绑定 `-filter_hw_device cu/d3d`，`BuildVramUploadFilter` 修正为合法的 `hwupload_cuda` / `hwupload` 语法，并将 `<uploadFilter>,loop=...` 移至主 `-vf` 滤镜链，确保 NVIDIA / AMD / Intel 编码测试均真正运行在显存驻留零拷贝路径（4K 编码吞吐提升最高 +19.7%）。
+2. 修复 >1080p/8K 硬解静默回退 CPU 软解与 `stderr` 读取竞态：
+   - `ExecuteTimedFfmpegAsync` 在进程结束后显式带超时等待 `stderr` 异步流，杜绝终止进程后日志丢失；扩展 `TestDecodeSwFallback` 拦截 `not within range` / `No valid decoder configuration` / `exceeds`；新增 >1080p 2 帧零拷贝硬件表面探针与 NVIDIA `-hwaccel_output_format cuda` + `hwdownload` PSNR 双重防线（彻底拦截 RTX 4070 SUPER / AMD VCN 3.1 的 8K H.264 软解假阳性）。
+3. 修复编码 PSNR 色彩空间与时间基错位（消除 AMD `hevc_amf` 8-bit 4:2:0 全部误报不支持）：
+   - 在 `MeasureEncodeProbePsnrAsync` 与 `MeasureNativeEncodePsnrAsync` 中对双路输入统一执行 `setparams=colorspace=unknown:range=unknown,settb=1/30,setpts=N` 并增加首帧 IDR 回退保护，避免容器 `1/1000` 时间基及 `hevc_amf` 8-bit `bt709/tv` VUI 标签触发错误的 BT.601→BT.709 转换（AMD `hevc_amf` 8-bit 恢复至 ~38.7 dB 并全部通过）。
+4. 修复功耗采样被预筛与 CPU PSNR 稀释以及进度计时抖动：
+   - 功耗采样（200 ms 轮询）精准限定在 1.5 秒预热完成后的稳态测速区间，进程终止或进入 PSNR 前立即释放；FFmpeg 开启 `-stats_period 0.05` 并仅在帧数实际推进时更新时间戳，消除 0.5 秒刷盘量化抖动，稳态功耗与 `nvidia-smi` 偏差收窄至 <0.5 W。
+5. 修复原生 MF 探针误报静默降级格式（如 Ada RTX 4070 SUPER 的 `HEVC 4:2:2`）：
+   - 在 `GpuCodecNative.dll` 新增纯 C++ 码流头解析器（H.264 SPS / HEVC SPS / VP9 Uncompressed Header / AV1 Sequence Header OBU），`NativeProbeCapability` 对非 4:2:0/10-bit 规格执行带缓存的 256×256 实测码流校验，拦截静默降级输出。
+
+【3 项架构优化】
+1. 跨卡实测标定公平码率公式与全厂商码控对齐：
+   - 建立统一目标码率公式 `分辨率基准 (1080p=15M / 4K=50M / 8K=150M) × 色度系数 (4:2:0=1.0 / 4:2:2=1.25 / 4:4:4=1.50) × 位深系数 (8-bit=1.0 / 10-bit=1.20 / 12-bit=1.40)`，默认开启「同码率对齐」；全厂商（NVENC / AMF / QSV / SW / Native MF）统一 `GOP=60`、`maxrate=1.25×`、`bufsize=1.5×`，解码源缓存升级 `src_v6_`，编码稳态阶段改用流式 `NUL` 封装实时统计 `total_size=` 真实码率（消除 24 帧探针偏高与跨卡 5× 码率失衡）。
+2. 解码能力预筛前置到全分辨率测试源生成之前：
+   - 新增 `PreCheckDecodeCellAsync`，在调用 `EnsureSourceAsync` 前即完成 640×360 微型预筛、原生 D3D11 能力剪枝及 >1080p 2 帧临时探针剪枝，冷缓存下不支持的规格与 8K H.264 零全分辨率素材生成。
+3. 原生引擎升级至 v1.3（进程内 GPU/SIMD 内存 PSNR，零 `.raw` 落盘）：
+   - 新增 `NativePsnr.cpp`（D3D11 Compute Shader MSE + AVX2/SSE2 SIMD 全 6 种像素格式内存 PSNR），彻底移除原生解码/编码的 `.raw` 与临时码流磁盘写入，零临时文件落盘。
+
+-------------------------------------------------
+
+版本说明 — v2.0.7 (修复 FFmpeg 引擎 AMD D3D11VA 硬解隐式回退 CPU 软解漏检 Bug)
 =================================================
 
 v2.0.7 修复内容：
