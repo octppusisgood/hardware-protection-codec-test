@@ -22,6 +22,8 @@ public partial class OsdOverlayWindow : Window
     private static readonly SolidColorBrush HwFg = new(Color.FromRgb(52, 211, 153));
     private static readonly SolidColorBrush SwBg = new(Color.FromRgb(74, 46, 12));
     private static readonly SolidColorBrush SwFg = new(Color.FromRgb(251, 191, 36));
+    private static readonly SolidColorBrush RenderBg = new(Color.FromRgb(59, 26, 84));
+    private static readonly SolidColorBrush RenderFg = new(Color.FromRgb(192, 132, 252));
     private static readonly SolidColorBrush IdleBg = new(Color.FromRgb(31, 41, 55));
     private static readonly SolidColorBrush IdleFg = new(Color.FromRgb(156, 163, 175));
 
@@ -39,15 +41,30 @@ public partial class OsdOverlayWindow : Window
     {
         switch (snap.Mode)
         {
-            case OsdDecodeMode.Hardware:
+            case OsdDecodeMode.HardwareDecode:
                 ModeBadgeBorder.Background = HwBg;
                 ModeBadgeText.Foreground = HwFg;
                 ModeBadgeText.Text = "✅ 硬件解码";
                 break;
-            case OsdDecodeMode.Software:
+            case OsdDecodeMode.HardwareEncode:
+                ModeBadgeBorder.Background = HwBg;
+                ModeBadgeText.Foreground = HwFg;
+                ModeBadgeText.Text = "✅ 硬件编码";
+                break;
+            case OsdDecodeMode.HardwareCodecBoth:
+                ModeBadgeBorder.Background = HwBg;
+                ModeBadgeText.Foreground = HwFg;
+                ModeBadgeText.Text = "✅ 硬件编解码";
+                break;
+            case OsdDecodeMode.SoftwareDecode:
                 ModeBadgeBorder.Background = SwBg;
                 ModeBadgeText.Foreground = SwFg;
                 ModeBadgeText.Text = "⚠ CPU 软解";
+                break;
+            case OsdDecodeMode.GpuRender3D:
+                ModeBadgeBorder.Background = RenderBg;
+                ModeBadgeText.Foreground = RenderFg;
+                ModeBadgeText.Text = "🎨 GPU 3D/渲染";
                 break;
             default:
                 ModeBadgeBorder.Background = IdleBg;
@@ -64,10 +81,11 @@ public partial class OsdOverlayWindow : Window
         else
             PowerValueText.Text = "N/A";
 
-        DecodeValueText.Text = snap.Mode == OsdDecodeMode.Software
+        DecodeValueText.Text = snap.Mode == OsdDecodeMode.SoftwareDecode
             ? "软解"
             : (snap.DecodePercent >= 0 ? $"{snap.DecodePercent:0.#}%" : "--");
         EncodeValueText.Text = snap.EncodePercent >= 0 ? $"{snap.EncodePercent:0.#}%" : "--";
+        Render3DValueText.Text = snap.Render3DPercent >= 0 ? $"{snap.Render3DPercent:0.#}%" : "--";
 
         ProcessLineText.Text = string.IsNullOrWhiteSpace(snap.ActiveProcessText)
             ? "活跃进程 · 空闲"

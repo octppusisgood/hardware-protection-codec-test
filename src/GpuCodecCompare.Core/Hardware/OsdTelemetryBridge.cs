@@ -29,8 +29,11 @@ public sealed record ParsedCodecSpec(
 public enum OsdDecodeMode
 {
     Idle,
-    Hardware,
-    Software
+    HardwareDecode,
+    HardwareEncode,
+    HardwareCodecBoth,
+    SoftwareDecode,
+    GpuRender3D
 }
 
 public sealed record OsdDisplaySnapshot(
@@ -42,6 +45,7 @@ public sealed record OsdDisplaySnapshot(
     string PowerSource,
     double DecodePercent,
     double EncodePercent,
+    double Render3DPercent,
     string ActiveProcessText,
     StreamVideoSnapshot? Stream,
     bool BridgeListening);

@@ -1241,10 +1241,10 @@ namespace GpuCodecCompare.Power
     }
     internal sealed class EngineTotals
     {
-        internal bool DecodeAvailable, EncodeAvailable, SharedAvailable;
-        internal double Decode, Encode, Shared;
+        internal bool DecodeAvailable, EncodeAvailable, SharedAvailable, Render3DAvailable;
+        internal double Decode, Encode, Shared, Render3D;
         internal string DecodeReason = "驱动未提供独立解码引擎计数器", EncodeReason = "驱动未提供独立编码引擎计数器";
-        internal string ActiveDecodeProcess = "", ActiveEncodeProcess = "";
+        internal string ActiveDecodeProcess = "", ActiveEncodeProcess = "", Active3DProcess = "";
     }
     internal sealed class EngineSampler
     {
@@ -1263,8 +1263,10 @@ namespace GpuCodecCompare.Power
         }
         internal static EngineTotals Aggregate(IEnumerable<EnginePoint> points, string luid)
         {
-            var decode = new Dictionary<string, double>(); var encode = new Dictionary<string, double>(); var shared = new Dictionary<string, double>();
+            var decode = new Dictionary<string, double>(); var encode = new Dictionary<string, double>();
+            var shared = new Dictionary<string, double>(); var render3d = new Dictionary<string, double>();
             var decodeByPid = new Dictionary<int, double>(); var encodeByPid = new Dictionary<int, double>();
+            var render3dByPid = new Dictionary<int, double>();
             var totals = new EngineTotals();
             foreach (var point in points)
             {
@@ -1273,13 +1275,22 @@ namespace GpuCodecCompare.Power
                 if (!match.Success) continue;
                 string type = match.Groups[3].Value.Replace(" ", "").Replace("_", "").ToLowerInvariant();
                 bool dec = type.Contains("decode"), enc = type.Contains("encode"), common = type.Contains("codec") || (dec && enc);
-                if (!dec && !enc && !common) continue;
+                bool is3d = type == "3d" || type.Contains("videoprocessing") || type.Contains("compute");
+                if (!dec && !enc && !common && !is3d) continue;
                 if (dec && !common) totals.DecodeReason = "采样预热中";
                 if (enc && !common) totals.EncodeReason = "采样预热中";
                 if (!point.Ready || double.IsNaN(point.Percent) || double.IsInfinity(point.Percent) || point.Percent < 0) continue;
-                var values = common ? shared : dec ? decode : encode;
+
                 string engine = match.Groups[1].Value + ":" + match.Groups[2].Value;
-                double sum; values.TryGetValue(engine, out sum); values[engine] = sum + point.Percent;
+                if (dec || enc || common)
+                {
+                    var values = common ? shared : dec ? decode : encode;
+                    double sum; values.TryGetValue(engine, out sum); values[engine] = sum + point.Percent;
+                }
+                else if (is3d)
+                {
+                    double sum; render3d.TryGetValue(engine, out sum); render3d[engine] = sum + point.Percent;
+                }
 
                 if (point.Percent >= 0.5)
                 {
@@ -1288,6 +1299,7 @@ namespace GpuCodecCompare.Power
                     {
                         if (dec || common) { decodeByPid.TryGetValue(pid, out double dp); decodeByPid[pid] = dp + point.Percent; }
                         if (enc || common) { encodeByPid.TryGetValue(pid, out double ep); encodeByPid[pid] = ep + point.Percent; }
+                        if (is3d) { render3dByPid.TryGetValue(pid, out double rp); render3dByPid[pid] = rp + point.Percent; }
                     }
                 }
             }
@@ -1295,12 +1307,16 @@ namespace GpuCodecCompare.Power
             foreach (double value in decode.Values) { totals.DecodeAvailable = true; totals.Decode = Math.Max(totals.Decode, Math.Min(100, value)); }
             foreach (double value in encode.Values) { totals.EncodeAvailable = true; totals.Encode = Math.Max(totals.Encode, Math.Min(100, value)); }
             foreach (double value in shared.Values) { totals.SharedAvailable = true; totals.Shared = Math.Max(totals.Shared, Math.Min(100, value)); }
+            foreach (double value in render3d.Values) { totals.Render3DAvailable = true; totals.Render3D = Math.Max(totals.Render3D, Math.Min(100, value)); }
             int topDecPid = 0; double topDecVal = 0;
             foreach (var kv in decodeByPid) if (kv.Value > topDecVal) { topDecVal = kv.Value; topDecPid = kv.Key; }
             int topEncPid = 0; double topEncVal = 0;
             foreach (var kv in encodeByPid) if (kv.Value > topEncVal) { topEncVal = kv.Value; topEncPid = kv.Key; }
+            int top3dPid = 0; double top3dVal = 0;
+            foreach (var kv in render3dByPid) if (kv.Value > top3dVal) { top3dVal = kv.Value; top3dPid = kv.Key; }
             if (topDecPid > 0) totals.ActiveDecodeProcess = ResolveProcessName(topDecPid);
             if (topEncPid > 0) totals.ActiveEncodeProcess = ResolveProcessName(topEncPid);
+            if (top3dPid > 0) totals.Active3DProcess = ResolveProcessName(top3dPid);
             if (totals.DecodeAvailable) totals.DecodeReason = "整卡所有进程合计，同类中最忙的解码引擎";
             if (totals.EncodeAvailable) totals.EncodeReason = "整卡所有进程合计，同类中最忙的编码引擎";
             return totals;
@@ -1381,10 +1397,14 @@ namespace GpuCodecCompare.Power
         public double EncodePercent { get; internal set; }
         public bool SharedAvailable { get; internal set; }
         public double SharedPercent { get; internal set; }
+        public bool Render3DAvailable { get; internal set; }
+        public double Render3DPercent { get; internal set; }
         public string ActiveDecodeProcess { get; internal set; } = "";
         public string ActiveEncodeProcess { get; internal set; } = "";
+        public string Active3DProcess { get; internal set; } = "";
         public double EffectiveDecodePercent => DecodeAvailable ? DecodePercent : (SharedAvailable ? SharedPercent : 0);
         public double EffectiveEncodePercent => EncodeAvailable ? EncodePercent : (SharedAvailable ? SharedPercent : 0);
+        public double Effective3DPercent => Render3DAvailable ? Render3DPercent : 0;
     }
 
     public sealed class MultiGpuEngineMonitor
@@ -1407,8 +1427,11 @@ namespace GpuCodecCompare.Power
                         EncodePercent = kv.Value.Encode,
                         SharedAvailable = kv.Value.SharedAvailable,
                         SharedPercent = kv.Value.Shared,
+                        Render3DAvailable = kv.Value.Render3DAvailable,
+                        Render3DPercent = kv.Value.Render3D,
                         ActiveDecodeProcess = kv.Value.ActiveDecodeProcess ?? "",
-                        ActiveEncodeProcess = kv.Value.ActiveEncodeProcess ?? ""
+                        ActiveEncodeProcess = kv.Value.ActiveEncodeProcess ?? "",
+                        Active3DProcess = kv.Value.Active3DProcess ?? ""
                     };
                 }
             }

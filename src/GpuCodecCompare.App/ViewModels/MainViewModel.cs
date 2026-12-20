@@ -226,9 +226,21 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             PowerSource: "",
             DecodePercent: 0,
             EncodePercent: 0,
+            Render3DPercent: 0,
             ActiveProcessText: "活跃进程 · 检测中...",
             Stream: _osdBridge.GetLatestSnapshot(),
             BridgeListening: _osdBridge.IsListening);
+    }
+
+    private static bool IsKnownLocalVideoPlayer(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName)) return false;
+        string p = processName.ToLowerInvariant();
+        return p.Contains("media.player") || p == "video.ui" || p.Contains("potplayer")
+            || p == "vlc" || p == "mpv" || p.StartsWith("mpc-hc") || p.StartsWith("mpc-be")
+            || p == "ffplay" || p == "wmplayer" || p == "kodi" || p.Contains("bilibili")
+            || p.Contains("qqlive") || p.Contains("qyclient") || p.Contains("youku")
+            || p.Contains("kmplayer") || p.Contains("gom") || p.Contains("iina");
     }
 
     private OsdDisplaySnapshot BuildIndependentOsdSnapshot(
@@ -236,7 +248,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         Dictionary<string, GpuCodecCompare.Power.MultiGpuEngineSnapshot> engineMap,
         StreamVideoSnapshot? stream)
     {
-        // 1. Find the physical GPU currently doing hardware decode (independent of SelectedGpu!).
+        // 1. Scan ALL physical GPUs simultaneously (independent of SelectedGpu!).
         GpuTargetInfo? activeDecGpu = null;
         GpuCodecCompare.Power.MultiGpuEngineSnapshot? activeDecEng = null;
         double bestDec = 0;
@@ -245,64 +257,43 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         GpuCodecCompare.Power.MultiGpuEngineSnapshot? activeEncEng = null;
         double bestEnc = 0;
 
+        GpuTargetInfo? active3dGpu = null;
+        GpuCodecCompare.Power.MultiGpuEngineSnapshot? active3dEng = null;
+        double best3d = 0;
+
         foreach (var gpu in hwGpus)
         {
             if (!engineMap.TryGetValue(gpu.LuidString, out var eng)) continue;
-            if (eng.EffectiveDecodePercent > bestDec)
-            {
-                bestDec = eng.EffectiveDecodePercent;
-                activeDecGpu = gpu;
-                activeDecEng = eng;
-            }
-            if (eng.EffectiveEncodePercent > bestEnc)
-            {
-                bestEnc = eng.EffectiveEncodePercent;
-                activeEncGpu = gpu;
-                activeEncEng = eng;
-            }
+            if (eng.EffectiveDecodePercent > bestDec) { bestDec = eng.EffectiveDecodePercent; activeDecGpu = gpu; activeDecEng = eng; }
+            if (eng.EffectiveEncodePercent > bestEnc) { bestEnc = eng.EffectiveEncodePercent; activeEncGpu = gpu; activeEncEng = eng; }
+            if (eng.Effective3DPercent > best3d) { best3d = eng.Effective3DPercent; active3dGpu = gpu; active3dEng = eng; }
         }
 
-        // Case A: A physical GPU is actively hardware-decoding (>= 1%)
+        // Case A: Active GPU hardware decode (and optionally hardware encode simultaneously, e.g., video editor export)
         if (activeDecGpu != null && activeDecEng != null && bestDec >= 1.0)
         {
             var pwr = _powerService.ReadOnce(activeDecGpu);
+            bool alsoEnc = activeDecEng.EffectiveEncodePercent >= 1.0;
             var procs = new List<string>();
             if (!string.IsNullOrEmpty(activeDecEng.ActiveDecodeProcess)) procs.Add($"硬解: {activeDecEng.ActiveDecodeProcess}");
             if (!string.IsNullOrEmpty(activeDecEng.ActiveEncodeProcess)) procs.Add($"硬编: {activeDecEng.ActiveEncodeProcess}");
             string procText = procs.Count > 0 ? $"活跃进程 · {string.Join(" | ", procs)}" : "活跃进程 · 硬件解码活跃";
             return new OsdDisplaySnapshot(
-                Mode: OsdDecodeMode.Hardware,
+                Mode: alsoEnc ? OsdDecodeMode.HardwareCodecBoth : OsdDecodeMode.HardwareDecode,
                 HardwareName: activeDecGpu.ShortName,
-                PowerLabel: "解码显卡功耗",
+                PowerLabel: alsoEnc ? "编解码卡功耗" : "解码显卡功耗",
                 PowerAvailable: pwr.Available,
                 PowerWatts: pwr.Watts,
                 PowerSource: pwr.Available ? pwr.Source : pwr.Reason,
                 DecodePercent: bestDec,
                 EncodePercent: activeDecEng.EffectiveEncodePercent,
+                Render3DPercent: activeDecEng.Effective3DPercent,
                 ActiveProcessText: procText,
                 Stream: stream,
                 BridgeListening: _osdBridge.IsListening);
         }
 
-        // Case B: No GPU is decoding, but a browser video is actively playing -> CPU Software Decode!
-        if (stream != null && !stream.IsPaused)
-        {
-            var cpuPwr = _powerService.ReadCpuPackagePower();
-            return new OsdDisplaySnapshot(
-                Mode: OsdDecodeMode.Software,
-                HardwareName: _cpuModelName,
-                PowerLabel: "CPU封装功耗",
-                PowerAvailable: cpuPwr.Available,
-                PowerWatts: cpuPwr.Watts,
-                PowerSource: cpuPwr.Available ? cpuPwr.Source : cpuPwr.Reason,
-                DecodePercent: 0,
-                EncodePercent: bestEnc,
-                ActiveProcessText: "所有显卡硬解均为 0%，当前由 CPU 软件解码",
-                Stream: stream,
-                BridgeListening: _osdBridge.IsListening);
-        }
-
-        // Case C: Idle (or encode-only activity without video playback)
+        // Case B: Active GPU hardware encode only (e.g., Premiere/Resolve/Jianying/OBS exporting)
         if (activeEncGpu != null && activeEncEng != null && bestEnc >= 1.0)
         {
             var pwr = _powerService.ReadOnce(activeEncGpu);
@@ -310,7 +301,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 ? $"活跃进程 · 硬编: {activeEncEng.ActiveEncodeProcess}"
                 : "活跃进程 · 硬件编码活跃";
             return new OsdDisplaySnapshot(
-                Mode: OsdDecodeMode.Hardware,
+                Mode: OsdDecodeMode.HardwareEncode,
                 HardwareName: activeEncGpu.ShortName,
                 PowerLabel: "编码显卡功耗",
                 PowerAvailable: pwr.Available,
@@ -318,6 +309,52 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 PowerSource: pwr.Available ? pwr.Source : pwr.Reason,
                 DecodePercent: 0,
                 EncodePercent: bestEnc,
+                Render3DPercent: activeEncEng.Effective3DPercent,
+                ActiveProcessText: procText,
+                Stream: stream,
+                BridgeListening: _osdBridge.IsListening);
+        }
+
+        // Case C: Browser video actively playing OR local video player rendering with 0% GPU hardware decode -> CPU Software Decode!
+        bool localPlayerSw = active3dEng != null && best3d >= 2.0 && IsKnownLocalVideoPlayer(active3dEng.Active3DProcess);
+        if ((stream != null && !stream.IsPaused) || localPlayerSw)
+        {
+            var cpuPwr = _powerService.ReadCpuPackagePower();
+            string procText = localPlayerSw
+                ? $"本地播放器软解 · {active3dEng!.Active3DProcess} (渲染卡 {active3dGpu?.ShortName} 3D {best3d:0.#}%)"
+                : "所有显卡硬解均为 0%，当前由 CPU 软件解码";
+            return new OsdDisplaySnapshot(
+                Mode: OsdDecodeMode.SoftwareDecode,
+                HardwareName: _cpuModelName,
+                PowerLabel: "CPU封装功耗",
+                PowerAvailable: cpuPwr.Available,
+                PowerWatts: cpuPwr.Watts,
+                PowerSource: cpuPwr.Available ? cpuPwr.Source : cpuPwr.Reason,
+                DecodePercent: 0,
+                EncodePercent: 0,
+                Render3DPercent: best3d,
+                ActiveProcessText: procText,
+                Stream: stream,
+                BridgeListening: _osdBridge.IsListening);
+        }
+
+        // Case D: Active GPU 3D/Compute rendering (e.g., DaVinci/PR color grading, Jianying preview, games)
+        if (active3dGpu != null && active3dEng != null && best3d >= 5.0)
+        {
+            var pwr = _powerService.ReadOnce(active3dGpu);
+            string procText = !string.IsNullOrEmpty(active3dEng.Active3DProcess)
+                ? $"活跃进程 · 3D/渲染: {active3dEng.Active3DProcess}"
+                : "活跃进程 · GPU 3D/计算活跃";
+            return new OsdDisplaySnapshot(
+                Mode: OsdDecodeMode.GpuRender3D,
+                HardwareName: active3dGpu.ShortName,
+                PowerLabel: "渲染显卡功耗",
+                PowerAvailable: pwr.Available,
+                PowerWatts: pwr.Watts,
+                PowerSource: pwr.Available ? pwr.Source : pwr.Reason,
+                DecodePercent: 0,
+                EncodePercent: 0,
+                Render3DPercent: best3d,
                 ActiveProcessText: procText,
                 Stream: stream,
                 BridgeListening: _osdBridge.IsListening);
@@ -329,9 +366,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             PowerLabel: "实时功耗",
             PowerAvailable: false,
             PowerWatts: 0,
-            PowerSource: "播放视频后自动锁定实际解码硬件",
+            PowerSource: "播放视频或渲染时自动锁定活跃硬件",
             DecodePercent: 0,
             EncodePercent: 0,
+            Render3DPercent: best3d,
             ActiveProcessText: "活跃进程 · 空闲",
             Stream: stream,
             BridgeListening: _osdBridge.IsListening);
