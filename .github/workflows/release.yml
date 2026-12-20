@@ -73,6 +73,7 @@ jobs:
           Copy-Item "使用说明.txt" $pkgDir -Force
           Copy-Item "版本说明.txt" $pkgDir -Force
           Copy-Item "POWER-THIRD-PARTY-NOTICES.txt" $pkgDir -Force
+          if (Test-Path "browser-extension") { Copy-Item "browser-extension" (Join-Path $pkgDir "browser-extension") -Recurse -Force }
 
           Compress-Archive -Path $pkgDir -DestinationPath $zipPath -Force
           if (-not (Test-Path $zipPath)) { throw "Failed to create archive: $zipPath" }

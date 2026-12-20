@@ -1,0 +1,93 @@
+<Window x:Class="GpuCodecCompare.App.Views.OsdOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="GPU 编解码实时 OSD"
+        Width="316" SizeToContent="Height"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize"
+        FontFamily="Microsoft YaHei UI, Segoe UI">
+    <Border Background="#E00D1117" BorderBrush="#4058A6FF" BorderThickness="1" CornerRadius="10" Padding="12,9"
+            MouseLeftButtonDown="OnDragMouseDown">
+        <StackPanel>
+            <!-- Top Row: GPU Name + Controls -->
+            <Grid Margin="0,0,0,6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="GpuTitleText" Text="GPU 实时监控" FontSize="12" FontWeight="Bold" Foreground="#E6EDF3"
+                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                    <Button x:Name="ExtFolderBtn" Content="扩展" FontSize="10.5" Padding="6,2" Margin="4,0,0,0"
+                            Background="#21262D" Foreground="#8B949E" BorderBrush="#30363D" BorderThickness="1"
+                            Cursor="Hand" Click="OnOpenExtFolderClick"
+                            ToolTip="打开浏览器扩展目录（Chrome/Edge 加载后可显示流媒体编码格式与位深）"/>
+                    <Button x:Name="ClickThroughBtn" Content="穿透" FontSize="10.5" Padding="6,2" Margin="4,0,0,0"
+                            Background="#21262D" Foreground="#8B949E" BorderBrush="#30363D" BorderThickness="1"
+                            Cursor="Hand" Click="OnClickThroughClick"
+                            ToolTip="开启鼠标穿透（可在主界面再次点击「📺 悬浮 OSD」解除穿透或关闭）"/>
+                    <Button Content="✕" FontSize="10.5" Padding="6,2" Margin="4,0,0,0"
+                            Background="#21262D" Foreground="#F85149" BorderBrush="#30363D" BorderThickness="1"
+                            Cursor="Hand" Click="OnCloseClick" ToolTip="关闭悬浮 OSD"/>
+                </StackPanel>
+            </Grid>
+
+            <!-- Power & Engine Row -->
+            <Grid Margin="0,0,0,6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="1.05*"/>
+                    <ColumnDefinition Width="6"/>
+                    <ColumnDefinition Width="1*"/>
+                    <ColumnDefinition Width="6"/>
+                    <ColumnDefinition Width="1*"/>
+                </Grid.ColumnDefinitions>
+
+                <Border Grid.Column="0" Background="#161B22" CornerRadius="6" Padding="7,5">
+                    <StackPanel>
+                        <TextBlock Text="实时功耗" FontSize="10" Foreground="#8B949E"/>
+                        <TextBlock x:Name="PowerValueText" Text="--" FontSize="16" FontWeight="Bold" Foreground="#F59E0B" FontFamily="Consolas"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Grid.Column="2" Background="#161B22" CornerRadius="6" Padding="7,5">
+                    <StackPanel>
+                        <TextBlock Text="硬解占用" FontSize="10" Foreground="#8B949E"/>
+                        <TextBlock x:Name="DecodeValueText" Text="--" FontSize="15" FontWeight="Bold" Foreground="#38BDF8" FontFamily="Consolas"/>
+                    </StackPanel>
+                </Border>
+
+                <Border Grid.Column="4" Background="#161B22" CornerRadius="6" Padding="7,5">
+                    <StackPanel>
+                        <TextBlock Text="硬编占用" FontSize="10" Foreground="#8B949E"/>
+                        <TextBlock x:Name="EncodeValueText" Text="--" FontSize="15" FontWeight="Bold" Foreground="#34D399" FontFamily="Consolas"/>
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- Active Process & Power Source -->
+            <TextBlock x:Name="ProcessLineText" Text="硬解进程: 空闲" FontSize="11" Foreground="#9CA3AF"
+                       TextTrimming="CharacterEllipsis" Margin="0,0,0,6"/>
+
+            <!-- Streaming Video Codec Info Card -->
+            <Border Background="#161B22" BorderBrush="#26303C" BorderThickness="1" CornerRadius="6" Padding="8,6">
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="流媒体视频编码" FontSize="10" Foreground="#8B949E"/>
+                        <TextBlock x:Name="SiteHostText" Grid.Column="1" Text="未连接扩展" FontSize="10" Foreground="#58A6FF"/>
+                    </Grid>
+                    <TextBlock x:Name="CodecSpecText" Text="等待网页视频播放..." FontSize="13.5" FontWeight="Bold"
+                               Foreground="#E6EDF3" Margin="0,2,0,1" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock x:Name="ResFpsText" Text="安装附带浏览器扩展可显示 AV1/HEVC/VP9/H.264 与位深" FontSize="10.5"
+                               Foreground="#8B949E" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+            </Border>
+
+            <TextBlock x:Name="PowerSourceText" Text="" FontSize="9.5" Foreground="#6E7681"
+                       Margin="0,5,0,0" TextTrimming="CharacterEllipsis"/>
+        </StackPanel>
+    </Border>
+</Window>

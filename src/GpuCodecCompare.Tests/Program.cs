@@ -227,6 +227,15 @@ Assert(AppAutoUpdater.ParseVersionTag("v2.3.0") == new Version(2, 3, 0) &&
        AppAutoUpdater.ParseVersionTag("2.2.2") == new Version(2, 2, 2) &&
        AppAutoUpdater.ParseVersionTag("v2.3.0") > AppAutoUpdater.ParseVersionTag("v2.2.2"),
     "AppAutoUpdater.ParseVersionTag parses and compares GitHub release tags accurately");
+var av1Spec = OsdTelemetryBridge.ParseCodecString("video/mp4; codecs=\"av01.0.08M.10.0.110.09.16.09.0\"");
+var hevcSpec = OsdTelemetryBridge.ParseCodecString("video/mp4; codecs=\"hev1.2.4.L150.B0\"");
+var vp9Spec = OsdTelemetryBridge.ParseCodecString("video/webm; codecs=\"vp09.02.10.10.01.09.16.09.01\"");
+var avcSpec = OsdTelemetryBridge.ParseCodecString("video/mp4; codecs=\"avc1.640028\"");
+Assert(av1Spec.CodecName == "AV1" && av1Spec.BitDepth == "10-bit" && av1Spec.Chroma == "4:2:0" && av1Spec.IsHdr &&
+       hevcSpec.CodecName == "HEVC" && hevcSpec.BitDepth == "10-bit" &&
+       vp9Spec.CodecName == "VP9" && vp9Spec.BitDepth == "10-bit" && vp9Spec.IsHdr &&
+       avcSpec.CodecName == "H.264" && avcSpec.BitDepth == "8-bit" && avcSpec.Chroma == "4:2:0",
+    "OsdTelemetryBridge.ParseCodecString parses AV1/HEVC/VP9/H.264 bit depth, chroma, and HDR accurately");
 
 string tmpOut = Path.Combine(Path.GetTempPath(), "gpu-codec-dotnet10-test-out");
 if (Directory.Exists(tmpOut)) Directory.Delete(tmpOut, true);

@@ -1102,6 +1102,8 @@ namespace GpuCodecCompare.Power
         public string EncodeReason { get; internal set; }
         public bool SharedAvailable { get; internal set; }
         public double SharedPercent { get; internal set; }
+        public string ActiveDecodeProcess { get; internal set; }
+        public string ActiveEncodeProcess { get; internal set; }
         internal static LiveReading Pending(string key)
         {
             return new LiveReading { TargetKey = key, UpdatedUtc = System.DateTime.UtcNow, PowerReason = "采样中", DecodeReason = "采样中", EncodeReason = "采样中" };
@@ -1201,15 +1203,27 @@ namespace GpuCodecCompare.Power
         internal bool DecodeAvailable, EncodeAvailable, SharedAvailable;
         internal double Decode, Encode, Shared;
         internal string DecodeReason = "驱动未提供独立解码引擎计数器", EncodeReason = "驱动未提供独立编码引擎计数器";
+        internal string ActiveDecodeProcess = "", ActiveEncodeProcess = "";
     }
     internal sealed class EngineSampler
     {
         private readonly Dictionary<string, System.Diagnostics.CounterSample> previous = new Dictionary<string, System.Diagnostics.CounterSample>();
         private System.Diagnostics.PerformanceCounterCategory category;
         private string lastLuid;
+        private static string ResolveProcessName(int pid)
+        {
+            if (pid <= 0) return "";
+            try
+            {
+                using var p = System.Diagnostics.Process.GetProcessById(pid);
+                return p.ProcessName ?? "";
+            }
+            catch { return ""; }
+        }
         internal static EngineTotals Aggregate(IEnumerable<EnginePoint> points, string luid)
         {
             var decode = new Dictionary<string, double>(); var encode = new Dictionary<string, double>(); var shared = new Dictionary<string, double>();
+            var decodeByPid = new Dictionary<int, double>(); var encodeByPid = new Dictionary<int, double>();
             var totals = new EngineTotals();
             foreach (var point in points)
             {
@@ -1225,11 +1239,27 @@ namespace GpuCodecCompare.Power
                 var values = common ? shared : dec ? decode : encode;
                 string engine = match.Groups[1].Value + ":" + match.Groups[2].Value;
                 double sum; values.TryGetValue(engine, out sum); values[engine] = sum + point.Percent;
+
+                if (point.Percent >= 0.5)
+                {
+                    var pm = Regex.Match(point.Name, @"^pid_(\d+)_", RegexOptions.IgnoreCase);
+                    if (pm.Success && int.TryParse(pm.Groups[1].Value, out int pid) && pid > 0)
+                    {
+                        if (dec || common) { decodeByPid.TryGetValue(pid, out double dp); decodeByPid[pid] = dp + point.Percent; }
+                        if (enc || common) { encodeByPid.TryGetValue(pid, out double ep); encodeByPid[pid] = ep + point.Percent; }
+                    }
+                }
             }
             // Sum processes on one physical engine, then report the busiest engine of each class.
             foreach (double value in decode.Values) { totals.DecodeAvailable = true; totals.Decode = Math.Max(totals.Decode, Math.Min(100, value)); }
             foreach (double value in encode.Values) { totals.EncodeAvailable = true; totals.Encode = Math.Max(totals.Encode, Math.Min(100, value)); }
             foreach (double value in shared.Values) { totals.SharedAvailable = true; totals.Shared = Math.Max(totals.Shared, Math.Min(100, value)); }
+            int topDecPid = 0; double topDecVal = 0;
+            foreach (var kv in decodeByPid) if (kv.Value > topDecVal) { topDecVal = kv.Value; topDecPid = kv.Key; }
+            int topEncPid = 0; double topEncVal = 0;
+            foreach (var kv in encodeByPid) if (kv.Value > topEncVal) { topEncVal = kv.Value; topEncPid = kv.Key; }
+            if (topDecPid > 0) totals.ActiveDecodeProcess = ResolveProcessName(topDecPid);
+            if (topEncPid > 0) totals.ActiveEncodeProcess = ResolveProcessName(topEncPid);
             if (totals.DecodeAvailable) totals.DecodeReason = "整卡所有进程合计，同类中最忙的解码引擎";
             if (totals.EncodeAvailable) totals.EncodeReason = "整卡所有进程合计，同类中最忙的编码引擎";
             return totals;
@@ -1319,6 +1349,8 @@ namespace GpuCodecCompare.Power
                             reading.DecodeAvailable = totals.DecodeAvailable; reading.DecodePercent = totals.Decode; reading.DecodeReason = totals.DecodeReason;
                             reading.EncodeAvailable = totals.EncodeAvailable; reading.EncodePercent = totals.Encode; reading.EncodeReason = totals.EncodeReason;
                             reading.SharedAvailable = totals.SharedAvailable; reading.SharedPercent = totals.Shared;
+                            reading.ActiveDecodeProcess = totals.ActiveDecodeProcess;
+                            reading.ActiveEncodeProcess = totals.ActiveEncodeProcess;
                         }
                         catch (Exception e) { reading.DecodeReason = reading.EncodeReason = e.Message; }
                         if (target.PowerEnabled)

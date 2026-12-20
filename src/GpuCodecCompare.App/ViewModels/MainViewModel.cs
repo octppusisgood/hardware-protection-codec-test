@@ -126,6 +126,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private readonly FfmpegLocator _ffmpegLocator;
     private readonly SourceMediaManager _sourceManager;
     private readonly PowerTelemetryService _powerService;
+    private readonly OsdTelemetryBridge _osdBridge = new();
     private readonly BenchmarkRunner _runner;
     private readonly DispatcherTimer _liveTimer;
     private CancellationTokenSource? _runCts;
@@ -174,6 +175,34 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public ObservableCollection<string> Logs { get; } = [];
 
     public event Action? MatrixStructureChanged;
+    public event Action<string, GpuCodecCompare.Power.LiveReading, StreamVideoSnapshot?, bool>? OsdTelemetryUpdated;
+
+    public void EnsureOsdBridgeStarted() => _osdBridge.Start();
+
+    public (string GpuName, GpuCodecCompare.Power.LiveReading Live, StreamVideoSnapshot? Stream, bool BridgeListening) GetOsdSnapshot()
+    {
+        return (SelectedGpu?.ShortName ?? "GPU 实时监控", _powerService.GetLiveSnapshot(), _osdBridge.GetLatestSnapshot(), _osdBridge.IsListening);
+    }
+
+    public void OpenBrowserExtensionFolder()
+    {
+        string[] candidates =
+        [
+            Path.Combine(AppContext.BaseDirectory, "browser-extension"),
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "browser-extension")),
+            Path.Combine(Directory.GetCurrentDirectory(), "browser-extension")
+        ];
+        string? dir = candidates.FirstOrDefault(Directory.Exists);
+        if (dir != null)
+        {
+            try { Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true }); } catch { }
+            AppendLog($"已打开浏览器扩展目录: {dir}");
+        }
+        else
+        {
+            MessageBox.Show("未找到 browser-extension 文件夹，请确认已解压完整便携包。", "未找到扩展目录", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+    }
 
     public MainViewModel()
     {
@@ -986,6 +1015,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         string pNote = snap.PowerAvailable ? snap.PowerSource : snap.PowerReason;
         LiveNote = $"功耗来源: {pNote}  |  LUID: {(string.IsNullOrEmpty(snap.AdapterLuid) ? SelectedGpu.LuidString : snap.AdapterLuid)}";
+        OsdTelemetryUpdated?.Invoke(SelectedGpu.ShortName, snap, _osdBridge.GetLatestSnapshot(), _osdBridge.IsListening);
     }
 
     public void AppendLog(string message)
@@ -998,6 +1028,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         _liveTimer.Stop();
         _runCts?.Cancel();
+        _osdBridge.Dispose();
         _powerService.Dispose();
     }
 

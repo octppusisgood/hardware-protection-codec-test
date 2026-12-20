@@ -12,6 +12,7 @@ namespace GpuCodecCompare.App.Views;
 public partial class MainWindow : Window
 {
     private readonly MainViewModel _vm;
+    private OsdOverlayWindow? _osdWindow;
 
     public MainWindow()
     {
@@ -19,10 +20,18 @@ public partial class MainWindow : Window
         _vm = new MainViewModel();
         _vm.PromptFfmpegMismatch = ShowFfmpegMismatchDialog;
         _vm.ConfirmAppUpdate = ShowAppUpdateDialog;
+        _vm.OsdTelemetryUpdated += (gpuName, live, stream, listening) =>
+        {
+            _osdWindow?.UpdateTelemetry(gpuName, live, stream, listening);
+        };
         DataContext = _vm;
         _vm.MatrixStructureChanged += RebuildMatrix2DColumns;
         RebuildMatrix2DColumns();
-        Closed += (_, _) => _vm.Dispose();
+        Closed += (_, _) =>
+        {
+            try { _osdWindow?.Close(); } catch { }
+            _vm.Dispose();
+        };
     }
 
     private void RebuildMatrix2DColumns()
@@ -164,6 +173,35 @@ public partial class MainWindow : Window
     private void OnStopClick(object sender, RoutedEventArgs e) => _vm.StopBenchmark();
     private async void OnDownloadFfmpegClick(object sender, RoutedEventArgs e) => await _vm.DownloadFfmpegAsync();
     private async void OnCheckUpdateClick(object sender, RoutedEventArgs e) => await _vm.CheckAndApplyUpdateAsync();
+
+    private void OnToggleOsdClick(object sender, RoutedEventArgs e)
+    {
+        if (_osdWindow != null)
+        {
+            if (_osdWindow.IsClickThrough)
+            {
+                _osdWindow.SetClickThrough(false);
+                _osdWindow.Activate();
+                return;
+            }
+            _osdWindow.Close();
+            return;
+        }
+
+        _vm.EnsureOsdBridgeStarted();
+        var osd = new OsdOverlayWindow();
+        osd.OpenExtensionFolderRequested += () => _vm.OpenBrowserExtensionFolder();
+        osd.Closed += (_, _) =>
+        {
+            _osdWindow = null;
+            OsdToggleBtn.Content = "📺 悬浮 OSD";
+        };
+        _osdWindow = osd;
+        var snap = _vm.GetOsdSnapshot();
+        osd.UpdateTelemetry(snap.GpuName, snap.Live, snap.Stream, snap.BridgeListening);
+        osd.Show();
+        OsdToggleBtn.Content = "📺 关闭 OSD";
+    }
 
     private bool ShowAppUpdateDialog(AppUpdateInfo info)
     {
