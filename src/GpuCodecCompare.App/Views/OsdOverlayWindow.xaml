@@ -18,10 +18,10 @@
                 <TextBlock x:Name="GpuTitleText" Text="GPU 实时监控" FontSize="12" FontWeight="Bold" Foreground="#E6EDF3"
                            TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                 <StackPanel Grid.Column="1" Orientation="Horizontal">
-                    <Button x:Name="ExtFolderBtn" Content="扩展" FontSize="10.5" Padding="6,2" Margin="4,0,0,0"
-                            Background="#21262D" Foreground="#8B949E" BorderBrush="#30363D" BorderThickness="1"
-                            Cursor="Hand" Click="OnOpenExtFolderClick"
-                            ToolTip="打开浏览器扩展目录（Chrome/Edge 加载后可显示流媒体编码格式与位深）"/>
+                    <Button x:Name="BrowserBtn" Content="🌐 浏览器" FontSize="10.5" Padding="6,2" Margin="4,0,0,0"
+                            Background="#1F3A5F" Foreground="#93C5FD" BorderBrush="#3B82F6" BorderThickness="1"
+                            Cursor="Hand" Click="OnLaunchBrowserClick"
+                            ToolTip="一键启动监控模式 Edge/Chrome（自动内置编码识别插件，免手动安装，支持记住登录状态）"/>
                     <Button x:Name="ClickThroughBtn" Content="穿透" FontSize="10.5" Padding="6,2" Margin="4,0,0,0"
                             Background="#21262D" Foreground="#8B949E" BorderBrush="#30363D" BorderThickness="1"
                             Cursor="Hand" Click="OnClickThroughClick"
@@ -81,8 +81,12 @@
                     </Grid>
                     <TextBlock x:Name="CodecSpecText" Text="等待网页视频播放..." FontSize="13.5" FontWeight="Bold"
                                Foreground="#E6EDF3" Margin="0,2,0,1" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock x:Name="ResFpsText" Text="安装附带浏览器扩展可显示 AV1/HEVC/VP9/H.264 与位深" FontSize="10.5"
+                    <TextBlock x:Name="ResFpsText" Text="点击下方按钮一键启动监控浏览器，免手动装插件" FontSize="10.5"
                                Foreground="#8B949E" TextTrimming="CharacterEllipsis"/>
+                    <Button x:Name="QuickLaunchBrowserBtn" Content="🌐 一键启动监控模式浏览器（免装插件）"
+                            FontSize="11" FontWeight="SemiBold" Padding="8,4" Margin="0,6,0,0"
+                            Background="#1D4ED8" Foreground="White" BorderBrush="#3B82F6" BorderThickness="1"
+                            Cursor="Hand" Click="OnLaunchBrowserClick"/>
                 </StackPanel>
             </Border>
 

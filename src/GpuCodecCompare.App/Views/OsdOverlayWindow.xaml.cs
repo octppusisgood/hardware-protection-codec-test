@@ -19,7 +19,7 @@ public partial class OsdOverlayWindow : Window
     private static extern int SetWindowLong(IntPtr hwnd, int index, int newStyle);
 
     public bool IsClickThrough { get; private set; }
-    public event Action? OpenExtensionFolderRequested;
+    public event Action? LaunchMonitorBrowserRequested;
 
     public OsdOverlayWindow()
     {
@@ -54,12 +54,14 @@ public partial class OsdOverlayWindow : Window
             SiteHostText.Text = string.IsNullOrWhiteSpace(stream.SiteHost) ? "浏览器视频" : stream.SiteHost;
             CodecSpecText.Text = stream.Codec.DisplayLine;
             ResFpsText.Text = stream.ResolutionFpsText;
+            QuickLaunchBrowserBtn.Visibility = Visibility.Collapsed;
         }
         else
         {
             SiteHostText.Text = bridgeListening ? "监听 127.0.0.1:47621" : "桥接未启动";
             CodecSpecText.Text = "等待网页流媒体播放...";
-            ResFpsText.Text = "点右上角「扩展」加载浏览器插件即可识别编码与位深";
+            ResFpsText.Text = "在监控浏览器中播放视频即可自动识别编码与位深";
+            QuickLaunchBrowserBtn.Visibility = Visibility.Visible;
         }
 
         string pSrc = live.PowerAvailable ? live.PowerSource : live.PowerReason;
@@ -87,6 +89,6 @@ public partial class OsdOverlayWindow : Window
     }
 
     private void OnClickThroughClick(object sender, RoutedEventArgs e) => SetClickThrough(!IsClickThrough);
-    private void OnOpenExtFolderClick(object sender, RoutedEventArgs e) => OpenExtensionFolderRequested?.Invoke();
+    private void OnLaunchBrowserClick(object sender, RoutedEventArgs e) => LaunchMonitorBrowserRequested?.Invoke();
     private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
 }

@@ -190,7 +190,7 @@ public partial class MainWindow : Window
 
         _vm.EnsureOsdBridgeStarted();
         var osd = new OsdOverlayWindow();
-        osd.OpenExtensionFolderRequested += () => _vm.OpenBrowserExtensionFolder();
+        osd.LaunchMonitorBrowserRequested += () => _vm.LaunchMonitorBrowser();
         osd.Closed += (_, _) =>
         {
             _osdWindow = null;

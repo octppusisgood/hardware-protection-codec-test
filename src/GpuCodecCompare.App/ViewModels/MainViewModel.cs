@@ -184,7 +184,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         return (SelectedGpu?.ShortName ?? "GPU 实时监控", _powerService.GetLiveSnapshot(), _osdBridge.GetLatestSnapshot(), _osdBridge.IsListening);
     }
 
-    public void OpenBrowserExtensionFolder()
+    public string? FindBrowserExtensionDirectory()
     {
         string[] candidates =
         [
@@ -192,7 +192,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "browser-extension")),
             Path.Combine(Directory.GetCurrentDirectory(), "browser-extension")
         ];
-        string? dir = candidates.FirstOrDefault(Directory.Exists);
+        return candidates.FirstOrDefault(d => Directory.Exists(d) && File.Exists(Path.Combine(d, "manifest.json")));
+    }
+
+    public void OpenBrowserExtensionFolder()
+    {
+        string? dir = FindBrowserExtensionDirectory();
         if (dir != null)
         {
             try { Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true }); } catch { }
@@ -201,6 +206,57 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         else
         {
             MessageBox.Show("未找到 browser-extension 文件夹，请确认已解压完整便携包。", "未找到扩展目录", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+    }
+
+    public void LaunchMonitorBrowser()
+    {
+        EnsureOsdBridgeStarted();
+        string? extDir = FindBrowserExtensionDirectory();
+        if (extDir == null)
+        {
+            MessageBox.Show("未找到内置 browser-extension 扩展目录，请确认已解压完整便携包。", "无法启动监控浏览器", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string pfx86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
+        string? browserExe = new[]
+        {
+            Path.Combine(pfx86, @"Microsoft\Edge\Application\msedge.exe"),
+            Path.Combine(pf, @"Microsoft\Edge\Application\msedge.exe"),
+            Path.Combine(pf, @"Google\Chrome\Application\chrome.exe"),
+            Path.Combine(pfx86, @"Google\Chrome\Application\chrome.exe"),
+            Path.Combine(localAppData, @"Google\Chrome\Application\chrome.exe")
+        }.FirstOrDefault(File.Exists);
+
+        if (browserExe == null)
+        {
+            MessageBox.Show("本机未检测到 Microsoft Edge 或 Google Chrome，请手动在浏览器中加载扩展。", "未找到支持的浏览器", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        string profileDir = Path.Combine(localAppData, "GpuCodecCompare", "osd-browser-profile");
+        Directory.CreateDirectory(profileDir);
+
+        string args = $"--user-data-dir=\"{profileDir}\" --load-extension=\"{extDir}\" --no-first-run --no-default-browser-check";
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = browserExe,
+                Arguments = args,
+                UseShellExecute = false
+            });
+            string bName = Path.GetFileNameWithoutExtension(browserExe);
+            StatusText = $"已启动监控模式浏览器 ({bName})，打开任意视频网站即可在 OSD 查看编码与位深";
+            AppendLog($"已启动监控模式浏览器: {browserExe} (自动加载扩展: {extDir})");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"启动监控模式浏览器失败：{ex.Message}", "启动失败", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
