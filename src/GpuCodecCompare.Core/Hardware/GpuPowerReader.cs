@@ -242,19 +242,18 @@ namespace GpuCodecCompare.Power
         void Reset();
     }
 
-    // Read-only Windows Energy Meter (EMI / RAPL) fallback for integrated GPUs (Intel iGPU / Meteor Lake & Arrow Lake SoC / AMD APU).
+    // Read-only Windows Energy Meter (EMI / RAPL) reader for integrated GPUs.
+    // Supports isolated GPU domain (PP1/GT) and CPU-core-subtracted Non-Core domain (PKG - PP0/Cores)
+    // to prevent CPU load spikes from contaminating iGPU/Media power readings.
     internal sealed class EnergyMeterReader
     {
         private System.Diagnostics.PerformanceCounterCategory category;
         private bool unavailable;
-        private string lastInstance;
-        private System.Diagnostics.CounterSample lastSample;
-        private bool hasLastSample;
+        private readonly Dictionary<string, System.Diagnostics.CounterSample> lastSamples = new Dictionary<string, System.Diagnostics.CounterSample>(StringComparer.OrdinalIgnoreCase);
 
         internal void Reset()
         {
-            hasLastSample = false;
-            lastInstance = null;
+            lastSamples.Clear();
         }
 
         internal Reading Read(bool preferGpuDomain, string gpuDomainLabel, string packageDomainLabel)
@@ -273,36 +272,89 @@ namespace GpuCodecCompare.Power
 
                 string gpuInst = null;
                 string pkgInst = null;
+                var coreInsts = new List<string>();
                 foreach (string inst in powerTable.Keys)
                 {
                     string lower = (inst ?? "").ToLowerInvariant();
                     if (lower == "_total") continue;
                     if (gpuInst == null && (lower.Contains("_pp1") || lower.EndsWith("_gt") || lower.Contains("_gpu") || lower.Contains("igpu")))
                         gpuInst = inst;
-                    if (pkgInst == null && (lower.Contains("_pkg") || lower.Contains("package")))
+                    if (pkgInst == null && (lower.EndsWith("_pkg") || lower.Contains("_pkg_") || lower.EndsWith("_package")))
                         pkgInst = inst;
+                    if (lower.Contains("_pp0") || lower.EndsWith("_core"))
+                        coreInsts.Add(inst);
                 }
 
-                string chosen = preferGpuDomain ? (gpuInst ?? pkgInst) : (pkgInst ?? gpuInst);
-                if (string.IsNullOrEmpty(chosen)) return Reading.Missing("Windows Energy Meter 未找到匹配的域计数器");
-                string label = chosen == gpuInst ? gpuDomainLabel : packageDomainLabel;
+                if (string.IsNullOrEmpty(gpuInst) && string.IsNullOrEmpty(pkgInst))
+                    return Reading.Missing("Windows Energy Meter 未找到匹配的域计数器");
 
-                var curr = powerTable[chosen].Sample;
-                if (!hasLastSample || !string.Equals(lastInstance, chosen, StringComparison.OrdinalIgnoreCase))
+                // Snapshot all relevant instances in one pass.
+                var currSamples = new Dictionary<string, System.Diagnostics.CounterSample>(StringComparer.OrdinalIgnoreCase);
+                if (!string.IsNullOrEmpty(gpuInst)) currSamples[gpuInst] = powerTable[gpuInst].Sample;
+                if (!string.IsNullOrEmpty(pkgInst)) currSamples[pkgInst] = powerTable[pkgInst].Sample;
+                foreach (string c in coreInsts) currSamples[c] = powerTable[c].Sample;
+
+                if (lastSamples.Count == 0)
                 {
-                    lastInstance = chosen;
-                    lastSample = curr;
-                    hasLastSample = true;
+                    foreach (var kv in currSamples) lastSamples[kv.Key] = kv.Value;
                     return Reading.Missing("Windows Energy Meter 采样预热中");
                 }
-                if (curr.TimeStamp <= lastSample.TimeStamp || curr.RawValue == lastSample.RawValue)
-                    return Reading.Missing("等待 Windows Energy Meter 更新");
 
-                double milliwatts = System.Diagnostics.CounterSample.Calculate(lastSample, curr);
-                lastSample = curr;
-                if (double.IsNaN(milliwatts) || double.IsInfinity(milliwatts) || milliwatts < 10.0)
-                    return Reading.Missing("等待 Windows Energy Meter 更新");
-                return Reading.Value(milliwatts / 1000.0, label);
+                // 1. Prefer isolated GPU domain (Intel PP1 / GT) when requested and reporting active power.
+                if (preferGpuDomain && !string.IsNullOrEmpty(gpuInst) &&
+                    lastSamples.TryGetValue(gpuInst, out var prevGpu) &&
+                    currSamples.TryGetValue(gpuInst, out var currGpu) &&
+                    currGpu.TimeStamp > prevGpu.TimeStamp && currGpu.RawValue != prevGpu.RawValue)
+                {
+                    double gpuMw = System.Diagnostics.CounterSample.Calculate(prevGpu, currGpu);
+                    if (!double.IsNaN(gpuMw) && !double.IsInfinity(gpuMw) && gpuMw >= 50.0)
+                    {
+                        foreach (var kv in currSamples) lastSamples[kv.Key] = kv.Value;
+                        return Reading.Value(gpuMw / 1000.0, gpuDomainLabel);
+                    }
+                }
+
+                // 2. Non-core domain: PKG - CPU Cores (PP0 on Intel, sum of core*_core on AMD).
+                if (!string.IsNullOrEmpty(pkgInst) &&
+                    lastSamples.TryGetValue(pkgInst, out var prevPkg) &&
+                    currSamples.TryGetValue(pkgInst, out var currPkg))
+                {
+                    if (currPkg.TimeStamp <= prevPkg.TimeStamp || currPkg.RawValue == prevPkg.RawValue)
+                        return Reading.Missing("等待 Windows Energy Meter 更新");
+
+                    double pkgMw = System.Diagnostics.CounterSample.Calculate(prevPkg, currPkg);
+                    double coreSumMw = 0.0;
+                    int validCores = 0;
+                    foreach (string c in coreInsts)
+                    {
+                        if (lastSamples.TryGetValue(c, out var prevC) && currSamples.TryGetValue(c, out var currC) && currC.TimeStamp > prevC.TimeStamp)
+                        {
+                            double cMw = System.Diagnostics.CounterSample.Calculate(prevC, currC);
+                            if (!double.IsNaN(cMw) && !double.IsInfinity(cMw) && cMw >= 0)
+                            {
+                                coreSumMw += cMw;
+                                validCores++;
+                            }
+                        }
+                    }
+
+                    foreach (var kv in currSamples) lastSamples[kv.Key] = kv.Value;
+
+                    if (double.IsNaN(pkgMw) || double.IsInfinity(pkgMw) || pkgMw < 10.0)
+                        return Reading.Missing("等待 Windows Energy Meter 更新");
+
+                    if (validCores > 0)
+                    {
+                        double nonCoreMw = pkgMw - coreSumMw;
+                        if (nonCoreMw >= 10.0 && nonCoreMw <= pkgMw * 1.05)
+                            return Reading.Value(nonCoreMw / 1000.0, "Windows Energy Meter · 非核心域(SoC+核显，已剔除CPU核心)");
+                    }
+
+                    return Reading.Value(pkgMw / 1000.0, packageDomainLabel);
+                }
+
+                foreach (var kv in currSamples) lastSamples[kv.Key] = kv.Value;
+                return Reading.Missing("等待 Windows Energy Meter 更新");
             }
             catch
             {
@@ -688,9 +740,28 @@ namespace GpuCodecCompare.Power
             int offset = 4 + sensor * 8;
             return Marshal.ReadInt32(buffer, offset) != 0 ? Reading.Value(Marshal.ReadInt32(buffer, offset + 4), source) : Reading.Missing("传感器不支持");
         }
+        private static bool IsDesktopRyzenIodIgpu(string pnp)
+        {
+            // Ryzen 7000 Raphael (DEV_164E) & Ryzen 9000 Granite Ridge (DEV_13C0) desktop IOD iGPUs:
+            // ADLX GPUPower reports full CPU Socket PPT (contaminated by CPU core load).
+            // Prefer Windows Energy Meter Non-Core domain (PKG - CPU Cores) to strip CPU core spikes.
+            var m = Regex.Match(pnp ?? "", @"DEV_([0-9A-F]{4})", RegexOptions.IgnoreCase);
+            if (!m.Success) return false;
+            int devId = Convert.ToInt32(m.Groups[1].Value, 16);
+            return devId == 0x13C0 || devId == 0x164E;
+        }
         public Reading Read(string pnp, int bus, int slot, int function, string luid)
         {
-            // 1. Primary: AMD ADLX (supports modern AMD discrete GPUs & Ryzen integrated GPUs).
+            // 0. For desktop Ryzen 7000/9000 IOD iGPUs, prefer Windows Energy Meter (PKG - CPU Cores)
+            // so CPU core load does not contaminate iGPU/Media power readings.
+            if (IsDesktopRyzenIodIgpu(pnp))
+            {
+                var emiDesktop = energyMeter.Read(preferGpuDomain: false, "Windows Energy Meter · AMD 核显域", "Windows Energy Meter · APU封装功耗");
+                if (emiDesktop.Available || (emiDesktop.Reason != null && (emiDesktop.Reason.Contains("预热") || emiDesktop.Reason.Contains("等待"))))
+                    return emiDesktop;
+            }
+
+            // 1. Primary: AMD ADLX (supports modern AMD discrete GPUs & mobile APU integrated GPUs).
             Reading adlxReading;
             bool isIntegrated;
             if (AdlxSession.TryRead(pnp, bus, slot, function, luid, out adlxReading, out isIntegrated) && adlxReading != null && adlxReading.Available)

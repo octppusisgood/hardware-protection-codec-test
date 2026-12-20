@@ -75,7 +75,8 @@ public sealed class PowerTelemetryService : IDisposable
             if (samples.Count == 0)
                 return (null, source, string.IsNullOrEmpty(lastReason) ? "待机功耗采样无有效读数" : lastReason);
 
-            return (Math.Round(samples.Average(), 1), source, "");
+            double avg = BenchCellResult.ComputeTrimmedAverage(samples);
+            return (avg < 1.0 ? Math.Round(avg, 2) : Math.Round(avg, 1), source, "");
         }
         finally
         {

@@ -256,7 +256,7 @@ public sealed class BenchCellResult
 
         if (PowerSamples.Count > 0)
         {
-            double avgW = PowerSamples.Average();
+            double avgW = ComputeTrimmedAverage(PowerSamples);
             double maxW = PowerSamples.Max();
             PowerAvgW = avgW < 1.0 ? Math.Round(avgW, 2) : Math.Round(avgW, 1);
             PowerMaxW = maxW < 1.0 ? Math.Round(maxW, 2) : Math.Round(maxW, 1);
@@ -270,6 +270,18 @@ public sealed class BenchCellResult
                 EfficiencyFpsPerW = Math.Round(Fps.Value / PowerAvgW.Value, 2);
             }
         }
+    }
+
+    public static double ComputeTrimmedAverage(IReadOnlyList<double> samples)
+    {
+        if (samples.Count == 0) return 0;
+        if (samples.Count < 5) return samples.Average();
+        var sorted = samples.OrderBy(v => v).ToArray();
+        int trim = Math.Max(1, sorted.Length / 5);
+        double sum = 0;
+        int count = sorted.Length - trim * 2;
+        for (int i = trim; i < sorted.Length - trim; i++) sum += sorted[i];
+        return count > 0 ? sum / count : sorted.Average();
     }
 }
 
