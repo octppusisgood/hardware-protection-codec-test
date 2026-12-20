@@ -144,20 +144,57 @@ namespace GpuCodecCompare.Power
 
     internal static class Match
     {
-        internal static Device Select(List<Device> devices, string pnp, int bus, int slot, int function)
+        internal static Device Select(List<Device> devices, string pnp, int bus, int slot, int function, string luid = null)
         {
+            if (devices == null || devices.Count == 0) return null;
+
+            // Pass 0: exact Windows Adapter LUID match (100% unambiguous across multi-GPU & headless GPUs).
+            if (!string.IsNullOrEmpty(luid))
+            {
+                var exactLuid = new List<Device>();
+                foreach (var d in devices)
+                {
+                    if (!string.IsNullOrEmpty(d.Luid) && string.Equals(luid, d.Luid, StringComparison.OrdinalIgnoreCase))
+                        exactLuid.Add(d);
+                }
+                if (exactLuid.Count > 0) return exactLuid.Count == 1 ? exactLuid[0] : null;
+            }
+
+            // Pass 1: exact PCI Bus/Slot/Function match takes precedence over fallback PnP/DeviceId matching.
+            bool hasTargetPci = bus >= 0 && slot >= 0 && function >= 0;
+            bool anyDeviceHasPci = false;
+            if (hasTargetPci)
+            {
+                var exactPci = new List<Device>();
+                foreach (var d in devices)
+                {
+                    if (d.Bus >= 0) anyDeviceHasPci = true;
+                    if (d.Bus == bus && d.Slot == slot && d.Function == function) exactPci.Add(d);
+                }
+                if (exactPci.Count > 0) return exactPci.Count == 1 ? exactPci[0] : null;
+            }
+
+            // Pass 2: exact PnP ID match (only among devices without conflicting PCI coordinates).
+            if (!string.IsNullOrEmpty(pnp))
+            {
+                var exactPnp = new List<Device>();
+                foreach (var d in devices)
+                {
+                    if (hasTargetPci && d.Bus >= 0) continue;
+                    if (!string.IsNullOrEmpty(d.Pnp) && string.Equals(pnp, d.Pnp, StringComparison.OrdinalIgnoreCase))
+                        exactPnp.Add(d);
+                }
+                if (exactPnp.Count > 0) return exactPnp.Count == 1 ? exactPnp[0] : null;
+            }
+
+            // Pass 3: DEV_XXXX fallback (only when PCI coordinates couldn't disambiguate).
+            if (hasTargetPci && anyDeviceHasPci) return null;
             var candidates = new List<Device>();
+            var m = Regex.Match(pnp ?? "", @"DEV_([0-9A-F]{4})", RegexOptions.IgnoreCase);
+            int targetDevId = m.Success ? Convert.ToInt32(m.Groups[1].Value, 16) : 0;
             foreach (var d in devices)
             {
-                if (bus >= 0 && slot >= 0 && function >= 0 && d.Bus >= 0)
-                {
-                    if (d.Bus == bus && d.Slot == slot && d.Function == function) candidates.Add(d);
-                    continue;
-                }
-                if (!string.IsNullOrEmpty(pnp) && !string.IsNullOrEmpty(d.Pnp) && string.Equals(pnp, d.Pnp, StringComparison.OrdinalIgnoreCase))
-                    return d;
-                var m = Regex.Match(pnp ?? "", @"DEV_([0-9A-F]{4})", RegexOptions.IgnoreCase);
-                if (m.Success && d.DeviceId != 0 && d.DeviceId != Convert.ToInt32(m.Groups[1].Value, 16)) continue;
+                if (targetDevId != 0 && d.DeviceId != 0 && d.DeviceId != targetDevId) continue;
                 candidates.Add(d);
             }
             return candidates.Count == 1 ? candidates[0] : null;
@@ -175,9 +212,18 @@ namespace GpuCodecCompare.Power
         {
             foreach (string path in paths)
             {
-                if (string.IsNullOrEmpty(path) || !File.Exists(path)) continue;
-                IntPtr module = LoadLibraryEx(Path.GetFullPath(path), IntPtr.Zero, 8);
-                if (module != IntPtr.Zero) return module;
+                if (string.IsNullOrEmpty(path)) continue;
+                if (Path.IsPathRooted(path))
+                {
+                    if (!File.Exists(path)) continue;
+                    IntPtr module = LoadLibraryEx(Path.GetFullPath(path), IntPtr.Zero, 8);
+                    if (module != IntPtr.Zero) return module;
+                }
+                else
+                {
+                    IntPtr module = LoadLibraryEx(path, IntPtr.Zero, 0);
+                    if (module != IntPtr.Zero) return module;
+                }
             }
             return IntPtr.Zero;
         }
@@ -192,8 +238,76 @@ namespace GpuCodecCompare.Power
 
     internal interface IReader : IDisposable
     {
-        Reading Read(string pnp, int bus, int slot, int function);
+        Reading Read(string pnp, int bus, int slot, int function, string luid);
         void Reset();
+    }
+
+    // Read-only Windows Energy Meter (EMI / RAPL) fallback for integrated GPUs (Intel iGPU / Meteor Lake & Arrow Lake SoC / AMD APU).
+    internal sealed class EnergyMeterReader
+    {
+        private System.Diagnostics.PerformanceCounterCategory category;
+        private bool unavailable;
+        private string lastInstance;
+        private System.Diagnostics.CounterSample lastSample;
+        private bool hasLastSample;
+
+        internal void Reset()
+        {
+            hasLastSample = false;
+            lastInstance = null;
+        }
+
+        internal Reading Read(bool preferGpuDomain, string gpuDomainLabel, string packageDomainLabel)
+        {
+            if (unavailable) return Reading.Missing("Windows Energy Meter 不可用");
+            try
+            {
+                if (category == null) category = new System.Diagnostics.PerformanceCounterCategory("Energy Meter");
+                var counters = category.ReadCategory();
+                var powerTable = counters["power"];
+                if (powerTable == null || powerTable.Count == 0)
+                {
+                    unavailable = true;
+                    return Reading.Missing("Windows Energy Meter 未提供功耗计数器");
+                }
+
+                string gpuInst = null;
+                string pkgInst = null;
+                foreach (string inst in powerTable.Keys)
+                {
+                    string lower = (inst ?? "").ToLowerInvariant();
+                    if (lower == "_total") continue;
+                    if (gpuInst == null && (lower.Contains("_pp1") || lower.EndsWith("_gt") || lower.Contains("_gpu") || lower.Contains("igpu")))
+                        gpuInst = inst;
+                    if (pkgInst == null && (lower.Contains("_pkg") || lower.Contains("package")))
+                        pkgInst = inst;
+                }
+
+                string chosen = preferGpuDomain ? (gpuInst ?? pkgInst) : (pkgInst ?? gpuInst);
+                if (string.IsNullOrEmpty(chosen)) return Reading.Missing("Windows Energy Meter 未找到匹配的域计数器");
+                string label = chosen == gpuInst ? gpuDomainLabel : packageDomainLabel;
+
+                var curr = powerTable[chosen].Sample;
+                if (!hasLastSample || !string.Equals(lastInstance, chosen, StringComparison.OrdinalIgnoreCase))
+                {
+                    lastInstance = chosen;
+                    lastSample = curr;
+                    hasLastSample = true;
+                    return Reading.Missing("Windows Energy Meter 采样预热中");
+                }
+                if (curr.TimeStamp <= lastSample.TimeStamp || curr.RawValue == lastSample.RawValue)
+                    return Reading.Missing("等待 Windows Energy Meter 更新");
+
+                double milliwatts = System.Diagnostics.CounterSample.Calculate(lastSample, curr);
+                lastSample = curr;
+                return Reading.Value(milliwatts / 1000.0, label);
+            }
+            catch
+            {
+                unavailable = true;
+                return Reading.Missing("Windows Energy Meter 不可用");
+            }
+        }
     }
 
     internal sealed class NvidiaReader : IReader
@@ -222,7 +336,7 @@ namespace GpuCodecCompare.Power
             var init = Native.Function<Init>(module, "nvmlInit_v2");
             var count = Native.Function<Count>(module, "nvmlDeviceGetCount_v2");
             var handle = Native.Function<Handle>(module, "nvmlDeviceGetHandleByIndex_v2");
-            var pci = Native.Function<Pci>(module, "nvmlDeviceGetPciInfo_v3");
+            var pci = Native.Function<Pci>(module, "nvmlDeviceGetPciInfo_v3") ?? Native.Function<Pci>(module, "nvmlDeviceGetPciInfo_v2");
             power = Native.Function<Power>(module, "nvmlDeviceGetPowerUsage");
             if (init == null || count == null || handle == null || power == null) { error = "NVIDIA 驱动缺少 NVML 功耗接口"; return; }
             int result = init();
@@ -249,10 +363,10 @@ namespace GpuCodecCompare.Power
                 devices.Add(d);
             }
         }
-        public Reading Read(string pnp, int bus, int slot, int function)
+        public Reading Read(string pnp, int bus, int slot, int function, string luid)
         {
             if (error != null) return Reading.Missing(error);
-            var d = Match.Select(devices, pnp, bus, slot, function);
+            var d = Match.Select(devices, pnp, bus, slot, function, luid);
             if (d == null) return Reading.Missing("NVML 无法唯一匹配目标显卡的 PCI 位置");
             uint milliwatts;
             int rc = power(d.Handle, out milliwatts);
@@ -260,6 +374,227 @@ namespace GpuCodecCompare.Power
         }
         public void Reset() { }
         public void Dispose() { if (shutdown != null) { shutdown(); shutdown = null; } if (module != IntPtr.Zero) { Native.FreeLibrary(module); module = IntPtr.Zero; } }
+    }
+
+    // Process-wide ref-counted AMD ADLX session (amdadlx64.dll / amdadlx32.dll).
+    // Supports both AMD discrete GPUs (TBP / GPU Power) and AMD integrated GPUs / APUs.
+    internal sealed class AdlxSession
+    {
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int QueryFullVersionFn(out ulong fullVersion);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int InitFn(ulong fullVersion, out IntPtr system);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int TerminateFn();
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate long ReleaseFn(IntPtr self);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int QueryInterfaceFn(IntPtr self, [MarshalAs(UnmanagedType.LPWStr)] string iid, out IntPtr iface);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetGpusFn(IntPtr self, out IntPtr gpuList);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetPerfFn(IntPtr self, out IntPtr perfServices);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate uint SizeFn(IntPtr self);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int AtGpuFn(IntPtr self, uint index, out IntPtr gpu);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetStrFn(IntPtr self, out IntPtr str);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetIntFn(IntPtr self, out int val);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetLuidFn(IntPtr self, out AdapterIdentity.Luid luid);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetCurrentMetricsFn(IntPtr self, IntPtr gpu, out IntPtr metrics);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetDoubleFn(IntPtr self, out double val);
+
+        private static readonly object gate = new object();
+        private static int refCount;
+        private static IntPtr module, system, gpuList, perf;
+        private static TerminateFn terminate;
+        private static readonly List<Device> devices = new List<Device>();
+        private static string initError;
+
+        private static T Vtbl<T>(IntPtr obj, int slot) where T : class
+        {
+            IntPtr vtbl = Marshal.ReadIntPtr(obj);
+            return Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vtbl, slot * IntPtr.Size), typeof(T)) as T;
+        }
+
+        private static void SafeRelease(ref IntPtr obj)
+        {
+            if (obj == IntPtr.Zero) return;
+            try { Vtbl<ReleaseFn>(obj, 1)(obj); } catch { }
+            obj = IntPtr.Zero;
+        }
+
+        internal static void Acquire()
+        {
+            lock (gate)
+            {
+                refCount++;
+                if (refCount > 1) return;
+                InitializeLocked();
+            }
+        }
+
+        internal static void Release()
+        {
+            lock (gate)
+            {
+                if (refCount <= 0) return;
+                refCount--;
+                if (refCount > 0) return;
+                CleanupLocked();
+            }
+        }
+
+        private static void InitializeLocked()
+        {
+            initError = null;
+            devices.Clear();
+            module = Native.Load(Native.SystemFile(IntPtr.Size == 8 ? "amdadlx64.dll" : "amdadlx32.dll"));
+            if (module == IntPtr.Zero) { initError = "未找到 AMD 驱动的 ADLX 接口"; return; }
+            var queryVer = Native.Function<QueryFullVersionFn>(module, "ADLXQueryFullVersion");
+            var initStd = Native.Function<InitFn>(module, "ADLXInitialize");
+            var initCompat = Native.Function<InitFn>(module, "ADLXInitializeWithIncompatibleDriver");
+            terminate = Native.Function<TerminateFn>(module, "ADLXTerminate");
+            if (queryVer == null || (initStd == null && initCompat == null) || terminate == null)
+            {
+                initError = "AMD 驱动缺少 ADLX 初始化入口";
+                CleanupLocked();
+                return;
+            }
+            ulong ver;
+            if (queryVer(out ver) != 0) ver = 0x1000000000000UL;
+
+            // Try standard ADLXInitialize first; if it fails or returns 0 GPUs (common on AMD Ryzen iGPUs / Windows Update drivers),
+            // retry with ADLXInitializeWithIncompatibleDriver.
+            bool ok = false;
+            if (initStd != null && initStd(ver, out system) == 0 && system != IntPtr.Zero)
+            {
+                if (EnumerateLocked() && devices.Count > 0) ok = true;
+                else ResetObjectsLocked(callTerminate: true);
+            }
+            if (!ok && initCompat != null && initCompat(ver, out system) == 0 && system != IntPtr.Zero)
+            {
+                if (EnumerateLocked() && devices.Count > 0) ok = true;
+                else ResetObjectsLocked(callTerminate: true);
+            }
+            if (!ok)
+            {
+                initError = "ADLX 未枚举到可用的 AMD 显卡";
+                CleanupLocked();
+            }
+        }
+
+        private static bool EnumerateLocked()
+        {
+            devices.Clear();
+            if (Vtbl<GetGpusFn>(system, 1)(system, out gpuList) != 0 || gpuList == IntPtr.Zero) return false;
+            if (Vtbl<GetPerfFn>(system, 9)(system, out perf) != 0 || perf == IntPtr.Zero) return false;
+            uint count = Vtbl<SizeFn>(gpuList, 3)(gpuList);
+            if (count > 64) count = 64;
+            for (uint i = 0; i < count; i++)
+            {
+                IntPtr gpu;
+                if (Vtbl<AtGpuFn>(gpuList, 11)(gpuList, i, out gpu) != 0 || gpu == IntPtr.Zero) continue;
+                var d = new Device { Handle = gpu, Index = (int)i };
+                IntPtr pStr;
+                if (Vtbl<GetStrFn>(gpu, 7)(gpu, out pStr) == 0 && pStr != IntPtr.Zero) d.Name = Marshal.PtrToStringAnsi(pStr) ?? "";
+                if (Vtbl<GetStrFn>(gpu, 9)(gpu, out pStr) == 0 && pStr != IntPtr.Zero) d.Pnp = Marshal.PtrToStringAnsi(pStr) ?? "";
+                if (Vtbl<GetStrFn>(gpu, 14)(gpu, out pStr) == 0 && pStr != IntPtr.Zero)
+                {
+                    string devHex = Marshal.PtrToStringAnsi(pStr) ?? "";
+                    int parsed;
+                    if (int.TryParse(devHex.Replace("0x", "").Replace("0X", ""), System.Globalization.NumberStyles.HexNumber, null, out parsed))
+                        d.DeviceId = parsed;
+                }
+                int gpuType;
+                if (Vtbl<GetIntFn>(gpu, 5)(gpu, out gpuType) == 0) d.IsIntegrated = (gpuType == 1); // GPUTYPE_INTEGRATED = 1
+                int uniqueId;
+                if (Vtbl<GetIntFn>(gpu, 18)(gpu, out uniqueId) == 0 && uniqueId >= 0)
+                {
+                    d.Bus = uniqueId >> 8;
+                    d.Slot = (uniqueId >> 3) & 0x1F;
+                    d.Function = uniqueId & 0x7;
+                }
+                IntPtr gpu2;
+                if (Vtbl<QueryInterfaceFn>(gpu, 2)(gpu, "IADLXGPU2", out gpu2) == 0 && gpu2 != IntPtr.Zero)
+                {
+                    try
+                    {
+                        AdapterIdentity.Luid luid;
+                        if (Vtbl<GetLuidFn>(gpu2, 34)(gpu2, out luid) == 0 && (luid.Low != 0 || luid.High != 0))
+                        {
+                            d.LuidLow = luid.Low;
+                            d.LuidHigh = luid.High;
+                            d.Luid = AdapterIdentity.FormatLuid(luid);
+                        }
+                    }
+                    finally { SafeRelease(ref gpu2); }
+                }
+                devices.Add(d);
+            }
+            return true;
+        }
+
+        private static void ResetObjectsLocked(bool callTerminate)
+        {
+            foreach (var d in devices)
+            {
+                IntPtr h = d.Handle;
+                SafeRelease(ref h);
+                d.Handle = IntPtr.Zero;
+            }
+            devices.Clear();
+            SafeRelease(ref perf);
+            SafeRelease(ref gpuList);
+            system = IntPtr.Zero;
+            if (callTerminate && terminate != null)
+            {
+                try { terminate(); } catch { }
+            }
+        }
+
+        private static void CleanupLocked()
+        {
+            ResetObjectsLocked(callTerminate: system != IntPtr.Zero || module != IntPtr.Zero);
+            terminate = null;
+            if (module != IntPtr.Zero) { Native.FreeLibrary(module); module = IntPtr.Zero; }
+        }
+
+        internal static bool TryRead(string pnp, int bus, int slot, int function, string luid, out Reading reading, out bool matchedIntegrated)
+        {
+            reading = null;
+            matchedIntegrated = false;
+            lock (gate)
+            {
+                if (perf == IntPtr.Zero || devices.Count == 0)
+                {
+                    if (!string.IsNullOrEmpty(initError)) reading = Reading.Missing(initError);
+                    return false;
+                }
+                var d = Match.Select(devices, pnp, bus, slot, function, luid);
+                if (d == null) return false;
+                matchedIntegrated = d.IsIntegrated;
+
+                IntPtr metrics;
+                int rc = Vtbl<GetCurrentMetricsFn>(perf, 18)(perf, d.Handle, out metrics);
+                if (rc != 0 || metrics == IntPtr.Zero)
+                {
+                    reading = Reading.Missing("ADLX 功耗读取失败，错误码 " + rc);
+                    return false;
+                }
+                try
+                {
+                    double tbp = double.NaN, gpuPower = double.NaN;
+                    bool hasTbp = Vtbl<GetDoubleFn>(metrics, 10)(metrics, out tbp) == 0 && !double.IsNaN(tbp) && !double.IsInfinity(tbp) && tbp >= 0 && tbp <= 10000;
+                    bool hasGpu = Vtbl<GetDoubleFn>(metrics, 9)(metrics, out gpuPower) == 0 && !double.IsNaN(gpuPower) && !double.IsInfinity(gpuPower) && gpuPower >= 0 && gpuPower <= 10000;
+
+                    if (d.IsIntegrated)
+                    {
+                        if (hasGpu) { reading = Reading.Value(gpuPower, "AMD ADLX · 核显/APU"); return true; }
+                        if (hasTbp) { reading = Reading.Value(tbp, "AMD ADLX · 整卡"); return true; }
+                    }
+                    else
+                    {
+                        if (hasTbp) { reading = Reading.Value(tbp, "AMD ADLX · 整卡"); return true; }
+                        if (hasGpu) { reading = Reading.Value(gpuPower, "AMD ADLX · GPU芯片"); return true; }
+                    }
+                    reading = Reading.Missing("ADLX 未提供此显卡的功耗传感器");
+                    return false;
+                }
+                finally { SafeRelease(ref metrics); }
+            }
+        }
     }
 
     internal sealed class AmdReader : IReader
@@ -291,9 +626,14 @@ namespace GpuCodecCompare.Power
         private readonly Allocate allocator;
         private readonly List<IntPtr> allocations = new List<IntPtr>();
         private readonly List<Device> devices = new List<Device>();
+        private readonly EnergyMeterReader energyMeter = new EnergyMeterReader();
+        private bool adlxAcquired;
         private string error;
         internal AmdReader()
         {
+            AdlxSession.Acquire();
+            adlxAcquired = true;
+
             allocator = delegate(int size) { IntPtr p = Marshal.AllocHGlobal(size); allocations.Add(p); return p; };
             module = Native.Load(Native.SystemFile(IntPtr.Size == 8 ? "atiadlxx.dll" : "atiadlxy.dll"));
             if (module == IntPtr.Zero) { error = "未找到 AMD 驱动的 ADL 接口"; return; }
@@ -315,16 +655,28 @@ namespace GpuCodecCompare.Power
                 Marshal.Copy(new byte[stride * Math.Max(1, n)], 0, buffer, stride * Math.Max(1, n));
                 for (int i = 0; i < n; i++) Marshal.WriteInt32(buffer, i * stride, stride);
                 if (adapters(context, buffer, stride * n) != 0) { error = "ADL 读取适配器信息失败"; return; }
-                var positions = new HashSet<string>();
+                var activeDevices = new List<Device>();
+                var staleDevices = new List<Device>();
+                var activePositions = new HashSet<string>();
+                var stalePositions = new HashSet<string>();
                 for (int i = 0; i < n; i++)
                 {
                     var a = (Adapter)Marshal.PtrToStructure(IntPtr.Add(buffer, stride * i), typeof(Adapter));
-                    if ((a.Pnp ?? "").IndexOf("VEN_1002", StringComparison.OrdinalIgnoreCase) < 0 && a.Vendor != 0x1002 && a.Vendor != 1002) continue;
+                    if ((a.Pnp ?? "").IndexOf("VEN_1002", StringComparison.OrdinalIgnoreCase) < 0 && a.Vendor != 0x1002 && a.Vendor != 1002 && a.Vendor != -1002) continue;
                     string position = a.Bus + ":" + a.Slot + ":" + a.Function;
-                    if (!positions.Add(position)) continue;
                     var m = Regex.Match(a.Pnp ?? "", @"DEV_([0-9A-F]{4})", RegexOptions.IgnoreCase);
-                    devices.Add(new Device { Index = a.Index, Bus = a.Bus, Slot = a.Slot, Function = a.Function, Pnp = a.Pnp, Name = a.Name, DeviceId = m.Success ? Convert.ToInt32(m.Groups[1].Value, 16) : 0 });
+                    var dev = new Device { Index = a.Index, Bus = a.Bus, Slot = a.Slot, Function = a.Function, Pnp = a.Pnp, Name = a.Name, DeviceId = m.Success ? Convert.ToInt32(m.Groups[1].Value, 16) : 0 };
+                    bool isActive = (a.Present != 0 || a.Exists != 0) && a.Bus >= 0 && a.Slot >= 0 && a.Function >= 0;
+                    if (isActive)
+                    {
+                        if (activePositions.Add(position)) activeDevices.Add(dev);
+                    }
+                    else
+                    {
+                        if (stalePositions.Add(position)) staleDevices.Add(dev);
+                    }
                 }
+                devices.AddRange(activeDevices.Count > 0 ? activeDevices : staleDevices);
             }
             finally { Marshal.FreeHGlobal(buffer); }
         }
@@ -334,41 +686,68 @@ namespace GpuCodecCompare.Power
             int offset = 4 + sensor * 8;
             return Marshal.ReadInt32(buffer, offset) != 0 ? Reading.Value(Marshal.ReadInt32(buffer, offset + 4), source) : Reading.Missing("传感器不支持");
         }
-        public Reading Read(string pnp, int bus, int slot, int function)
+        public Reading Read(string pnp, int bus, int slot, int function, string luid)
         {
-            if (error != null) return Reading.Missing(error);
-            var d = Match.Select(devices, pnp, bus, slot, function);
-            if (d == null) return Reading.Missing("ADL 无法唯一匹配目标显卡的 PCI 位置");
-            int result = -8;
-            if (query != null)
+            // 1. Primary: AMD ADLX (supports modern AMD discrete GPUs & Ryzen integrated GPUs).
+            Reading adlxReading;
+            bool isIntegrated;
+            if (AdlxSession.TryRead(pnp, bus, slot, function, luid, out adlxReading, out isIntegrated) && adlxReading != null && adlxReading.Available)
+                return adlxReading;
+
+            // 2. Fallback: AMD ADL2 (older Radeon drivers / cards without ADLX power support).
+            Reading adlResult = null;
+            if (error == null)
             {
-                const int bytes = 4 + 256 * 8;
-                IntPtr buffer = Marshal.AllocHGlobal(bytes);
-                try
+                var d = Match.Select(devices, pnp, bus, slot, function, luid);
+                if (d != null)
                 {
-                    Marshal.Copy(new byte[bytes], 0, buffer, bytes); Marshal.WriteInt32(buffer, bytes);
-                    result = query(context, d.Index, buffer);
-                    if (result == 0)
+                    int result = -8;
+                    if (query != null)
                     {
-                        var board = Sensor(buffer, 73, "AMD ADL · 整卡"); if (board.Available) return board;
-                        var chip = Sensor(buffer, 23, "AMD ADL · GPU芯片"); if (chip.Available) return chip;
+                        const int bytes = 4 + 256 * 8;
+                        IntPtr buffer = Marshal.AllocHGlobal(bytes);
+                        try
+                        {
+                            Marshal.Copy(new byte[bytes], 0, buffer, bytes); Marshal.WriteInt32(buffer, bytes);
+                            result = query(context, d.Index, buffer);
+                            if (result == 0)
+                            {
+                                var board = Sensor(buffer, 73, "AMD ADL · 整卡"); if (board.Available) return board;
+                                var chip = Sensor(buffer, 23, "AMD ADL · GPU芯片"); if (chip.Available) return chip;
+                            }
+                        }
+                        finally { Marshal.FreeHGlobal(buffer); }
                     }
+                    if (current != null)
+                    {
+                        foreach (int type in new int[] { 0, 3 })
+                        {
+                            int raw; result = current(context, d.Index, type, out raw);
+                            if (result == 0) { var r = Reading.Value(raw / 256.0, type == 0 ? "AMD ADL Overdrive6 · GPU Total" : "AMD ADL Overdrive6 · GPU芯片"); if (r.Available) return r; }
+                        }
+                    }
+                    adlResult = Reading.Missing("AMD 驱动未提供可用功耗传感器，错误码 " + result);
                 }
-                finally { Marshal.FreeHGlobal(buffer); }
-            }
-            if (current != null)
-            {
-                foreach (int type in new int[] { 0, 3 })
+                else
                 {
-                    int raw; result = current(context, d.Index, type, out raw);
-                    if (result == 0) { var r = Reading.Value(raw / 256.0, type == 0 ? "AMD ADL Overdrive6 · GPU Total" : "AMD ADL Overdrive6 · GPU芯片"); if (r.Available) return r; }
+                    adlResult = Reading.Missing("ADL 无法唯一匹配目标显卡的 PCI 位置");
                 }
             }
-            return Reading.Missing("AMD 驱动未提供可用功耗传感器，错误码 " + result);
+
+            // 3. Fallback for AMD integrated GPU / APU: Windows Energy Meter (RAPL package power).
+            if (isIntegrated)
+            {
+                var emi = energyMeter.Read(preferGpuDomain: false, "Windows Energy Meter · AMD 核显域", "Windows Energy Meter · APU封装功耗");
+                if (emi.Available || (emi.Reason != null && (emi.Reason.Contains("预热") || emi.Reason.Contains("等待"))))
+                    return emi;
+            }
+
+            return adlxReading ?? adlResult ?? Reading.Missing(error ?? "AMD 驱动未提供可用功耗传感器");
         }
-        public void Reset() { }
+        public void Reset() { energyMeter.Reset(); }
         public void Dispose()
         {
+            if (adlxAcquired) { AdlxSession.Release(); adlxAcquired = false; }
             if (context != IntPtr.Zero && destroy != null) { destroy(context); context = IntPtr.Zero; }
             foreach (var p in allocations) Marshal.FreeHGlobal(p); allocations.Clear();
             if (module != IntPtr.Zero) { Native.FreeLibrary(module); module = IntPtr.Zero; }
@@ -423,10 +802,12 @@ namespace GpuCodecCompare.Power
         private Close close;
         private GetTelemetry telemetry;
         private readonly List<Device> devices = new List<Device>();
+        private readonly EnergyMeterReader energyMeter = new EnergyMeterReader();
         private string error;
         internal IntelReader()
         {
-            module = Native.Load(Native.SystemFile(IntPtr.Size == 8 ? "ControlLib.dll" : "ControlLib32.dll"));
+            string dllName = IntPtr.Size == 8 ? "ControlLib.dll" : "ControlLib32.dll";
+            module = Native.Load(Native.SystemFile(dllName), dllName);
             if (module == IntPtr.Zero) { error = "未找到 Intel 驱动的 IGCL 接口，请安装支持 IGCL 的显卡驱动"; return; }
             var init = Native.Function<Init>(module, "ctlInit");
             var enumerate = Native.Function<Enumerate>(module, "ctlEnumerateDevices");
@@ -447,12 +828,15 @@ namespace GpuCodecCompare.Power
                 IntPtr id = Marshal.AllocHGlobal(8);
                 try
                 {
+                    Marshal.WriteInt64(id, 0);
                     var p = new Properties { Size = (uint)Marshal.SizeOf(typeof(Properties)), Version = 2, DeviceIdBuffer = id, DeviceIdBytes = 8, Reserved = new byte[108] };
                     rc = properties(handle, ref p);
                     if (rc != 0) { p.Version = 0; rc = properties(handle, ref p); }
                     if (rc != 0 || p.VendorId != 0x8086 || p.DeviceType != 1) continue;
+                    var luid = new AdapterIdentity.Luid { Low = unchecked((uint)Marshal.ReadInt32(id, 0)), High = Marshal.ReadInt32(id, 4) };
+                    string luidStr = (luid.Low != 0 || luid.High != 0) ? AdapterIdentity.FormatLuid(luid) : "";
                     // CTL_ADAPTER_PROPERTIES_FLAG_INTEGRATED = bit 0
-                    devices.Add(new Device { Handle = handle, Name = p.Name, DeviceId = (int)p.DeviceId, Bus = p.Version >= 2 ? p.Bus : -1, Slot = p.Version >= 2 ? p.Slot : -1, Function = p.Version >= 2 ? p.Function : -1, IsIntegrated = (p.Flags & 1u) != 0 });
+                    devices.Add(new Device { Handle = handle, Name = p.Name, DeviceId = (int)p.DeviceId, Bus = p.Version >= 2 ? p.Bus : -1, Slot = p.Version >= 2 ? p.Slot : -1, Function = p.Version >= 2 ? p.Function : -1, IsIntegrated = (p.Flags & 1u) != 0, LuidLow = luid.Low, LuidHigh = luid.High, Luid = luidStr });
                 }
                 finally { Marshal.FreeHGlobal(id); }
             }
@@ -470,6 +854,11 @@ namespace GpuCodecCompare.Power
             // 媒体引擎位于独立 SoC Tile，IGCL GpuEnergy 仅统计 3D Graphics Tile，不包含硬件编解码功耗。
             return (deviceId >= 0x7D40 && deviceId <= 0x7D67) || (deviceId >= 0x7DD0 && deviceId <= 0x7DDF);
         }
+        private static bool IsLikelyIntegratedIntel(int bus, int slot, int function)
+        {
+            // Intel integrated GPUs on desktop/mobile platforms reside at PCI 00:02.0.
+            return bus == 0 && slot == 2 && function == 0;
+        }
         internal static Reading Energy(Device device, double time, double energy, string scope)
         {
             if (double.IsNaN(time) || double.IsInfinity(time) || double.IsNaN(energy) || double.IsInfinity(energy) || energy < 0) { device.Reset(); return Reading.Missing("Intel 能量计数器无效"); }
@@ -483,25 +872,63 @@ namespace GpuCodecCompare.Power
             double watts = (energy - previousEnergy) / dt;
             return Reading.Value(watts, "Intel IGCL · " + scope);
         }
-        public Reading Read(string pnp, int bus, int slot, int function)
+        public Reading Read(string pnp, int bus, int slot, int function, string luid)
         {
-            if (error != null) return Reading.Missing(error);
-            var d = Match.Select(devices, pnp, bus, slot, function);
+            if (error != null)
+            {
+                if (IsLikelyIntegratedIntel(bus, slot, function))
+                {
+                    int fallbackDevId = ResolveDeviceId(null, pnp);
+                    bool separateSoc = HasSeparateSocMediaTile(fallbackDevId);
+                    var emi = energyMeter.Read(preferGpuDomain: !separateSoc, "Windows Energy Meter · Intel 核显域", separateSoc ? "Windows Energy Meter · SoC封装功耗（含媒体模块）" : "Windows Energy Meter · SoC/封装功耗");
+                    if (emi.Available || (emi.Reason != null && (emi.Reason.Contains("预热") || emi.Reason.Contains("等待"))))
+                        return emi;
+                }
+                return Reading.Missing(error);
+            }
+            var d = Match.Select(devices, pnp, bus, slot, function, luid);
             if (d == null) return Reading.Missing("IGCL 无法唯一匹配目标显卡的 PCI 位置");
             var data = new Telemetry { Size = (uint)Marshal.SizeOf(typeof(Telemetry)) };
             uint rc = telemetry(d.Handle, ref data);
-            if (rc != 0) { d.Reset(); return Reading.Missing(Native.Error("ctlPowerTelemetryGet", rc)); }
+            if (rc != 0)
+            {
+                d.Reset();
+                if (d.IsIntegrated)
+                {
+                    int devIdErr = ResolveDeviceId(d, pnp);
+                    bool separateSoc = HasSeparateSocMediaTile(devIdErr);
+                    var emi = energyMeter.Read(preferGpuDomain: !separateSoc, "Windows Energy Meter · Intel 核显域", separateSoc ? "Windows Energy Meter · SoC封装功耗（含媒体模块）" : "Windows Energy Meter · SoC/封装功耗");
+                    if (emi.Available || (emi.Reason != null && (emi.Reason.Contains("预热") || emi.Reason.Contains("等待"))))
+                        return emi;
+                }
+                return Reading.Missing(Native.Error("ctlPowerTelemetryGet", rc));
+            }
             if (data.Time.Supported == 0 || data.Time.Units != 7) return Reading.Missing("Intel 驱动未提供有效的采样时间戳");
             bool card = data.CardEnergy.Supported != 0 && data.CardEnergy.Units == 6;
             int devId = ResolveDeviceId(d, pnp);
             if (d.IsIntegrated && !card && HasSeparateSocMediaTile(devId))
+            {
+                // Meteor Lake / Arrow Lake iGPU: prefer Windows Energy Meter Package domain (includes SoC Media Tile).
+                var emi = energyMeter.Read(preferGpuDomain: false, "Windows Energy Meter · Intel 核显域", "Windows Energy Meter · SoC封装功耗（含媒体模块）");
+                if (emi.Available || (emi.Reason != null && (emi.Reason.Contains("预热") || emi.Reason.Contains("等待"))))
+                    return emi;
                 return Reading.Missing(string.Format("核显媒体引擎位于独立 SoC 模块 (DEV_{0:X4})，IGCL 芯片计数器不含编解码功耗", devId));
+            }
             Item energy = card ? data.CardEnergy : data.GpuEnergy;
-            if (energy.Supported == 0 || energy.Units != 6) return Reading.Missing("Intel 驱动未提供 GPU 能量计数器");
+            if (energy.Supported == 0 || energy.Units != 6)
+            {
+                if (d.IsIntegrated)
+                {
+                    var emi = energyMeter.Read(preferGpuDomain: true, "Windows Energy Meter · Intel 核显域", "Windows Energy Meter · SoC/封装功耗");
+                    if (emi.Available || (emi.Reason != null && (emi.Reason.Contains("预热") || emi.Reason.Contains("等待"))))
+                        return emi;
+                }
+                return Reading.Missing("Intel 驱动未提供 GPU 能量计数器");
+            }
             string scope = card ? "整卡" : (d.IsIntegrated ? "核显芯片/共享封装域" : "GPU芯片");
             return Energy(d, data.Time.AsDouble(), energy.AsDouble(), scope);
         }
-        public void Reset() { foreach (var d in devices) d.Reset(); }
+        public void Reset() { foreach (var d in devices) d.Reset(); energyMeter.Reset(); }
         public void Dispose() { if (api != IntPtr.Zero && close != null) { close(api); api = IntPtr.Zero; } if (module != IntPtr.Zero) { Native.FreeLibrary(module); module = IntPtr.Zero; } }
     }
 
@@ -512,6 +939,10 @@ namespace GpuCodecCompare.Power
         private bool disposed;
         public Reading Read(string vendor, string pnp, int bus, int slot, int function)
         {
+            return Read(vendor, pnp, bus, slot, function, null);
+        }
+        public Reading Read(string vendor, string pnp, int bus, int slot, int function, string luid)
+        {
             if (disposed) return Reading.Missing("功耗读取器已关闭");
             try
             {
@@ -521,7 +952,7 @@ namespace GpuCodecCompare.Power
                     switch (vendor) { case "nv": provider = new NvidiaReader(); break; case "amd": provider = new AmdReader(); break; case "intel": provider = new IntelReader(); break; default: return Reading.Missing("此厂商没有已集成的功耗接口"); }
                     providers.Add(vendor, provider);
                 }
-                return provider.Read(pnp, bus, slot, function);
+                return provider.Read(pnp, bus, slot, function, luid);
             }
             catch (Exception e) { return Reading.Missing("驱动功耗接口调用失败：" + e.Message); }
         }
@@ -807,7 +1238,7 @@ namespace GpuCodecCompare.Power
                         catch (Exception e) { reading.DecodeReason = reading.EncodeReason = e.Message; }
                         if (target.PowerEnabled)
                         {
-                            var watts = power.Read(target.Vendor, target.Pnp, target.Bus, target.Slot, target.Function);
+                            var watts = power.Read(target.Vendor, target.Pnp, target.Bus, target.Slot, target.Function, reading.AdapterLuid);
                             reading.PowerAvailable = watts.Available; reading.Watts = watts.Watts; reading.PowerSource = watts.Source; reading.PowerReason = watts.Reason;
                         }
                         else reading.PowerReason = "功耗采样已关闭";

@@ -72,7 +72,9 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
     {
         CellRunState.Pending => "未测",
         CellRunState.Running => "测试中",
-        CellRunState.Supported => Model.Fps.HasValue ? $"{Model.Fps:F1}\nFPS" : "支持",
+        CellRunState.Supported => Model.Fps.HasValue
+            ? (Model.PowerAvgW.HasValue ? $"{Model.Fps:F1} FPS\n{Model.PowerAvgW:F1} W" : $"{Model.Fps:F1}\nFPS")
+            : "支持",
         CellRunState.Unsupported => "不支持",
         CellRunState.Skipped => "跳过",
         CellRunState.Error => "异常",
@@ -110,6 +112,13 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
 }
 
+public enum FfmpegMismatchAction
+{
+    Cancel,
+    DownloadCompatible,
+    ContinueTesting
+}
+
 public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 {
     private readonly FfmpegLocator _ffmpegLocator;
@@ -118,7 +127,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private readonly BenchmarkRunner _runner;
     private readonly DispatcherTimer _liveTimer;
     private CancellationTokenSource? _runCts;
+    private FfmpegVersionProfile? _manualPinnedProfile;
     private string _lastExportDirectory = Path.Combine(AppContext.BaseDirectory, "results");
+
+    public Func<string, string, string, FfmpegMismatchAction>? PromptFfmpegMismatch { get; set; }
 
     private GpuTargetInfo? _selectedGpu;
     private bool _isNativeEngine;
@@ -207,10 +219,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (_selectedGpu != value)
             {
                 _selectedGpu = value;
+                _manualPinnedProfile = null;
                 OnPropertyChanged();
                 _powerService.SetLiveTarget(value, _enablePower);
+                _ffmpegLocator.LocateForTarget(value);
                 if (value?.IsSoftware == true && IsNativeEngine)
                     IsNativeEngine = false;
+                RefreshEngineBadge();
                 OnOptionsChanged();
             }
         }
@@ -293,8 +308,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public bool CanEditOptions => !_isRunning;
     public bool CanExport => !_isRunning && (_lastReport != null || MatrixRows.Any(r => r.Model.State != CellRunState.Pending));
     public string LastExportDirectory => _lastExportDirectory;
-    public bool IsFfmpegMissing => !_ffmpegLocator.HasCompleteToolchain;
+    public bool IsFfmpegMissing => !_ffmpegLocator.HasCompatibleToolchain;
     public Visibility FfmpegMissingVisibility => IsFfmpegMissing ? Visibility.Visible : Visibility.Collapsed;
+    public string FfmpegDownloadLabel => $"⬇ 下载适配版 FFmpeg {_ffmpegLocator.RecommendedProfile.VersionTag}";
 
     public bool IsDarkTheme
     {
@@ -355,12 +371,27 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         string nativeInfo = _runner.GetEngine(BenchEngineMode.NativeD3d11Mf).GetVersionInfo();
         string ffInfo = _ffmpegLocator.VersionSummary;
+        string compatSuffix = "";
+        if (!_ffmpegLocator.HasCompleteToolchain)
+        {
+            compatSuffix = $" · ⚠ 推荐下载适配版 FFmpeg {_ffmpegLocator.RecommendedProfile.VersionTag}";
+        }
+        else if (!_ffmpegLocator.IsCompatibleWithTarget)
+        {
+            compatSuffix = $" · ⚠ {_ffmpegLocator.IncompatibilityReason}";
+        }
+        else if (_ffmpegLocator.TargetNvidiaDriverVersion.HasValue)
+        {
+            compatSuffix = $" · 已适配 NVIDIA 驱动 {_ffmpegLocator.TargetNvidiaDriverVersion:F2}";
+        }
+
         string ffWarn = _ffmpegLocator.HasCompleteToolchain ? "" : " · ⚠ 未检测到 FFmpeg (缺解码素材与PSNR校验)";
         EngineStatusBadge = _isNativeEngine
             ? $"当前: 原生引擎 ({nativeInfo}){ffWarn}"
-            : $"当前: FFmpeg 引擎 ({ffInfo})";
+            : $"当前: FFmpeg 引擎 ({ffInfo}{compatSuffix})";
         OnPropertyChanged(nameof(IsFfmpegMissing));
         OnPropertyChanged(nameof(FfmpegMissingVisibility));
+        OnPropertyChanged(nameof(FfmpegDownloadLabel));
     }
 
     private void OnOptionsChanged()
@@ -374,7 +405,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var opts = BuildCurrentOptions();
         int dirs = (opts.IncludeDecode ? 1 : 0) + (opts.IncludeEncode ? 1 : 0);
         int total = dirs * opts.Codecs.Count * opts.Resolutions.Count * opts.Combos.Count;
-        string eng = opts.EngineMode == BenchEngineMode.NativeD3d11Mf ? "原生 D3D11/MF" : "FFmpeg";
+        string eng = opts.EngineMode == BenchEngineMode.NativeD3d11Mf
+            ? "原生 D3D11/MF"
+            : (_ffmpegLocator.IsAvailable ? _ffmpegLocator.ShortVersionLabel : $"FFmpeg (推荐 {_ffmpegLocator.RecommendedProfile.VersionTag})");
         SelectionSummary = $"已选 {total} 项 ({opts.Codecs.Count} 格式 × {opts.Resolutions.Count} 分辨率 × {opts.Combos.Count} 规格 × {dirs} 方向) · 引擎: {eng} · 点击矩阵格可单独测试";
     }
 
@@ -436,14 +469,40 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         return vmById;
     }
 
-    public async Task<bool> DownloadFfmpegAsync()
+    public bool IsProfileInstalled(FfmpegVersionProfile profile) =>
+        _ffmpegLocator.FindInstalledProfileBinary(profile.VersionTag) != null;
+
+    public string CurrentFfmpegShortLabel => _ffmpegLocator.ShortVersionLabel;
+
+    public async Task<bool> SelectOrDownloadFfmpegProfileAsync(FfmpegVersionProfile profile, bool forceDownload = false)
     {
         if (IsRunning) return false;
+        if (!forceDownload && _ffmpegLocator.TryUseInstalledVersion(profile, SelectedGpu))
+        {
+            _manualPinnedProfile = profile;
+            RefreshEngineBadge();
+            UpdateSelectionSummary();
+            StatusText = $"已切换至本地 {_ffmpegLocator.VersionSummary}";
+            AppendLog($"手动切换 FFmpeg 版本: {_ffmpegLocator.VersionSummary} ({_ffmpegLocator.FfmpegPath})");
+            return true;
+        }
+        bool ok = await DownloadFfmpegAsync(profile);
+        if (ok) _manualPinnedProfile = profile;
+        return ok;
+    }
+
+    public async Task<bool> DownloadFfmpegAsync(FfmpegVersionProfile? profileOverride = null)
+    {
+        if (IsRunning) return false;
+        var rec = FfmpegAutoDownloader.RecommendForTarget(SelectedGpu);
+        var profile = profileOverride ?? rec.Profile;
+        string verTag = profile.VersionTag;
         _runCts = new CancellationTokenSource();
         IsRunning = true;
         ProgressPercent = 0;
-        StatusText = "正在准备下载 FFmpeg 8.0 便携组件...";
-        AppendLog("开始自动下载 FFmpeg 8.0 + ffprobe 便携组件...");
+        StatusText = $"正在准备下载 FFmpeg {verTag} 便携组件...";
+        if (profileOverride == null) AppendLog($"显卡匹配结果: {rec.Reason}");
+        AppendLog($"开始自动下载 FFmpeg {verTag} + ffprobe 便携组件...");
 
         try
         {
@@ -455,16 +514,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
             var (ok, msg) = await FfmpegAutoDownloader.DownloadAndInstallAsync(
                 _ffmpegLocator,
+                SelectedGpu,
+                profile,
                 progress,
                 logMsg => Application.Current.Dispatcher.Invoke(() => AppendLog(logMsg)),
                 _runCts.Token);
 
             RefreshEngineBadge();
+            UpdateSelectionSummary();
             StatusText = msg;
             if (!ok)
             {
                 MessageBox.Show(
-                    $"{msg}\n\n你也可以手动安装 FFmpeg：\n1. 在终端运行 winget install Gyan.FFmpeg\n2. 或将 ffmpeg.exe / ffprobe.exe 放入程序同级的 ffmpeg\\bin\\ 目录。",
+                    $"{msg}\n\n你也可以手动下载 FFmpeg {verTag}：\n将 ffmpeg.exe / ffprobe.exe 放入程序同级的 ffmpeg\\{verTag}\\bin\\ 目录。",
                     "FFmpeg 自动下载失败", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
             return ok;
@@ -492,25 +554,55 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private async Task<bool> EnsureFfmpegBeforeRunAsync(BenchOptions opts, bool isDecodeIncluded)
     {
-        _ffmpegLocator.Locate();
+        if (_manualPinnedProfile != null)
+        {
+            if (!_ffmpegLocator.TryUseInstalledVersion(_manualPinnedProfile, SelectedGpu))
+                _ffmpegLocator.LocateForTarget(SelectedGpu);
+        }
+        else
+        {
+            _ffmpegLocator.LocateForTarget(SelectedGpu);
+        }
         RefreshEngineBadge();
-        if (_ffmpegLocator.HasCompleteToolchain) return true;
+        UpdateSelectionSummary();
 
         bool isFfmpegMode = opts.EngineMode == BenchEngineMode.Ffmpeg;
+        string recVer = _ffmpegLocator.RecommendedProfile.VersionTag;
+
+        if (isFfmpegMode && _ffmpegLocator.HasCompatibleToolchain) return true;
+        if (!isFfmpegMode && _ffmpegLocator.HasCompleteToolchain) return true;
         if (!isFfmpegMode && !isDecodeIncluded && _ffmpegLocator.IsAvailable) return true;
 
         if (isFfmpegMode)
         {
-            var ans = MessageBox.Show(
-                "检测到本机未安装完整的 FFmpeg / ffprobe 组件。\n\n是否立即自动下载官方 FFmpeg 8.0 便携版（保存于程序目录 ffmpeg\\bin\\，下次免下载）？",
-                "需要 FFmpeg 组件", MessageBoxButton.YesNo, MessageBoxImage.Question);
-            if (ans != MessageBoxResult.Yes) return false;
-            return await DownloadFfmpegAsync();
+            if (_ffmpegLocator.HasCompleteToolchain && !_ffmpegLocator.IsCompatibleWithTarget)
+            {
+                var choice = PromptFfmpegMismatch != null
+                    ? PromptFfmpegMismatch(_ffmpegLocator.IncompatibilityReason, _ffmpegLocator.ShortVersionLabel, recVer)
+                    : FfmpegMismatchAction.Cancel;
+
+                if (choice == FfmpegMismatchAction.Cancel) return false;
+                if (choice == FfmpegMismatchAction.DownloadCompatible)
+                {
+                    _manualPinnedProfile = null;
+                    return await DownloadFfmpegAsync(_ffmpegLocator.RecommendedProfile);
+                }
+                return true;
+            }
+            else
+            {
+                var rec = FfmpegAutoDownloader.RecommendForTarget(SelectedGpu);
+                var ans = MessageBox.Show(
+                    $"检测到本机未安装完整的 FFmpeg / ffprobe 组件。\n\n根据当前显卡（{rec.Reason}），推荐下载官方适配版 FFmpeg {recVer}（保存于程序目录 ffmpeg\\{recVer}\\bin\\，下次免下载）。\n\n是否立即自动下载并开始测试？",
+                    $"需要适配版 FFmpeg {recVer}", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (ans != MessageBoxResult.Yes) return false;
+                return await DownloadFfmpegAsync(rec.Profile);
+            }
         }
         else
         {
             var ans = MessageBox.Show(
-                "检测到本机未安装完整的 FFmpeg / ffprobe 组件。\n\nWindows 原生引擎的「解码测试」需要 FFmpeg 生成多规格测试片源，编码/解码的 PSNR 客观画质校验也依赖 FFmpeg。\n\n• 点击「是」：立即自动下载 FFmpeg 8.0 便携版并继续完整测试（推荐）\n• 点击「否」：跳过下载，继续运行（解码项无素材时将标为异常，编码跳过 PSNR）\n• 点击「取消」：取消本次测试",
+                $"检测到本机未安装完整的 FFmpeg / ffprobe 组件。\n\nWindows 原生引擎的「解码测试」需要 FFmpeg 生成多规格测试片源，编码/解码的 PSNR 客观画质校验也依赖 FFmpeg。\n\n• 点击「是」：立即自动下载 FFmpeg {recVer} 便携版并继续完整测试（推荐）\n• 点击「否」：跳过下载，继续运行（解码项无素材时将标为异常，编码跳过 PSNR）\n• 点击「取消」：取消本次测试",
                 "推荐自动下载 FFmpeg 组件", MessageBoxButton.YesNoCancel, MessageBoxImage.Information);
             if (ans == MessageBoxResult.Cancel) return false;
             if (ans == MessageBoxResult.Yes) return await DownloadFfmpegAsync();
@@ -526,7 +618,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         _runCts = new CancellationTokenSource();
         IsRunning = true;
-        StatusText = $"单格测试: {cellVm.Codec} {cellVm.Direction} {cellVm.Resolution} {cellVm.Spec}...";
+        string ffTag = opts.EngineMode == BenchEngineMode.Ffmpeg ? $"[{_ffmpegLocator.ShortVersionLabel}] " : "";
+        StatusText = $"{ffTag}单格测试: {cellVm.Codec} {cellVm.Direction} {cellVm.Resolution} {cellVm.Spec}...";
 
         try
         {

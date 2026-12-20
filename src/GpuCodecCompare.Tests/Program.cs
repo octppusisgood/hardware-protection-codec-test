@@ -204,7 +204,25 @@ Assert(unsupportedLeakCell.Frames == 0 && unsupportedLeakCell.Fps is null && uns
     "FinalizeDerivedMetrics clears leaked power/frame fields on unsupported cells while preserving diagnostic PSNR");
 var errCell = new BenchCellResult { State = CellRunState.Error, Supported = false };
 Assert(errCell.SupportLabel == "异常", "BenchCellResult.SupportLabel distinguishes Error (异常) from Unsupported (不支持)");
+Assert(PowerTelemetryService.IsWarmupReason("Intel 能量计数器采样预热中") &&
+       PowerTelemetryService.IsWarmupReason("等待 Intel 能量计数器更新") &&
+       PowerTelemetryService.IsWarmupReason("Windows Energy Meter 采样预热中") &&
+       PowerTelemetryService.IsWarmupReason("等待 Windows Energy Meter 更新") &&
+       PowerTelemetryService.IsWarmupReason("等待下一次采样") &&
+       !PowerTelemetryService.IsWarmupReason("未找到 NVIDIA 驱动的 NVML 接口"),
+    "PowerTelemetryService.IsWarmupReason recognizes Intel IGCL & Windows Energy Meter warmup states");
 Assert(FfmpegAutoDownloader.GetDownloadUrls().Count >= 3, "FfmpegAutoDownloader exposes multi-mirror official FFmpeg 8.0 URLs");
+Assert(FfmpegAutoDownloader.ParseNvidiaDriverVersion("32.0.15.8278") == 582.78 &&
+       FfmpegAutoDownloader.ParseNvidiaDriverVersion("551.86") == 551.86,
+    "FfmpegAutoDownloader.ParseNvidiaDriverVersion parses both WDDM registry and standard NVIDIA formats");
+Assert(FfmpegAutoDownloader.RecommendForTarget(new GpuTargetInfo { Vendor = GpuVendor.Nvidia, DriverVersion = "32.0.15.8278" }).Profile.VersionTag == "8.0" &&
+       FfmpegAutoDownloader.RecommendForTarget(new GpuTargetInfo { Vendor = GpuVendor.Nvidia, DriverVersion = "31.0.15.5186" }).Profile.VersionTag == "7.1.1" &&
+       FfmpegAutoDownloader.RecommendForTarget(new GpuTargetInfo { Vendor = GpuVendor.Nvidia, DriverVersion = "31.0.15.3623" }).Profile.VersionTag == "6.1.1" &&
+       FfmpegAutoDownloader.RecommendForTarget(new GpuTargetInfo { Vendor = GpuVendor.Nvidia, DriverVersion = "30.0.14.7414" }).Profile.VersionTag == "5.1.2",
+    "FfmpegAutoDownloader.RecommendForTarget maps NVIDIA driver versions to compatible FFmpeg profiles");
+Assert(!FfmpegLocator.IsVersionCompatible(9, 8) && FfmpegLocator.IsVersionCompatible(8, 8) &&
+       FfmpegCodecEngine.IsDriverVersionMismatchError("Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0"),
+    "FfmpegLocator & FfmpegCodecEngine detect FFmpeg 9.x vs NVIDIA 582.xx driver incompatibility");
 
 string tmpOut = Path.Combine(Path.GetTempPath(), "gpu-codec-dotnet10-test-out");
 if (Directory.Exists(tmpOut)) Directory.Delete(tmpOut, true);

@@ -6,13 +6,34 @@ namespace GpuCodecCompare.Core.Hardware;
 public sealed class PowerTelemetryService : IDisposable
 {
     private readonly Reader _reader = new();
+    private readonly object _readerLock = new();
     private readonly LiveMonitor _liveMonitor = new();
     private bool _disposed;
+
+    public static bool IsWarmupReason(string? reason)
+    {
+        if (string.IsNullOrEmpty(reason)) return false;
+        return reason.Contains("采样预热", StringComparison.Ordinal)
+            || reason.Contains("等待 Intel 能量计数器更新", StringComparison.Ordinal)
+            || reason.Contains("等待 Windows Energy Meter 更新", StringComparison.Ordinal)
+            || reason.Contains("等待下一次采样", StringComparison.Ordinal);
+    }
 
     public Reading ReadOnce(GpuTargetInfo target)
     {
         if (target.IsSoftware) return new Reading();
-        return _reader.Read(target.VendorKey, target.PnpDeviceId, target.PciBus, target.PciSlot, target.PciFunction);
+        lock (_readerLock)
+        {
+            return _reader.Read(target.VendorKey, target.PnpDeviceId, target.PciBus, target.PciSlot, target.PciFunction, target.LuidString);
+        }
+    }
+
+    private void ResetReader()
+    {
+        lock (_readerLock)
+        {
+            _reader.Reset();
+        }
     }
 
     public async Task<(double? IdleWatts, string Source, string Reason)> MeasureIdleBaselineAsync(
@@ -24,11 +45,10 @@ public sealed class PowerTelemetryService : IDisposable
         _liveMonitor.SetPaused(true);
         try
         {
-            _reader.Reset();
+            ResetReader();
             // Warmup read (needed for energy-counter delta APIs such as Intel IGCL)
             var first = ReadOnce(target);
-            if (!first.Available && !string.IsNullOrEmpty(first.Reason) &&
-                !first.Reason.Contains("等待下一次采样", StringComparison.Ordinal))
+            if (!first.Available && !string.IsNullOrEmpty(first.Reason) && !IsWarmupReason(first.Reason))
             {
                 return (null, "", first.Reason);
             }
@@ -89,7 +109,7 @@ public sealed class PowerTelemetryService : IDisposable
         {
             try
             {
-                _reader.Reset();
+                ResetReader();
                 var first = ReadOnce(target);
                 if (first.Available)
                 {
@@ -143,6 +163,9 @@ public sealed class PowerTelemetryService : IDisposable
         if (_disposed) return;
         _disposed = true;
         _liveMonitor.Dispose();
-        _reader.Dispose();
+        lock (_readerLock)
+        {
+            _reader.Dispose();
+        }
     }
 }

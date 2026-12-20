@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:models="clr-namespace:GpuCodecCompare.Core.Models;assembly=GpuCodecCompare.Core"
-        Title="硬件保护协会 — GPU 编解码全格式对比工具 v2.1.1 (.NET 10 · 原生 + FFmpeg 双引擎)"
+        Title="硬件保护协会 — GPU 编解码全格式对比工具 v2.2.0 (.NET 10 · 原生 + FFmpeg 双引擎)"
         Width="1360" Height="860" MinWidth="1120" MinHeight="720"
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource AppBgBrush}"
@@ -24,10 +24,13 @@
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <StackPanel Orientation="Vertical">
-                <TextBlock Text="GPU 视频编解码全格式评测工具 v2.1.1 (.NET 10)" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                <TextBlock Text="GPU 视频编解码全格式评测工具 v2.2.0 (.NET 10)" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}"/>
                 <TextBlock Text="{Binding EngineStatusBadge}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0"/>
             </StackPanel>
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="FfmpegVersionMenuBtn" Content="⬇ FFmpeg 版本" Style="{StaticResource ModernBtn}" Margin="0,0,8,0"
+                        IsEnabled="{Binding CanEditOptions}" Click="OnSelectFfmpegVersionClick"
+                        ToolTip="手动选择并下载不同版本的官方 FFmpeg（适配新老 NVIDIA / AMD / Intel 显卡）"/>
                 <Button Content="{Binding ThemeToggleLabel}" Style="{StaticResource ModernBtn}" Click="OnToggleThemeClick"/>
             </StackPanel>
         </Grid>
@@ -174,8 +177,8 @@
                     <WrapPanel Margin="0,0,0,8">
                         <Button Content="▶ 开始跑分" Style="{StaticResource PrimaryBtn}" Margin="0,0,6,4" IsEnabled="{Binding CanEditOptions}" Click="OnStartClick"/>
                         <Button Content="■ 停止" Style="{StaticResource DangerBtn}" Margin="0,0,6,4" IsEnabled="{Binding IsRunning}" Click="OnStopClick"/>
-                        <Button Content="⬇ 下载 FFmpeg" Style="{StaticResource ModernBtn}" Margin="0,0,6,4" IsEnabled="{Binding CanEditOptions}" Visibility="{Binding FfmpegMissingVisibility}" Click="OnDownloadFfmpegClick"
-                                ToolTip="自动下载官方 FFmpeg 8.0 + ffprobe 便携组件到程序目录，用于生成解码测试素材与客观 PSNR 校验"/>
+                        <Button Content="{Binding FfmpegDownloadLabel}" Style="{StaticResource ModernBtn}" Margin="0,0,6,4" IsEnabled="{Binding CanEditOptions}" Visibility="{Binding FfmpegMissingVisibility}" Click="OnDownloadFfmpegClick"
+                                ToolTip="根据当前显卡驱动自动下载对应兼容版本的官方 FFmpeg + ffprobe 便携组件到程序目录"/>
                         <Button Content="🔍 查原生能力" Style="{StaticResource ModernBtn}" Margin="0,0,6,4" IsEnabled="{Binding CanEditOptions}" Click="OnProbeNativeClick"
                                 ToolTip="毫秒级直接查询当前 GPU 的 D3D11 Video 解码 Profile 与 Media Foundation 硬件编码 MFT 能力"/>
                         <Button Content="📄 导出报告" Style="{StaticResource ModernBtn}" Margin="0,0,6,4" IsEnabled="{Binding CanExport}" Click="OnExportClick"
@@ -279,6 +282,7 @@
                               SelectionUnit="Cell"
                               SelectionMode="Single"
                               FrozenColumnCount="1"
+                              ScrollViewer.HorizontalScrollBarVisibility="Auto"
                               RowHeight="42"
                               FontSize="12">
                         <DataGrid.ColumnHeaderStyle>

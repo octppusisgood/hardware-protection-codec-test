@@ -4,6 +4,7 @@ using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using GpuCodecCompare.App.ViewModels;
+using GpuCodecCompare.Core.Engines;
 using GpuCodecCompare.Core.Models;
 
 namespace GpuCodecCompare.App.Views;
@@ -16,6 +17,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _vm = new MainViewModel();
+        _vm.PromptFfmpegMismatch = ShowFfmpegMismatchDialog;
         DataContext = _vm;
         _vm.MatrixStructureChanged += RebuildMatrix2DColumns;
         RebuildMatrix2DColumns();
@@ -27,11 +29,14 @@ public partial class MainWindow : Window
         if (Matrix2DGrid == null) return;
         Matrix2DGrid.Columns.Clear();
 
-        // Column 0: Frozen Format/Direction header column (matches legacy table)
+        // Column 0: Frozen Format/Direction header column (lock MinWidth so Star columns never crush it)
         var col0 = new DataGridTemplateColumn
         {
             Header = "格式 / 分辨率·位深色度",
-            Width = new DataGridLength(142),
+            Width = new DataGridLength(148),
+            MinWidth = 148,
+            MaxWidth = 200,
+            CanUserResize = false,
             CellTemplate = BuildRowHeaderTemplate()
         };
         Matrix2DGrid.Columns.Add(col0);
@@ -43,7 +48,7 @@ public partial class MainWindow : Window
             {
                 Header = colSpec.HeaderText,
                 Width = new DataGridLength(1, DataGridLengthUnitType.Star),
-                MinWidth = 64,
+                MinWidth = 72,
                 CellTemplate = BuildMatrixCellTemplate(colSpec.Key)
             };
             Matrix2DGrid.Columns.Add(col);
@@ -106,8 +111,8 @@ public partial class MainWindow : Window
         txtFactory.SetValue(TextBlock.TextAlignmentProperty, TextAlignment.Center);
         txtFactory.SetValue(TextBlock.HorizontalAlignmentProperty, HorizontalAlignment.Center);
         txtFactory.SetValue(TextBlock.VerticalAlignmentProperty, VerticalAlignment.Center);
-        txtFactory.SetValue(TextBlock.LineHeightProperty, 14.0);
-        txtFactory.SetValue(TextBlock.FontSizeProperty, 11.5);
+        txtFactory.SetValue(TextBlock.LineHeightProperty, 15.0);
+        txtFactory.SetValue(TextBlock.FontSizeProperty, 11.0);
 
         var txtStyle = new Style(typeof(TextBlock));
         txtStyle.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("TextSecondaryBrush")));
@@ -157,6 +162,101 @@ public partial class MainWindow : Window
     private async void OnStartClick(object sender, RoutedEventArgs e) => await _vm.StartBenchmarkAsync();
     private void OnStopClick(object sender, RoutedEventArgs e) => _vm.StopBenchmark();
     private async void OnDownloadFfmpegClick(object sender, RoutedEventArgs e) => await _vm.DownloadFfmpegAsync();
+
+    private void OnSelectFfmpegVersionClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn) return;
+        var menu = new ContextMenu();
+
+        foreach (var profile in FfmpegAutoDownloader.AllProfiles)
+        {
+            bool installed = _vm.IsProfileInstalled(profile);
+            string tag = installed ? "[已下载 · 点击切换]" : "[点击下载]";
+            string hint = profile.VersionTag == "8.0"
+                ? $"FFmpeg {profile.VersionTag}（{profile.NvencApiLabel} · 驱动 ≥ {profile.MinNvidiaDriver:F0} / AMD & Intel 推荐）  {tag}"
+                : $"FFmpeg {profile.VersionTag}（{profile.NvencApiLabel} · NVIDIA 驱动 ≥ {profile.MinNvidiaDriver:F2}）  {tag}";
+            var item = new MenuItem { Header = hint };
+            var captured = profile;
+            item.Click += async (_, _) => await _vm.SelectOrDownloadFfmpegProfileAsync(captured, forceDownload: false);
+            menu.Items.Add(item);
+        }
+
+        menu.Items.Add(new Separator());
+        var redlItem = new MenuItem { Header = "重新下载当前显卡推荐的适配版 FFmpeg" };
+        redlItem.Click += async (_, _) => await _vm.DownloadFfmpegAsync();
+        menu.Items.Add(redlItem);
+
+        menu.PlacementTarget = btn;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        menu.IsOpen = true;
+    }
+
+    private FfmpegMismatchAction ShowFfmpegMismatchDialog(string reason, string currentVer, string recommendedVer)
+    {
+        var result = FfmpegMismatchAction.Cancel;
+        var dlg = new Window
+        {
+            Title = "FFmpeg 版本不适配提示",
+            Owner = this,
+            Width = 480,
+            SizeToContent = SizeToContent.Height,
+            ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = (Brush)FindResource("AppBgBrush"),
+            Foreground = (Brush)FindResource("TextPrimaryBrush"),
+            FontFamily = FontFamily
+        };
+
+        var root = new StackPanel { Margin = new Thickness(20) };
+        root.Children.Add(new TextBlock
+        {
+            Text = "检测到当前 FFmpeg 版本与显卡驱动不适配",
+            FontSize = 15,
+            FontWeight = FontWeights.Bold,
+            Margin = new Thickness(0, 0, 0, 10)
+        });
+        root.Children.Add(new TextBlock
+        {
+            Text = $"{reason}。\n\n继续使用当前 {currentVer} 可能导致老显卡硬件编码器（NVENC）无法打开。请选择：",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 13,
+            LineHeight = 20,
+            Foreground = (Brush)FindResource("TextSecondaryBrush"),
+            Margin = new Thickness(0, 0, 0, 18)
+        });
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+
+        var btnDownload = new Button
+        {
+            Content = $"下载适配的版本 (FFmpeg {recommendedVer})",
+            Style = (Style)FindResource("PrimaryBtn"),
+            Padding = new Thickness(14, 7, 14, 7),
+            Margin = new Thickness(0, 0, 10, 0),
+            IsDefault = true
+        };
+        btnDownload.Click += (_, _) => { result = FfmpegMismatchAction.DownloadCompatible; dlg.DialogResult = true; };
+
+        var btnContinue = new Button
+        {
+            Content = "继续测试",
+            Style = (Style)FindResource("ModernBtn"),
+            Padding = new Thickness(14, 7, 14, 7)
+        };
+        btnContinue.Click += (_, _) => { result = FfmpegMismatchAction.ContinueTesting; dlg.DialogResult = true; };
+
+        btnPanel.Children.Add(btnDownload);
+        btnPanel.Children.Add(btnContinue);
+        root.Children.Add(btnPanel);
+
+        dlg.Content = root;
+        dlg.ShowDialog();
+        return result;
+    }
     private async void OnProbeNativeClick(object sender, RoutedEventArgs e) => await _vm.ProbeNativeCapabilitiesOnlyAsync();
     private void OnExportClick(object sender, RoutedEventArgs e)
     {

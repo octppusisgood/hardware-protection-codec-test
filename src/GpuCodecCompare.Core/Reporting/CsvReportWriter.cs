@@ -11,12 +11,16 @@ public static class CsvReportWriter
         var sb = new StringBuilder();
         sb.AppendLine("显卡,测试引擎,测试模式,测速档位,类型,格式,分辨率,位深,色度,编解码器,支持,官方标称,实测帧数,实测窗口(s),FPS,像素吞吐(MPix/s),加权吞吐(MB/s),实测码率(Mbps),PSNR(dB),功耗均值(W),功耗峰值(W),待机基线(W),净增功耗(W),能效(FPS/W),备注");
 
+        string engineLabel = report.Options.EngineMode == BenchEngineMode.Ffmpeg && !string.IsNullOrWhiteSpace(report.EngineVersionInfo)
+            ? $"{report.Options.EngineModeLabel} [{report.EngineVersionInfo}]"
+            : report.Options.EngineModeLabel;
+
         foreach (var r in report.Rows)
         {
             string[] cols =
             [
                 report.Target.ShortName,
-                report.Options.EngineModeLabel,
+                engineLabel,
                 report.Options.PipelineModeLabel + (report.Options.UniformBitrate ? " · 分辨率×色度×位深同码率对齐" : ""),
                 report.Options.SpeedTierLabel,
                 r.DirectionLabel,

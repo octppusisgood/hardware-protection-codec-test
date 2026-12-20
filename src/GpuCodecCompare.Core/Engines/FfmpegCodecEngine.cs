@@ -643,7 +643,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         if (!probeOk)
         {
             cell.Supported = false;
-            cell.State = CellRunState.Unsupported;
+            cell.State = IsDriverVersionMismatchError(probeErr) ? CellRunState.Error : CellRunState.Unsupported;
             cell.Note = ExtractErrorReason(probeErr, "编码探针失败");
             return;
         }
@@ -716,7 +716,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         if (runRes.Frames <= 0)
         {
             cell.Supported = false;
-            cell.State = CellRunState.Unsupported;
+            cell.State = IsDriverVersionMismatchError(runRes.StdErr) ? CellRunState.Error : CellRunState.Unsupported;
             cell.Note = ExtractErrorReason(runRes.StdErr, "编码测速失败");
             return;
         }
@@ -1099,11 +1099,29 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         return double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) ? Math.Min(99.9, d) : null;
     }
 
+    public static bool IsDriverVersionMismatchError(string? stderr)
+    {
+        if (string.IsNullOrWhiteSpace(stderr)) return false;
+        return stderr.Contains("Driver does not support the required nvenc API version", StringComparison.OrdinalIgnoreCase)
+            || stderr.Contains("minimum required Nvidia driver for nvenc", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static string ExtractErrorReason(string stderr, string fallback)
     {
         if (string.IsNullOrWhiteSpace(stderr)) return fallback;
+        if (IsDriverVersionMismatchError(stderr))
+        {
+            var req = Regex.Match(stderr, @"Required:\s*([0-9.]+)\s*Found:\s*([0-9.]+)", RegexOptions.IgnoreCase);
+            var drv = Regex.Match(stderr, @"minimum required Nvidia driver for nvenc is\s*([0-9.]+)", RegexOptions.IgnoreCase);
+            string apiPart = req.Success ? $"需要 NVENC {req.Groups[1].Value}，驱动仅支持 {req.Groups[2].Value}" : "当前 FFmpeg 与显卡驱动 NVENC 版本不兼容";
+            string drvPart = drv.Success ? $"（需驱动 ≥ {drv.Groups[1].Value}）" : "";
+            return $"FFmpeg 版本过高：{apiPart}{drvPart}，请下载兼容版 FFmpeg 或切原生引擎";
+        }
         string[] lines = stderr.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-        string? hit = lines.LastOrDefault(l => Regex.IsMatch(l, @"(Error|Invalid|Unsupported|Failed|Cannot|No capable|not supported)", RegexOptions.IgnoreCase));
+        string? hit = lines.LastOrDefault(l =>
+            !l.Trim().Equals("Conversion failed!", StringComparison.OrdinalIgnoreCase) &&
+            !l.Contains("Nothing was written into output file", StringComparison.OrdinalIgnoreCase) &&
+            Regex.IsMatch(l, @"(Error|Invalid|Unsupported|Failed|Cannot|No capable|not supported)", RegexOptions.IgnoreCase));
         string raw = (hit ?? lines.LastOrDefault() ?? fallback).Trim();
         return raw.Length > 150 ? raw[..150] + "..." : raw;
     }

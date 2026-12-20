@@ -1,6 +1,9 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
+using GpuCodecCompare.Core.Models;
 
 namespace GpuCodecCompare.Core.Engines;
 
@@ -9,11 +12,118 @@ public sealed record FfmpegDownloadProgress(string Stage, long ReceivedBytes, lo
     public double Percent => TotalBytes > 0 ? Math.Clamp(ReceivedBytes * 100.0 / TotalBytes, 0, 100) : 0;
 }
 
+public sealed record FfmpegVersionProfile(
+    string VersionTag,
+    int MaxCompatibleMajor,
+    double MinNvidiaDriver,
+    string NvencApiLabel,
+    string[] DownloadUrls,
+    string? Sha256 = null);
+
 public static class FfmpegAutoDownloader
 {
     public const string DefaultSha256 = "48ca5e824d2660a94f89fd55287b7c35129b55bbe680c4330efeed5269c4820f";
 
-    public static IReadOnlyList<string> GetDownloadUrls()
+    public static readonly FfmpegVersionProfile Profile80 = new(
+        VersionTag: "8.0",
+        MaxCompatibleMajor: 8,
+        MinNvidiaDriver: 570.00,
+        NvencApiLabel: "NVENC 13.0",
+        DownloadUrls:
+        [
+            "https://github.com/GyanD/codexffmpeg/releases/download/8.0/ffmpeg-8.0-full_build.zip",
+            "https://api.github.com/repos/GyanD/codexffmpeg/releases/assets/285130352",
+            "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.0-full_build.zip"
+        ],
+        Sha256: DefaultSha256);
+
+    public static readonly FfmpegVersionProfile Profile71 = new(
+        VersionTag: "7.1.1",
+        MaxCompatibleMajor: 7,
+        MinNvidiaDriver: 551.76,
+        NvencApiLabel: "NVENC 12.2",
+        DownloadUrls:
+        [
+            "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-full_build.zip",
+            "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-7.1.1-full_build.zip"
+        ]);
+
+    public static readonly FfmpegVersionProfile Profile61 = new(
+        VersionTag: "6.1.1",
+        MaxCompatibleMajor: 6,
+        MinNvidiaDriver: 531.61,
+        NvencApiLabel: "NVENC 12.1",
+        DownloadUrls:
+        [
+            "https://github.com/GyanD/codexffmpeg/releases/download/6.1.1/ffmpeg-6.1.1-full_build.zip",
+            "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-6.1.1-full_build.zip"
+        ]);
+
+    public static readonly FfmpegVersionProfile Profile51 = new(
+        VersionTag: "5.1.2",
+        MaxCompatibleMajor: 5,
+        MinNvidiaDriver: 471.41,
+        NvencApiLabel: "NVENC 11.1",
+        DownloadUrls:
+        [
+            "https://github.com/GyanD/codexffmpeg/releases/download/5.1.2/ffmpeg-5.1.2-full_build.zip",
+            "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-5.1.2-full_build.zip"
+        ]);
+
+    public static readonly IReadOnlyList<FfmpegVersionProfile> AllProfiles =
+    [
+        Profile80,
+        Profile71,
+        Profile61,
+        Profile51
+    ];
+
+    public static double? ParseNvidiaDriverVersion(string? rawDriverVersion)
+    {
+        if (string.IsNullOrWhiteSpace(rawDriverVersion)) return null;
+        string s = rawDriverVersion.Trim();
+
+        // Windows WDDM registry format: e.g. "32.0.15.8278" -> last 5 digits "58278" -> 582.78
+        var wddm = Regex.Match(s, @"^\d+\.\d+\.(\d+)\.(\d{1,4})$");
+        if (wddm.Success)
+        {
+            string p3 = wddm.Groups[1].Value;
+            string p4 = wddm.Groups[2].Value.PadLeft(4, '0');
+            string digits = p3[^1] + p4;
+            if (int.TryParse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out int num) && num >= 30000 && num <= 99999)
+                return num / 100.0;
+        }
+
+        // Standard NVIDIA format: e.g. "582.78" or "551.86"
+        var std = Regex.Match(s, @"^(\d{3}\.\d{1,2})");
+        if (std.Success && double.TryParse(std.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double ver))
+            return ver;
+
+        return null;
+    }
+
+    public static (FfmpegVersionProfile Profile, int MaxCompatibleMajor, double? NvidiaDriverVersion, string Reason) RecommendForTarget(GpuTargetInfo? target)
+    {
+        if (target == null || target.Vendor != GpuVendor.Nvidia)
+            return (Profile80, 99, null, "非 NVIDIA 显卡，推荐 FFmpeg 8.0 完整版");
+
+        double? nvVer = ParseNvidiaDriverVersion(target.DriverVersion);
+        if (!nvVer.HasValue)
+            return (Profile80, 8, null, "未能识别 NVIDIA 驱动版本号，默认推荐 FFmpeg 8.0");
+
+        double v = nvVer.Value;
+        if (v >= 610.00)
+            return (Profile80, 9, v, $"NVIDIA 驱动 {v:F2} 支持 FFmpeg 9.x / 8.x（默认推荐 FFmpeg 8.0）");
+        if (v >= 570.00)
+            return (Profile80, 8, v, $"NVIDIA 驱动 {v:F2} 最高兼容 FFmpeg 8.x（NVENC 13.0），不兼容 FFmpeg 9.x");
+        if (v >= 551.76)
+            return (Profile71, 7, v, $"NVIDIA 驱动 {v:F2} 最高兼容 FFmpeg 7.1（NVENC 12.2）");
+        if (v >= 531.61)
+            return (Profile61, 6, v, $"NVIDIA 驱动 {v:F2} 最高兼容 FFmpeg 6.1（NVENC 12.1）");
+        return (Profile51, 5, v, $"老旧 NVIDIA 驱动 {v:F2} 最高兼容 FFmpeg 5.1（NVENC 11.1）");
+    }
+
+    public static IReadOnlyList<string> GetDownloadUrls(FfmpegVersionProfile? profile = null)
     {
         string? custom = Environment.GetEnvironmentVariable("AUTO_FFMPEG_URL");
         if (!string.IsNullOrWhiteSpace(custom))
@@ -22,27 +132,36 @@ public static class FfmpegAutoDownloader
             if (list.Length > 0) return list;
         }
 
-        return
-        [
-            "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.0-full_build.zip",
-            "https://github.com/GyanD/codexffmpeg/releases/download/8.0/ffmpeg-8.0-full_build.zip",
-            "https://api.github.com/repos/GyanD/codexffmpeg/releases/assets/285130352"
-        ];
+        return (profile ?? Profile80).DownloadUrls;
     }
 
-    public static async Task<(bool Ok, string Message)> DownloadAndInstallAsync(
+    public static Task<(bool Ok, string Message)> DownloadAndInstallAsync(
         FfmpegLocator locator,
         IProgress<FfmpegDownloadProgress>? progress,
         Action<string>? log,
         CancellationToken ct)
     {
-        bool verifyHash = string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AUTO_FFMPEG_URL"));
-        var urls = GetDownloadUrls();
+        return DownloadAndInstallAsync(locator, target: null, profileOverride: null, progress, log, ct);
+    }
 
-        string destBinDir = ResolveWritableInstallDir();
+    public static async Task<(bool Ok, string Message)> DownloadAndInstallAsync(
+        FfmpegLocator locator,
+        GpuTargetInfo? target,
+        FfmpegVersionProfile? profileOverride,
+        IProgress<FfmpegDownloadProgress>? progress,
+        Action<string>? log,
+        CancellationToken ct)
+    {
+        var rec = RecommendForTarget(target);
+        var profile = profileOverride ?? rec.Profile;
+        bool hasCustomUrl = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AUTO_FFMPEG_URL"));
+        bool verifyHash = !hasCustomUrl && !string.IsNullOrEmpty(profile.Sha256);
+        var urls = GetDownloadUrls(profile);
+
+        string destBinDir = ResolveWritableInstallDir(profile.VersionTag);
         string stageDir = Path.Combine(Path.GetTempPath(), "gpu-codec-compare", ".ffmpeg-dl-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(stageDir);
-        string archivePath = Path.Combine(stageDir, "ffmpeg.zip");
+        string archivePath = Path.Combine(stageDir, $"ffmpeg-{profile.VersionTag}.zip");
 
         try
         {
@@ -55,7 +174,7 @@ public static class FfmpegAutoDownloader
             {
                 Timeout = TimeSpan.FromMinutes(30)
             };
-            http.DefaultRequestHeaders.UserAgent.ParseAdd("GpuCodecCompare/2.0");
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("GpuCodecCompare/2.1");
             http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
 
             var errors = new List<string>();
@@ -64,8 +183,8 @@ public static class FfmpegAutoDownloader
             foreach (string url in urls)
             {
                 ct.ThrowIfCancellationRequested();
-                log?.Invoke($"尝试下载 FFmpeg 8.0 完整版: {url}");
-                progress?.Report(new FfmpegDownloadProgress($"正在连接下载源: {new Uri(url).Host}...", 0, -1));
+                log?.Invoke($"尝试下载 FFmpeg {profile.VersionTag} 完整版: {url}");
+                progress?.Report(new FfmpegDownloadProgress($"正在连接下载源 ({new Uri(url).Host}) 下载 FFmpeg {profile.VersionTag}...", 0, -1));
 
                 try
                 {
@@ -91,18 +210,20 @@ public static class FfmpegAutoDownloader
                             {
                                 lastReport = now;
                                 string sizeText = total > 0
-                                    ? $"正在下载 FFmpeg 8.0 ({received / 1048576.0:F1} / {total / 1048576.0:F1} MB · {received * 100.0 / total:F0}%)"
-                                    : $"正在下载 FFmpeg 8.0 ({received / 1048576.0:F1} MB)";
+                                    ? $"正在下载 FFmpeg {profile.VersionTag} ({received / 1048576.0:F1} / {total / 1048576.0:F1} MB · {received * 100.0 / total:F0}%)"
+                                    : $"正在下载 FFmpeg {profile.VersionTag} ({received / 1048576.0:F1} MB)";
                                 progress?.Report(new FfmpegDownloadProgress(sizeText, received, total));
                             }
                         }
-                        progress?.Report(new FfmpegDownloadProgress("下载完成，正在校验 SHA256...", received, total > 0 ? total : received));
+                        progress?.Report(new FfmpegDownloadProgress(
+                            verifyHash ? $"FFmpeg {profile.VersionTag} 下载完成，正在校验 SHA256..." : $"FFmpeg {profile.VersionTag} 下载完成，正在准备解压...",
+                            received, total > 0 ? total : received));
                     }
 
-                    if (verifyHash)
+                    if (verifyHash && !string.IsNullOrEmpty(profile.Sha256))
                     {
                         string hash = await ComputeSha256Async(archivePath, ct);
-                        if (!hash.Equals(DefaultSha256, StringComparison.OrdinalIgnoreCase))
+                        if (!hash.Equals(profile.Sha256, StringComparison.OrdinalIgnoreCase))
                         {
                             throw new InvalidDataException($"SHA256 校验失败 (实测 {hash[..12]}...)");
                         }
@@ -124,10 +245,10 @@ public static class FfmpegAutoDownloader
 
             if (!downloaded)
             {
-                return (false, "所有 FFmpeg 下载源均失败: " + string.Join(" | ", errors));
+                return (false, $"FFmpeg {profile.VersionTag} 所有下载源均失败: " + string.Join(" | ", errors));
             }
 
-            progress?.Report(new FfmpegDownloadProgress("校验通过，正在解压 ffmpeg.exe 与 ffprobe.exe...", 95, 100));
+            progress?.Report(new FfmpegDownloadProgress($"正在解压 FFmpeg {profile.VersionTag} (ffmpeg.exe / ffprobe.exe)...", 95, 100));
             string extractDir = Path.Combine(stageDir, "bin");
             Directory.CreateDirectory(extractDir);
 
@@ -153,7 +274,7 @@ public static class FfmpegAutoDownloader
             string stagedFfprobe = Path.Combine(extractDir, "ffprobe.exe");
             if (!File.Exists(stagedFfmpeg) || !File.Exists(stagedFfprobe))
             {
-                return (false, "压缩包内未找到完整的 ffmpeg.exe 与 ffprobe.exe");
+                return (false, $"FFmpeg {profile.VersionTag} 压缩包内未找到完整的 ffmpeg.exe 与 ffprobe.exe");
             }
 
             Directory.CreateDirectory(destBinDir);
@@ -162,14 +283,24 @@ public static class FfmpegAutoDownloader
                 File.Copy(file, Path.Combine(destBinDir, Path.GetFileName(file)), overwrite: true);
             }
 
-            locator.Locate();
+            if (profileOverride != null)
+            {
+                if (!locator.TryUseInstalledVersion(profile, target))
+                {
+                    if (target != null) locator.LocateForTarget(target);
+                    else locator.Locate();
+                }
+            }
+            else if (target != null) locator.LocateForTarget(target);
+            else locator.Locate();
+
             if (!locator.IsAvailable)
             {
                 return (false, "解压完成但未能验证 ffmpeg.exe 可执行，请检查杀毒软件拦截");
             }
 
             progress?.Report(new FfmpegDownloadProgress($"FFmpeg 已就绪 ({locator.VersionSummary})", 100, 100));
-            log?.Invoke($"FFmpeg 自动安装完成: {locator.FfmpegPath} ({locator.VersionSummary})");
+            log?.Invoke($"FFmpeg {profile.VersionTag} 自动安装完成: {locator.FfmpegPath} ({locator.VersionSummary})");
             return (true, $"FFmpeg 已就绪: {locator.VersionSummary}");
         }
         finally
@@ -178,9 +309,9 @@ public static class FfmpegAutoDownloader
         }
     }
 
-    private static string ResolveWritableInstallDir()
+    public static string ResolveWritableInstallDir(string versionTag)
     {
-        string appBin = Path.Combine(AppContext.BaseDirectory, "ffmpeg", "bin");
+        string appBin = Path.Combine(AppContext.BaseDirectory, "ffmpeg", versionTag, "bin");
         try
         {
             Directory.CreateDirectory(appBin);
@@ -193,7 +324,7 @@ public static class FfmpegAutoDownloader
         {
             string localBin = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "GpuCodecCompare", "ffmpeg", "bin");
+                "GpuCodecCompare", "ffmpeg", versionTag, "bin");
             Directory.CreateDirectory(localBin);
             return localBin;
         }

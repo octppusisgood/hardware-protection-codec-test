@@ -108,7 +108,8 @@ public sealed class BenchmarkRunner
             cell.Note = "单格测试中...";
             onCellUpdated?.Invoke(cell);
 
-            onLog?.Invoke($"[单格测试] {target.ShortName} · {engine.DisplayName} · {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}");
+            string ffTag = options.EngineMode == BenchEngineMode.Ffmpeg ? $" [{_locator.ShortVersionLabel}]" : "";
+            onLog?.Invoke($"[单格测试] {target.ShortName} · {engine.DisplayName}{ffTag} · {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}");
 
             string? sourceFile = null;
             if (cell.Direction == CodecDirection.Decode)
@@ -171,7 +172,13 @@ public sealed class BenchmarkRunner
 
         try
         {
-            onLog?.Invoke($"=== 开始测试: {target.FullName} | 引擎: {engine.DisplayName} ===");
+            string ffVerTag = options.EngineMode == BenchEngineMode.Ffmpeg ? $"[{_locator.ShortVersionLabel}] " : "";
+            string engineLogVer = options.EngineMode == BenchEngineMode.Ffmpeg
+                ? $"{engine.DisplayName} ({_locator.VersionSummary})"
+                : engine.DisplayName;
+            onLog?.Invoke($"=== 开始测试: {target.FullName} | 引擎: {engineLogVer} ===");
+            if (options.EngineMode == BenchEngineMode.Ffmpeg && !string.IsNullOrEmpty(_locator.FfmpegPath))
+                onLog?.Invoke($"FFmpeg 路径: {_locator.FfmpegPath}");
 
             // 1. Probe Native D3D11/MF Hardware Capability snapshot upfront (fast, ~100ms, informs UI & report)
             List<NativeCapabilityEntry> nativeCaps = [];
@@ -209,7 +216,7 @@ public sealed class BenchmarkRunner
                 var cell = cells[i];
                 cell.State = CellRunState.Running;
                 onCellUpdated?.Invoke(cell);
-                onProgress?.Invoke(i, cells.Count, $"[{i + 1}/{cells.Count}] {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}");
+                onProgress?.Invoke(i, cells.Count, $"{ffVerTag}[{i + 1}/{cells.Count}] {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}");
 
                 string? sourceFile = null;
                 if (cell.Direction == CodecDirection.Decode)
