@@ -73,7 +73,9 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
         CellRunState.Pending => "未测",
         CellRunState.Running => "测试中",
         CellRunState.Supported => Model.Fps.HasValue
-            ? (Model.PowerAvgW.HasValue ? $"{Model.Fps:F1} FPS\n{Model.PowerAvgW:F1} W" : $"{Model.Fps:F1}\nFPS")
+            ? (Model.PowerAvgW is > 0
+                ? $"{Model.Fps:F1} FPS\n{(Model.PowerAvgW.Value < 1.0 ? $"{Model.PowerAvgW.Value:F2}" : $"{Model.PowerAvgW.Value:F1}")} W"
+                : $"{Model.Fps:F1}\nFPS")
             : "支持",
         CellRunState.Unsupported => "不支持",
         CellRunState.Skipped => "跳过",

@@ -300,6 +300,8 @@ namespace GpuCodecCompare.Power
 
                 double milliwatts = System.Diagnostics.CounterSample.Calculate(lastSample, curr);
                 lastSample = curr;
+                if (double.IsNaN(milliwatts) || double.IsInfinity(milliwatts) || milliwatts < 10.0)
+                    return Reading.Missing("等待 Windows Energy Meter 更新");
                 return Reading.Value(milliwatts / 1000.0, label);
             }
             catch
@@ -850,9 +852,13 @@ namespace GpuCodecCompare.Power
         }
         private static bool HasSeparateSocMediaTile(int deviceId)
         {
-            // Meteor Lake (0x7D40-0x7D67 / 0x7DD0-0x7DDF) 与 Arrow Lake 核显 (0x7D41/0x7D51/0x7D67 等):
-            // 媒体引擎位于独立 SoC Tile，IGCL GpuEnergy 仅统计 3D Graphics Tile，不包含硬件编解码功耗。
-            return (deviceId >= 0x7D40 && deviceId <= 0x7D67) || (deviceId >= 0x7DD0 && deviceId <= 0x7DDF);
+            // Meteor Lake (0x7D40-0x7D67 / 0x7DD0-0x7DDF)、Arrow Lake (0x7D41/0x7D51/0x7D67)、
+            // Lunar Lake (Arc 140V/130V: 0x6400-0x64FF) 与 Panther Lake (0xB080-0xB0FF):
+            // 媒体引擎位于独立 SoC/Media 模块，视频编解码时 3D Graphics Tile 处于休眠，IGCL GpuEnergy 会回报 0.0W。
+            return (deviceId >= 0x7D40 && deviceId <= 0x7D67)
+                || (deviceId >= 0x7DD0 && deviceId <= 0x7DDF)
+                || (deviceId >= 0x6400 && deviceId <= 0x64FF)
+                || (deviceId >= 0xB080 && deviceId <= 0xB0FF);
         }
         private static bool IsLikelyIntegratedIntel(int bus, int slot, int function)
         {
@@ -926,7 +932,15 @@ namespace GpuCodecCompare.Power
                 return Reading.Missing("Intel 驱动未提供 GPU 能量计数器");
             }
             string scope = card ? "整卡" : (d.IsIntegrated ? "核显芯片/共享封装域" : "GPU芯片");
-            return Energy(d, data.Time.AsDouble(), energy.AsDouble(), scope);
+            var reading = Energy(d, data.Time.AsDouble(), energy.AsDouble(), scope);
+            if (d.IsIntegrated && !card && reading.Available && reading.Watts < 0.05)
+            {
+                // 3D Graphics Tile is in RC6 sleep (0.0W) while Media Engine is active; fall back to SoC Energy Meter.
+                var emi = energyMeter.Read(preferGpuDomain: false, "Windows Energy Meter · Intel 核显域", "Windows Energy Meter · SoC封装功耗（含媒体模块）");
+                if (emi.Available || (emi.Reason != null && (emi.Reason.Contains("预热") || emi.Reason.Contains("等待"))))
+                    return emi;
+            }
+            return reading;
         }
         public void Reset() { foreach (var d in devices) d.Reset(); energyMeter.Reset(); }
         public void Dispose() { if (api != IntPtr.Zero && close != null) { close(api); api = IntPtr.Zero; } if (module != IntPtr.Zero) { Native.FreeLibrary(module); module = IntPtr.Zero; } }

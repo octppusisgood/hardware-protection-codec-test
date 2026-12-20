@@ -256,14 +256,16 @@ public sealed class BenchCellResult
 
         if (PowerSamples.Count > 0)
         {
-            PowerAvgW = Math.Round(PowerSamples.Average(), 1);
-            PowerMaxW = Math.Round(PowerSamples.Max(), 1);
+            double avgW = PowerSamples.Average();
+            double maxW = PowerSamples.Max();
+            PowerAvgW = avgW < 1.0 ? Math.Round(avgW, 2) : Math.Round(avgW, 1);
+            PowerMaxW = maxW < 1.0 ? Math.Round(maxW, 2) : Math.Round(maxW, 1);
             if (idleWatts.HasValue)
             {
                 PowerIdleW = idleWatts.Value;
                 PowerNetW = Math.Round(PowerAvgW.Value - idleWatts.Value, 1);
             }
-            if (Fps is > 0 && PowerAvgW is > 0.1)
+            if (Fps is > 0 && PowerAvgW is > 0.05)
             {
                 EfficiencyFpsPerW = Math.Round(Fps.Value / PowerAvgW.Value, 2);
             }
