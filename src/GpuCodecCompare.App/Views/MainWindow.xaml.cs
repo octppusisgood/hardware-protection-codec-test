@@ -20,9 +20,9 @@ public partial class MainWindow : Window
         _vm = new MainViewModel();
         _vm.PromptFfmpegMismatch = ShowFfmpegMismatchDialog;
         _vm.ConfirmAppUpdate = ShowAppUpdateDialog;
-        _vm.OsdTelemetryUpdated += (gpuName, live, stream, listening) =>
+        _vm.OsdSnapshotUpdated += snap =>
         {
-            _osdWindow?.UpdateTelemetry(gpuName, live, stream, listening);
+            _osdWindow?.UpdateSnapshot(snap);
         };
         DataContext = _vm;
         _vm.MatrixStructureChanged += RebuildMatrix2DColumns;
@@ -188,17 +188,17 @@ public partial class MainWindow : Window
             return;
         }
 
-        _vm.EnsureOsdBridgeStarted();
+        _vm.StartOsdMonitoring();
         var osd = new OsdOverlayWindow();
         osd.LaunchMonitorBrowserRequested += () => _vm.LaunchMonitorBrowser();
         osd.Closed += (_, _) =>
         {
+            _vm.StopOsdMonitoring();
             _osdWindow = null;
             OsdToggleBtn.Content = "📺 悬浮 OSD";
         };
         _osdWindow = osd;
-        var snap = _vm.GetOsdSnapshot();
-        osd.UpdateTelemetry(snap.GpuName, snap.Live, snap.Stream, snap.BridgeListening);
+        osd.UpdateSnapshot(_vm.BuildInitialOsdSnapshot());
         osd.Show();
         OsdToggleBtn.Content = "📺 关闭 OSD";
     }

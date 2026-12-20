@@ -2,8 +2,8 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Media;
 using GpuCodecCompare.Core.Hardware;
-using GpuCodecCompare.Power;
 
 namespace GpuCodecCompare.App.Views;
 
@@ -18,54 +18,77 @@ public partial class OsdOverlayWindow : Window
     [DllImport("user32.dll")]
     private static extern int SetWindowLong(IntPtr hwnd, int index, int newStyle);
 
+    private static readonly SolidColorBrush HwBg = new(Color.FromRgb(16, 60, 42));
+    private static readonly SolidColorBrush HwFg = new(Color.FromRgb(52, 211, 153));
+    private static readonly SolidColorBrush SwBg = new(Color.FromRgb(74, 46, 12));
+    private static readonly SolidColorBrush SwFg = new(Color.FromRgb(251, 191, 36));
+    private static readonly SolidColorBrush IdleBg = new(Color.FromRgb(31, 41, 55));
+    private static readonly SolidColorBrush IdleFg = new(Color.FromRgb(156, 163, 175));
+
     public bool IsClickThrough { get; private set; }
     public event Action? LaunchMonitorBrowserRequested;
 
     public OsdOverlayWindow()
     {
         InitializeComponent();
-        Left = Math.Max(20, SystemParameters.WorkArea.Right - 340);
+        Left = Math.Max(20, SystemParameters.WorkArea.Right - 356);
         Top = 24;
     }
 
-    public void UpdateTelemetry(string gpuName, LiveReading live, StreamVideoSnapshot? stream, bool bridgeListening)
+    public void UpdateSnapshot(OsdDisplaySnapshot snap)
     {
-        GpuTitleText.Text = string.IsNullOrWhiteSpace(gpuName) ? "GPU 实时监控" : gpuName;
+        switch (snap.Mode)
+        {
+            case OsdDecodeMode.Hardware:
+                ModeBadgeBorder.Background = HwBg;
+                ModeBadgeText.Foreground = HwFg;
+                ModeBadgeText.Text = "✅ 硬件解码";
+                break;
+            case OsdDecodeMode.Software:
+                ModeBadgeBorder.Background = SwBg;
+                ModeBadgeText.Foreground = SwFg;
+                ModeBadgeText.Text = "⚠ CPU 软解";
+                break;
+            default:
+                ModeBadgeBorder.Background = IdleBg;
+                ModeBadgeText.Foreground = IdleFg;
+                ModeBadgeText.Text = "⏸ 空闲待机";
+                break;
+        }
 
-        if (live.PowerAvailable)
-            PowerValueText.Text = live.Watts < 1.0 ? $"{live.Watts:F2} W" : $"{live.Watts:F1} W";
+        HardwareNameText.Text = snap.HardwareName;
+        PowerLabelText.Text = snap.PowerLabel;
+
+        if (snap.PowerAvailable)
+            PowerValueText.Text = snap.PowerWatts < 1.0 ? $"{snap.PowerWatts:F2} W" : $"{snap.PowerWatts:F1} W";
         else
             PowerValueText.Text = "N/A";
 
-        double decVal = live.DecodeAvailable ? live.DecodePercent : (live.SharedAvailable ? live.SharedPercent : -1);
-        double encVal = live.EncodeAvailable ? live.EncodePercent : (live.SharedAvailable ? live.SharedPercent : -1);
-        DecodeValueText.Text = decVal >= 0 ? $"{decVal:0.#}%" : "--";
-        EncodeValueText.Text = encVal >= 0 ? $"{encVal:0.#}%" : "--";
+        DecodeValueText.Text = snap.Mode == OsdDecodeMode.Software
+            ? "软解"
+            : (snap.DecodePercent >= 0 ? $"{snap.DecodePercent:0.#}%" : "--");
+        EncodeValueText.Text = snap.EncodePercent >= 0 ? $"{snap.EncodePercent:0.#}%" : "--";
 
-        var procParts = new List<string>();
-        if (!string.IsNullOrEmpty(live.ActiveDecodeProcess))
-            procParts.Add($"硬解: {live.ActiveDecodeProcess}");
-        if (!string.IsNullOrEmpty(live.ActiveEncodeProcess))
-            procParts.Add($"硬编: {live.ActiveEncodeProcess}");
-        ProcessLineText.Text = procParts.Count > 0 ? $"活跃进程 · {string.Join(" | ", procParts)}" : "活跃进程 · 空闲";
+        ProcessLineText.Text = string.IsNullOrWhiteSpace(snap.ActiveProcessText)
+            ? "活跃进程 · 空闲"
+            : snap.ActiveProcessText;
 
-        if (stream != null)
+        if (snap.Stream != null)
         {
-            SiteHostText.Text = string.IsNullOrWhiteSpace(stream.SiteHost) ? "浏览器视频" : stream.SiteHost;
-            CodecSpecText.Text = stream.Codec.DisplayLine;
-            ResFpsText.Text = stream.ResolutionFpsText;
+            SiteHostText.Text = string.IsNullOrWhiteSpace(snap.Stream.SiteHost) ? "浏览器视频" : snap.Stream.SiteHost;
+            CodecSpecText.Text = snap.Stream.Codec.DisplayLine;
+            ResFpsText.Text = snap.Stream.ResolutionFpsText;
             QuickLaunchBrowserBtn.Visibility = Visibility.Collapsed;
         }
         else
         {
-            SiteHostText.Text = bridgeListening ? "监听 127.0.0.1:47621" : "桥接未启动";
+            SiteHostText.Text = snap.BridgeListening ? "监听 127.0.0.1:47621" : "桥接未启动";
             CodecSpecText.Text = "等待网页流媒体播放...";
             ResFpsText.Text = "在监控浏览器中播放视频即可自动识别编码与位深";
             QuickLaunchBrowserBtn.Visibility = Visibility.Visible;
         }
 
-        string pSrc = live.PowerAvailable ? live.PowerSource : live.PowerReason;
-        PowerSourceText.Text = string.IsNullOrWhiteSpace(pSrc) ? "" : $"功耗来源: {pSrc}";
+        PowerSourceText.Text = string.IsNullOrWhiteSpace(snap.PowerSource) ? "" : $"功耗来源: {snap.PowerSource}";
     }
 
     public void SetClickThrough(bool enable)

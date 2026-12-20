@@ -127,9 +127,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private readonly SourceMediaManager _sourceManager;
     private readonly PowerTelemetryService _powerService;
     private readonly OsdTelemetryBridge _osdBridge = new();
+    private readonly GpuCodecCompare.Power.MultiGpuEngineMonitor _osdEngineMonitor = new();
+    private readonly string _cpuModelName = GpuDiscoveryService.GetCpuModelName();
     private readonly BenchmarkRunner _runner;
     private readonly DispatcherTimer _liveTimer;
     private CancellationTokenSource? _runCts;
+    private CancellationTokenSource? _osdPollCts;
     private FfmpegVersionProfile? _manualPinnedProfile;
     private AppUpdateInfo? _pendingUpdateInfo;
     private string _updateButtonLabel = "🔄 检查更新";
@@ -175,13 +178,163 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public ObservableCollection<string> Logs { get; } = [];
 
     public event Action? MatrixStructureChanged;
-    public event Action<string, GpuCodecCompare.Power.LiveReading, StreamVideoSnapshot?, bool>? OsdTelemetryUpdated;
+    public event Action<OsdDisplaySnapshot>? OsdSnapshotUpdated;
 
     public void EnsureOsdBridgeStarted() => _osdBridge.Start();
 
-    public (string GpuName, GpuCodecCompare.Power.LiveReading Live, StreamVideoSnapshot? Stream, bool BridgeListening) GetOsdSnapshot()
+    public void StartOsdMonitoring()
     {
-        return (SelectedGpu?.ShortName ?? "GPU 实时监控", _powerService.GetLiveSnapshot(), _osdBridge.GetLatestSnapshot(), _osdBridge.IsListening);
+        _osdBridge.Start();
+        if (_osdPollCts != null) return;
+        _osdPollCts = new CancellationTokenSource();
+        var ct = _osdPollCts.Token;
+        var hwGpus = Gpus.Where(g => !g.IsSoftware && !string.IsNullOrEmpty(g.LuidString)).ToList();
+        var luids = hwGpus.Select(g => g.LuidString).ToList();
+
+        _ = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    var engineMap = _osdEngineMonitor.PollAll(luids);
+                    var stream = _osdBridge.GetLatestSnapshot();
+                    var snap = BuildIndependentOsdSnapshot(hwGpus, engineMap, stream);
+                    Application.Current?.Dispatcher.BeginInvoke(() => OsdSnapshotUpdated?.Invoke(snap));
+                }
+                catch { }
+                try { await Task.Delay(900, ct); } catch { break; }
+            }
+        }, ct);
+    }
+
+    public void StopOsdMonitoring()
+    {
+        try { _osdPollCts?.Cancel(); } catch { }
+        try { _osdPollCts?.Dispose(); } catch { }
+        _osdPollCts = null;
+    }
+
+    public OsdDisplaySnapshot BuildInitialOsdSnapshot()
+    {
+        return new OsdDisplaySnapshot(
+            Mode: OsdDecodeMode.Idle,
+            HardwareName: "自动识别当前解码硬件...",
+            PowerLabel: "实时功耗",
+            PowerAvailable: false,
+            PowerWatts: 0,
+            PowerSource: "",
+            DecodePercent: 0,
+            EncodePercent: 0,
+            ActiveProcessText: "活跃进程 · 检测中...",
+            Stream: _osdBridge.GetLatestSnapshot(),
+            BridgeListening: _osdBridge.IsListening);
+    }
+
+    private OsdDisplaySnapshot BuildIndependentOsdSnapshot(
+        List<GpuTargetInfo> hwGpus,
+        Dictionary<string, GpuCodecCompare.Power.MultiGpuEngineSnapshot> engineMap,
+        StreamVideoSnapshot? stream)
+    {
+        // 1. Find the physical GPU currently doing hardware decode (independent of SelectedGpu!).
+        GpuTargetInfo? activeDecGpu = null;
+        GpuCodecCompare.Power.MultiGpuEngineSnapshot? activeDecEng = null;
+        double bestDec = 0;
+
+        GpuTargetInfo? activeEncGpu = null;
+        GpuCodecCompare.Power.MultiGpuEngineSnapshot? activeEncEng = null;
+        double bestEnc = 0;
+
+        foreach (var gpu in hwGpus)
+        {
+            if (!engineMap.TryGetValue(gpu.LuidString, out var eng)) continue;
+            if (eng.EffectiveDecodePercent > bestDec)
+            {
+                bestDec = eng.EffectiveDecodePercent;
+                activeDecGpu = gpu;
+                activeDecEng = eng;
+            }
+            if (eng.EffectiveEncodePercent > bestEnc)
+            {
+                bestEnc = eng.EffectiveEncodePercent;
+                activeEncGpu = gpu;
+                activeEncEng = eng;
+            }
+        }
+
+        // Case A: A physical GPU is actively hardware-decoding (>= 1%)
+        if (activeDecGpu != null && activeDecEng != null && bestDec >= 1.0)
+        {
+            var pwr = _powerService.ReadOnce(activeDecGpu);
+            var procs = new List<string>();
+            if (!string.IsNullOrEmpty(activeDecEng.ActiveDecodeProcess)) procs.Add($"硬解: {activeDecEng.ActiveDecodeProcess}");
+            if (!string.IsNullOrEmpty(activeDecEng.ActiveEncodeProcess)) procs.Add($"硬编: {activeDecEng.ActiveEncodeProcess}");
+            string procText = procs.Count > 0 ? $"活跃进程 · {string.Join(" | ", procs)}" : "活跃进程 · 硬件解码活跃";
+            return new OsdDisplaySnapshot(
+                Mode: OsdDecodeMode.Hardware,
+                HardwareName: activeDecGpu.ShortName,
+                PowerLabel: "解码显卡功耗",
+                PowerAvailable: pwr.Available,
+                PowerWatts: pwr.Watts,
+                PowerSource: pwr.Available ? pwr.Source : pwr.Reason,
+                DecodePercent: bestDec,
+                EncodePercent: activeDecEng.EffectiveEncodePercent,
+                ActiveProcessText: procText,
+                Stream: stream,
+                BridgeListening: _osdBridge.IsListening);
+        }
+
+        // Case B: No GPU is decoding, but a browser video is actively playing -> CPU Software Decode!
+        if (stream != null && !stream.IsPaused)
+        {
+            var cpuPwr = _powerService.ReadCpuPackagePower();
+            return new OsdDisplaySnapshot(
+                Mode: OsdDecodeMode.Software,
+                HardwareName: _cpuModelName,
+                PowerLabel: "CPU封装功耗",
+                PowerAvailable: cpuPwr.Available,
+                PowerWatts: cpuPwr.Watts,
+                PowerSource: cpuPwr.Available ? cpuPwr.Source : cpuPwr.Reason,
+                DecodePercent: 0,
+                EncodePercent: bestEnc,
+                ActiveProcessText: "所有显卡硬解均为 0%，当前由 CPU 软件解码",
+                Stream: stream,
+                BridgeListening: _osdBridge.IsListening);
+        }
+
+        // Case C: Idle (or encode-only activity without video playback)
+        if (activeEncGpu != null && activeEncEng != null && bestEnc >= 1.0)
+        {
+            var pwr = _powerService.ReadOnce(activeEncGpu);
+            string procText = !string.IsNullOrEmpty(activeEncEng.ActiveEncodeProcess)
+                ? $"活跃进程 · 硬编: {activeEncEng.ActiveEncodeProcess}"
+                : "活跃进程 · 硬件编码活跃";
+            return new OsdDisplaySnapshot(
+                Mode: OsdDecodeMode.Hardware,
+                HardwareName: activeEncGpu.ShortName,
+                PowerLabel: "编码显卡功耗",
+                PowerAvailable: pwr.Available,
+                PowerWatts: pwr.Watts,
+                PowerSource: pwr.Available ? pwr.Source : pwr.Reason,
+                DecodePercent: 0,
+                EncodePercent: bestEnc,
+                ActiveProcessText: procText,
+                Stream: stream,
+                BridgeListening: _osdBridge.IsListening);
+        }
+
+        return new OsdDisplaySnapshot(
+            Mode: OsdDecodeMode.Idle,
+            HardwareName: $"空闲 · 自动监测 {hwGpus.Count} 张显卡 + CPU",
+            PowerLabel: "实时功耗",
+            PowerAvailable: false,
+            PowerWatts: 0,
+            PowerSource: "播放视频后自动锁定实际解码硬件",
+            DecodePercent: 0,
+            EncodePercent: 0,
+            ActiveProcessText: "活跃进程 · 空闲",
+            Stream: stream,
+            BridgeListening: _osdBridge.IsListening);
     }
 
     public string? FindBrowserExtensionDirectory()
@@ -1071,7 +1224,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         string pNote = snap.PowerAvailable ? snap.PowerSource : snap.PowerReason;
         LiveNote = $"功耗来源: {pNote}  |  LUID: {(string.IsNullOrEmpty(snap.AdapterLuid) ? SelectedGpu.LuidString : snap.AdapterLuid)}";
-        OsdTelemetryUpdated?.Invoke(SelectedGpu.ShortName, snap, _osdBridge.GetLatestSnapshot(), _osdBridge.IsListening);
     }
 
     public void AppendLog(string message)
@@ -1083,6 +1235,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public void Dispose()
     {
         _liveTimer.Stop();
+        StopOsdMonitoring();
         _runCts?.Cancel();
         _osdBridge.Dispose();
         _powerService.Dispose();

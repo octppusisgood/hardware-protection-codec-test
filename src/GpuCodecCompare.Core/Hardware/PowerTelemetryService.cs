@@ -28,6 +28,14 @@ public sealed class PowerTelemetryService : IDisposable
         }
     }
 
+    public Reading ReadCpuPackagePower()
+    {
+        lock (_readerLock)
+        {
+            return _reader.ReadCpuPackagePower();
+        }
+    }
+
     private void ResetReader()
     {
         lock (_readerLock)

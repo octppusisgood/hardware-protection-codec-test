@@ -362,6 +362,41 @@ namespace GpuCodecCompare.Power
                 return Reading.Missing("Windows Energy Meter 不可用");
             }
         }
+
+        internal Reading ReadPackageOnly(string label)
+        {
+            if (unavailable) return Reading.Missing("Windows Energy Meter 不可用");
+            try
+            {
+                if (category == null) category = new System.Diagnostics.PerformanceCounterCategory("Energy Meter");
+                var counters = category.ReadCategory();
+                var powerTable = counters["power"];
+                if (powerTable == null || powerTable.Count == 0) { unavailable = true; return Reading.Missing("Windows Energy Meter 不可用"); }
+                string pkgInst = null;
+                foreach (string inst in powerTable.Keys)
+                {
+                    string lower = (inst ?? "").ToLowerInvariant();
+                    if (lower == "_total") continue;
+                    if (lower.EndsWith("_pkg") || lower.Contains("_pkg_") || lower.EndsWith("_package")) { pkgInst = inst; break; }
+                }
+                if (string.IsNullOrEmpty(pkgInst)) return Reading.Missing("未找到 CPU 封装功耗计数器");
+                var curr = powerTable[pkgInst].Sample;
+                string key = "pkgonly:" + pkgInst;
+                if (!lastSamples.TryGetValue(key, out var prev))
+                {
+                    lastSamples[key] = curr;
+                    return Reading.Missing("Windows Energy Meter 采样预热中");
+                }
+                if (curr.TimeStamp <= prev.TimeStamp || curr.RawValue == prev.RawValue)
+                    return Reading.Missing("等待 Windows Energy Meter 更新");
+                double mw = System.Diagnostics.CounterSample.Calculate(prev, curr);
+                lastSamples[key] = curr;
+                if (double.IsNaN(mw) || double.IsInfinity(mw) || mw < 10.0)
+                    return Reading.Missing("等待 Windows Energy Meter 更新");
+                return Reading.Value(mw / 1000.0, label);
+            }
+            catch { unavailable = true; return Reading.Missing("Windows Energy Meter 不可用"); }
+        }
     }
 
     internal sealed class NvidiaReader : IReader
@@ -1020,8 +1055,14 @@ namespace GpuCodecCompare.Power
     public sealed class Reader : IDisposable
     {
         private readonly Dictionary<string, IReader> providers = new Dictionary<string, IReader>();
+        private readonly EnergyMeterReader cpuEnergyMeter = new EnergyMeterReader();
         private Dictionary<string, List<Device>> dxgiAdapters;
         private bool disposed;
+        public Reading ReadCpuPackagePower()
+        {
+            if (disposed) return Reading.Missing("功耗读取器已关闭");
+            return cpuEnergyMeter.ReadPackageOnly("Windows Energy Meter · CPU封装功耗");
+        }
         public Reading Read(string vendor, string pnp, int bus, int slot, int function)
         {
             return Read(vendor, pnp, bus, slot, function, null);
@@ -1287,6 +1328,92 @@ namespace GpuCodecCompare.Power
             }
             previous.Clear(); foreach (var pair in next) previous[pair.Key] = pair.Value;
             return Aggregate(points, luid);
+        }
+
+        internal Dictionary<string, EngineTotals> ReadAll(IEnumerable<string> luids)
+        {
+            var luidList = new List<string>();
+            foreach (string l in luids) if (!string.IsNullOrEmpty(l)) luidList.Add(l);
+            var map = new Dictionary<string, EngineTotals>(StringComparer.OrdinalIgnoreCase);
+            if (luidList.Count == 0) return map;
+
+            if (category == null) category = new System.Diagnostics.PerformanceCounterCategory("GPU Engine");
+            var counters = category.ReadCategory();
+            var utilization = counters["Utilization Percentage"];
+            if (utilization == null) return map;
+
+            var next = new Dictionary<string, System.Diagnostics.CounterSample>();
+            var pointsByLuid = new Dictionary<string, List<EnginePoint>>(StringComparer.OrdinalIgnoreCase);
+            foreach (string l in luidList) pointsByLuid[l] = new List<EnginePoint>();
+
+            foreach (string name in utilization.Keys)
+            {
+                string matchedLuid = null;
+                foreach (string l in luidList)
+                {
+                    if (name.IndexOf("_" + l + "_", StringComparison.OrdinalIgnoreCase) >= 0) { matchedLuid = l; break; }
+                }
+                if (matchedLuid == null) continue;
+                var sample = utilization[name].Sample;
+                var point = new EnginePoint { Name = name };
+                System.Diagnostics.CounterSample before;
+                if (previous.TryGetValue(name, out before))
+                {
+                    try { point.Percent = System.Diagnostics.CounterSample.Calculate(before, sample); point.Ready = true; } catch { }
+                }
+                pointsByLuid[matchedLuid].Add(point);
+                next[name] = sample;
+            }
+            previous.Clear();
+            foreach (var pair in next) previous[pair.Key] = pair.Value;
+
+            foreach (var kv in pointsByLuid) map[kv.Key] = Aggregate(kv.Value, kv.Key);
+            return map;
+        }
+    }
+
+    public sealed class MultiGpuEngineSnapshot
+    {
+        public string AdapterLuid { get; internal set; } = "";
+        public bool DecodeAvailable { get; internal set; }
+        public double DecodePercent { get; internal set; }
+        public bool EncodeAvailable { get; internal set; }
+        public double EncodePercent { get; internal set; }
+        public bool SharedAvailable { get; internal set; }
+        public double SharedPercent { get; internal set; }
+        public string ActiveDecodeProcess { get; internal set; } = "";
+        public string ActiveEncodeProcess { get; internal set; } = "";
+        public double EffectiveDecodePercent => DecodeAvailable ? DecodePercent : (SharedAvailable ? SharedPercent : 0);
+        public double EffectiveEncodePercent => EncodeAvailable ? EncodePercent : (SharedAvailable ? SharedPercent : 0);
+    }
+
+    public sealed class MultiGpuEngineMonitor
+    {
+        private readonly EngineSampler sampler = new EngineSampler();
+        public Dictionary<string, MultiGpuEngineSnapshot> PollAll(IEnumerable<string> luids)
+        {
+            var result = new Dictionary<string, MultiGpuEngineSnapshot>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var raw = sampler.ReadAll(luids);
+                foreach (var kv in raw)
+                {
+                    result[kv.Key] = new MultiGpuEngineSnapshot
+                    {
+                        AdapterLuid = kv.Key,
+                        DecodeAvailable = kv.Value.DecodeAvailable,
+                        DecodePercent = kv.Value.Decode,
+                        EncodeAvailable = kv.Value.EncodeAvailable,
+                        EncodePercent = kv.Value.Encode,
+                        SharedAvailable = kv.Value.SharedAvailable,
+                        SharedPercent = kv.Value.Shared,
+                        ActiveDecodeProcess = kv.Value.ActiveDecodeProcess ?? "",
+                        ActiveEncodeProcess = kv.Value.ActiveEncodeProcess ?? ""
+                    };
+                }
+            }
+            catch { }
+            return result;
         }
     }
 

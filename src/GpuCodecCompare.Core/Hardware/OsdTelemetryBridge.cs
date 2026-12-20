@@ -26,6 +26,26 @@ public sealed record ParsedCodecSpec(
     }
 }
 
+public enum OsdDecodeMode
+{
+    Idle,
+    Hardware,
+    Software
+}
+
+public sealed record OsdDisplaySnapshot(
+    OsdDecodeMode Mode,
+    string HardwareName,
+    string PowerLabel,
+    bool PowerAvailable,
+    double PowerWatts,
+    string PowerSource,
+    double DecodePercent,
+    double EncodePercent,
+    string ActiveProcessText,
+    StreamVideoSnapshot? Stream,
+    bool BridgeListening);
+
 public sealed record StreamVideoSnapshot(
     DateTime UpdatedUtc,
     string SiteHost,
