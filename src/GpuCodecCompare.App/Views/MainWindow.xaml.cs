@@ -18,6 +18,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         _vm = new MainViewModel();
         _vm.PromptFfmpegMismatch = ShowFfmpegMismatchDialog;
+        _vm.ConfirmAppUpdate = ShowAppUpdateDialog;
         DataContext = _vm;
         _vm.MatrixStructureChanged += RebuildMatrix2DColumns;
         RebuildMatrix2DColumns();
@@ -162,6 +163,104 @@ public partial class MainWindow : Window
     private async void OnStartClick(object sender, RoutedEventArgs e) => await _vm.StartBenchmarkAsync();
     private void OnStopClick(object sender, RoutedEventArgs e) => _vm.StopBenchmark();
     private async void OnDownloadFfmpegClick(object sender, RoutedEventArgs e) => await _vm.DownloadFfmpegAsync();
+    private async void OnCheckUpdateClick(object sender, RoutedEventArgs e) => await _vm.CheckAndApplyUpdateAsync();
+
+    private bool ShowAppUpdateDialog(AppUpdateInfo info)
+    {
+        bool confirmed = false;
+        var dlg = new Window
+        {
+            Title = $"发现新版本 {info.LatestTag}",
+            Owner = this,
+            Width = 540,
+            SizeToContent = SizeToContent.Height,
+            ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = (Brush)FindResource("AppBgBrush"),
+            Foreground = (Brush)FindResource("TextPrimaryBrush"),
+            FontFamily = FontFamily
+        };
+
+        var root = new StackPanel { Margin = new Thickness(20) };
+        root.Children.Add(new TextBlock
+        {
+            Text = $"发现新版本：{info.ReleaseTitle}",
+            FontSize = 15,
+            FontWeight = FontWeights.Bold,
+            Margin = new Thickness(0, 0, 0, 6)
+        });
+
+        string sizeInfo = info.AssetSizeBytes > 0 ? $" · 更新包约 {info.AssetSizeBytes / 1048576.0:F1} MB" : "";
+        root.Children.Add(new TextBlock
+        {
+            Text = $"当前版本：v{info.CurrentVersion}   →   最新版本：{info.LatestTag}{sizeInfo}（保留已缓存的 FFmpeg 与测试素材）",
+            FontSize = 12,
+            Foreground = (Brush)FindResource("TextSecondaryBrush"),
+            Margin = new Thickness(0, 0, 0, 12)
+        });
+
+        var notesBox = new TextBox
+        {
+            Text = string.IsNullOrWhiteSpace(info.ReleaseNotes) ? "暂无更新说明。" : info.ReleaseNotes,
+            IsReadOnly = true,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            MaxHeight = 220,
+            MinHeight = 100,
+            Padding = new Thickness(10),
+            FontSize = 12,
+            Background = (Brush)FindResource("CardBgBrush"),
+            Foreground = (Brush)FindResource("TextPrimaryBrush"),
+            BorderBrush = (Brush)FindResource("BorderBrushMain"),
+            Margin = new Thickness(0, 0, 0, 16)
+        };
+        root.Children.Add(notesBox);
+
+        var btnPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+
+        var btnWeb = new Button
+        {
+            Content = "查看发布页",
+            Style = (Style)FindResource("ModernBtn"),
+            Padding = new Thickness(12, 7, 12, 7),
+            Margin = new Thickness(0, 0, 8, 0)
+        };
+        btnWeb.Click += (_, _) =>
+        {
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = info.HtmlUrl, UseShellExecute = true }); } catch { }
+        };
+
+        var btnUpdate = new Button
+        {
+            Content = $"立即更新并重启 ({info.LatestTag})",
+            Style = (Style)FindResource("PrimaryBtn"),
+            Padding = new Thickness(14, 7, 14, 7),
+            Margin = new Thickness(0, 0, 8, 0),
+            IsDefault = true
+        };
+        btnUpdate.Click += (_, _) => { confirmed = true; dlg.DialogResult = true; };
+
+        var btnLater = new Button
+        {
+            Content = "稍后",
+            Style = (Style)FindResource("ModernBtn"),
+            Padding = new Thickness(14, 7, 14, 7)
+        };
+        btnLater.Click += (_, _) => { confirmed = false; dlg.DialogResult = false; };
+
+        btnPanel.Children.Add(btnWeb);
+        btnPanel.Children.Add(btnUpdate);
+        btnPanel.Children.Add(btnLater);
+        root.Children.Add(btnPanel);
+
+        dlg.Content = root;
+        dlg.ShowDialog();
+        return confirmed;
+    }
 
     private void OnSelectFfmpegVersionClick(object sender, RoutedEventArgs e)
     {

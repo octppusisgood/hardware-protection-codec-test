@@ -130,9 +130,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private readonly DispatcherTimer _liveTimer;
     private CancellationTokenSource? _runCts;
     private FfmpegVersionProfile? _manualPinnedProfile;
+    private AppUpdateInfo? _pendingUpdateInfo;
+    private string _updateButtonLabel = "🔄 检查更新";
     private string _lastExportDirectory = Path.Combine(AppContext.BaseDirectory, "results");
 
     public Func<string, string, string, FfmpegMismatchAction>? PromptFfmpegMismatch { get; set; }
+    public Func<AppUpdateInfo, bool>? ConfirmAppUpdate { get; set; }
 
     private GpuTargetInfo? _selectedGpu;
     private bool _isNativeEngine;
@@ -211,6 +214,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         _liveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
         _liveTimer.Tick += (_, _) => PollLiveTelemetry();
         _liveTimer.Start();
+
+        _ = CheckUpdateSilentlyOnStartupAsync();
     }
 
     public GpuTargetInfo? SelectedGpu
@@ -320,6 +325,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         set { if (_isDarkTheme != value) { _isDarkTheme = value; OnPropertyChanged(); OnPropertyChanged(nameof(ThemeToggleLabel)); } }
     }
     public string ThemeToggleLabel => _isDarkTheme ? "☀ 浅色模式" : "🌙 深色模式";
+    public string UpdateButtonLabel { get => _updateButtonLabel; private set { if (_updateButtonLabel != value) { _updateButtonLabel = value; OnPropertyChanged(); } } }
 
     public double ProgressPercent { get => _progressPercent; private set { _progressPercent = value; OnPropertyChanged(); } }
     public string StatusText { get => _statusText; private set { _statusText = value; OnPropertyChanged(); } }
@@ -469,6 +475,106 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         MatrixStructureChanged?.Invoke();
         return vmById;
+    }
+
+    private async Task CheckUpdateSilentlyOnStartupAsync()
+    {
+        try
+        {
+            await Task.Delay(2000);
+            var (ok, info, _) = await AppAutoUpdater.CheckLatestReleaseAsync(CancellationToken.None);
+            if (ok && info != null && info.HasUpdate)
+            {
+                _pendingUpdateInfo = info;
+                Application.Current?.Dispatcher.Invoke(() =>
+                {
+                    UpdateButtonLabel = $"🆕 发现新版 {info.LatestTag}";
+                    AppendLog($"检测到新版本 {info.LatestTag}（当前 v{info.CurrentVersion}），点击右上角按钮可一键更新。");
+                });
+            }
+        }
+        catch { }
+    }
+
+    public async Task CheckAndApplyUpdateAsync()
+    {
+        if (IsRunning) return;
+        _runCts = new CancellationTokenSource();
+        IsRunning = true;
+        ProgressPercent = 0;
+        StatusText = "正在检查 GitHub 最新版本...";
+
+        try
+        {
+            var (ok, info, err) = await AppAutoUpdater.CheckLatestReleaseAsync(_runCts.Token);
+            if (!ok || info == null)
+            {
+                StatusText = err;
+                AppendLog(err);
+                MessageBox.Show($"{err}\n\n请检查网络连接后重试。", "检查更新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            if (!info.HasUpdate)
+            {
+                UpdateButtonLabel = "🔄 检查更新";
+                StatusText = $"当前已是最新版本 (v{info.CurrentVersion})";
+                AppendLog($"检查更新: 当前已是最新版本 v{info.CurrentVersion}（GitHub 最新 {info.LatestTag}）。");
+                MessageBox.Show($"当前已是最新版本 v{info.CurrentVersion}（GitHub 最新正式版：{info.LatestTag}）。",
+                    "已是最新版本", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            _pendingUpdateInfo = info;
+            UpdateButtonLabel = $"🆕 发现新版 {info.LatestTag}";
+            StatusText = $"发现新版本 {info.LatestTag}（当前 v{info.CurrentVersion}）";
+
+            bool shouldUpdate = ConfirmAppUpdate != null
+                ? ConfirmAppUpdate(info)
+                : MessageBox.Show($"发现新版本 {info.LatestTag}，是否立即下载更新并自动重启？", "发现新版本", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes;
+
+            if (!shouldUpdate) return;
+
+            var progress = new Progress<AppUpdateProgress>(p =>
+            {
+                StatusText = p.Stage;
+                if (p.TotalBytes > 0) ProgressPercent = p.Percent;
+            });
+
+            var (dlOk, scriptPath, dlMsg) = await AppAutoUpdater.DownloadAndStageUpdateAsync(
+                info,
+                progress,
+                logMsg => Application.Current.Dispatcher.Invoke(() => AppendLog(logMsg)),
+                _runCts.Token);
+
+            StatusText = dlMsg;
+            if (!dlOk)
+            {
+                MessageBox.Show(dlMsg, "自动更新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            AppendLog($"更新已就绪，正在退出并启动自动替换脚本至 {info.LatestTag}...");
+            AppAutoUpdater.LaunchUpdaterScript(scriptPath);
+            Application.Current.Shutdown();
+        }
+        catch (OperationCanceledException)
+        {
+            StatusText = "更新已取消";
+            AppendLog("软件更新已取消。");
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"更新异常: {ex.Message}";
+            AppendLog($"软件更新异常: {ex}");
+            MessageBox.Show($"更新异常：{ex.Message}", "更新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            IsRunning = false;
+            _runCts?.Dispose();
+            _runCts = null;
+        }
     }
 
     public bool IsProfileInstalled(FfmpegVersionProfile profile) =>

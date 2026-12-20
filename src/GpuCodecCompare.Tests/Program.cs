@@ -223,6 +223,10 @@ Assert(FfmpegAutoDownloader.RecommendForTarget(new GpuTargetInfo { Vendor = GpuV
 Assert(!FfmpegLocator.IsVersionCompatible(9, 8) && FfmpegLocator.IsVersionCompatible(8, 8) &&
        FfmpegCodecEngine.IsDriverVersionMismatchError("Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0"),
     "FfmpegLocator & FfmpegCodecEngine detect FFmpeg 9.x vs NVIDIA 582.xx driver incompatibility");
+Assert(AppAutoUpdater.ParseVersionTag("v2.3.0") == new Version(2, 3, 0) &&
+       AppAutoUpdater.ParseVersionTag("2.2.2") == new Version(2, 2, 2) &&
+       AppAutoUpdater.ParseVersionTag("v2.3.0") > AppAutoUpdater.ParseVersionTag("v2.2.2"),
+    "AppAutoUpdater.ParseVersionTag parses and compares GitHub release tags accurately");
 
 string tmpOut = Path.Combine(Path.GetTempPath(), "gpu-codec-dotnet10-test-out");
 if (Directory.Exists(tmpOut)) Directory.Delete(tmpOut, true);
