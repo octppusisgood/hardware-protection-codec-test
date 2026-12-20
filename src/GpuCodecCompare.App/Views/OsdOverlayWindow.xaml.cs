@@ -26,14 +26,19 @@ public partial class OsdOverlayWindow : Window
     private static readonly SolidColorBrush RenderFg = new(Color.FromRgb(192, 132, 252));
     private static readonly SolidColorBrush IdleBg = new(Color.FromRgb(31, 41, 55));
     private static readonly SolidColorBrush IdleFg = new(Color.FromRgb(156, 163, 175));
+    private static readonly SolidColorBrush RecIdleBg = new(Color.FromRgb(33, 38, 45));
+    private static readonly SolidColorBrush RecIdleFg = new(Color.FromRgb(248, 81, 73));
+    private static readonly SolidColorBrush RecActiveBg = new(Color.FromRgb(153, 27, 27));
+    private static readonly SolidColorBrush RecActiveFg = new(Colors.White);
 
     public bool IsClickThrough { get; private set; }
     public event Action? LaunchMonitorBrowserRequested;
+    public event Action? ToggleRecordingRequested;
 
     public OsdOverlayWindow()
     {
         InitializeComponent();
-        Left = Math.Max(20, SystemParameters.WorkArea.Right - 356);
+        Left = Math.Max(20, SystemParameters.WorkArea.Right - 396);
         Top = 24;
     }
 
@@ -93,20 +98,53 @@ public partial class OsdOverlayWindow : Window
 
         if (snap.Stream != null)
         {
-            SiteHostText.Text = string.IsNullOrWhiteSpace(snap.Stream.SiteHost) ? "浏览器视频" : snap.Stream.SiteHost;
-            CodecSpecText.Text = snap.Stream.Codec.DisplayLine;
-            ResFpsText.Text = snap.Stream.ResolutionFpsText;
+            if (snap.Stream.IsLocalFile)
+            {
+                MediaCardTitleText.Text = "本地视频编码";
+                SiteHostText.Text = string.IsNullOrWhiteSpace(snap.Stream.SiteHost) ? "本地播放器" : snap.Stream.SiteHost;
+                CodecSpecText.Text = snap.Stream.Codec.DisplayLine;
+                ResFpsText.Text = snap.Stream.ResolutionFpsText;
+                FileNameText.Text = snap.Stream.PageTitle;
+                FileNameText.Visibility = string.IsNullOrWhiteSpace(snap.Stream.PageTitle) ? Visibility.Collapsed : Visibility.Visible;
+            }
+            else
+            {
+                MediaCardTitleText.Text = "流媒体视频编码";
+                SiteHostText.Text = string.IsNullOrWhiteSpace(snap.Stream.SiteHost) ? "浏览器视频" : snap.Stream.SiteHost;
+                CodecSpecText.Text = snap.Stream.Codec.DisplayLine;
+                ResFpsText.Text = snap.Stream.ResolutionFpsText;
+                FileNameText.Visibility = Visibility.Collapsed;
+            }
             QuickLaunchBrowserBtn.Visibility = Visibility.Collapsed;
         }
         else
         {
+            MediaCardTitleText.Text = "视频编码信息";
             SiteHostText.Text = snap.BridgeListening ? "监听 127.0.0.1:47621" : "桥接未启动";
-            CodecSpecText.Text = "等待网页流媒体播放...";
-            ResFpsText.Text = "在监控浏览器中播放视频即可自动识别编码与位深";
+            CodecSpecText.Text = "等待网页或本地视频播放...";
+            ResFpsText.Text = "支持浏览器流媒体及本地播放器自动识别编码与位深";
+            FileNameText.Visibility = Visibility.Collapsed;
             QuickLaunchBrowserBtn.Visibility = Visibility.Visible;
         }
 
-        PowerSourceText.Text = string.IsNullOrWhiteSpace(snap.PowerSource) ? "" : $"功耗来源: {snap.PowerSource}";
+        if (snap.IsRecording)
+        {
+            var ts = TimeSpan.FromSeconds(snap.RecordedSeconds);
+            RecordBtn.Content = $"⏹ {ts:mm\\:ss}";
+            RecordBtn.Background = RecActiveBg;
+            RecordBtn.Foreground = RecActiveFg;
+        }
+        else
+        {
+            RecordBtn.Content = "⏺ 录制";
+            RecordBtn.Background = RecIdleBg;
+            RecordBtn.Foreground = RecIdleFg;
+        }
+
+        if (!string.IsNullOrWhiteSpace(snap.RecordingNote))
+            PowerSourceText.Text = snap.RecordingNote;
+        else
+            PowerSourceText.Text = string.IsNullOrWhiteSpace(snap.PowerSource) ? "" : $"功耗来源: {snap.PowerSource}";
     }
 
     public void SetClickThrough(bool enable)
@@ -131,5 +169,6 @@ public partial class OsdOverlayWindow : Window
 
     private void OnClickThroughClick(object sender, RoutedEventArgs e) => SetClickThrough(!IsClickThrough);
     private void OnLaunchBrowserClick(object sender, RoutedEventArgs e) => LaunchMonitorBrowserRequested?.Invoke();
+    private void OnToggleRecordClick(object sender, RoutedEventArgs e) => ToggleRecordingRequested?.Invoke();
     private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
 }

@@ -461,6 +461,111 @@ if (locator.IsAvailable)
     }
 }
 
+// LocalMediaProbeService unit checks (ffprobe JSON parsing + DOS path normalization + live handle detection)
+{
+    string hevcHdrJson = """
+    {
+      "streams": [{
+        "codec_name": "hevc",
+        "profile": "Main 10",
+        "pix_fmt": "yuv420p10le",
+        "width": 3840,
+        "height": 2160,
+        "avg_frame_rate": "60000/1001",
+        "color_transfer": "smpte2084",
+        "bit_rate": "18500000"
+      }],
+      "format": { "bit_rate": "19000000" }
+    }
+    """;
+    var hevcSnap = LocalMediaProbeService.ParseFfprobeJson(hevcHdrJson, @"D:\Videos\demo_hdr.mkv", "Microsoft.Media.Player");
+    Assert(hevcSnap.IsLocalFile && hevcSnap.Codec.DisplayLine == "HEVC · 10-bit · 4:2:0 · HDR" &&
+           hevcSnap.Width == 3840 && hevcSnap.Height == 2160 && Math.Abs(hevcSnap.Fps - 59.94) < 0.05 &&
+           hevcSnap.BitrateText == "18.5 Mbps" && hevcSnap.PageTitle == "demo_hdr.mkv",
+        $"LocalMediaProbeService parses HEVC 10-bit 4:2:0 HDR 4K60 ({hevcSnap.Codec.DisplayLine} | {hevcSnap.ResolutionFpsText})");
+
+    string av1Json = """
+    {
+      "streams": [{
+        "codec_name": "av1",
+        "pix_fmt": "yuv422p10le",
+        "width": 1920,
+        "height": 1080,
+        "avg_frame_rate": "24/1",
+        "bits_per_raw_sample": "10"
+      }],
+      "format": { "bit_rate": "4200000" }
+    }
+    """;
+    var av1Snap = LocalMediaProbeService.ParseFfprobeJson(av1Json, @"C:\clip.mp4", "PotPlayerMini64");
+    Assert(av1Snap.Codec.DisplayLine == "AV1 · 10-bit · 4:2:2" && av1Snap.BitrateText == "4.2 Mbps",
+        $"LocalMediaProbeService parses AV1 10-bit 4:2:2 ({av1Snap.Codec.DisplayLine})");
+
+    Assert(LocalMediaProbeService.NormalizeDosPath(@"\\?\C:\Users\test\a.mp4") == @"C:\Users\test\a.mp4" &&
+           LocalMediaProbeService.NormalizeDosPath(@"\\?\UNC\nas\share\b.mkv") == @"\\nas\share\b.mkv",
+        "LocalMediaProbeService.NormalizeDosPath strips \\\\?\\ and \\\\?\\UNC\\ prefixes");
+
+    // Live handle detection check: open a temporary .mp4 file in our own process and verify LocalMediaProbeService detects it
+    string tmpVid = Path.Combine(Path.GetTempPath(), $"gpu_codec_probe_test_{Guid.NewGuid():N}.mp4");
+    try
+    {
+        File.WriteAllBytes(tmpVid, new byte[256]);
+        using var fs = new FileStream(tmpVid, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var probeSvc = new LocalMediaProbeService(new FfmpegLocator());
+        var candidates = new List<(int, string)> { (Environment.ProcessId, "TestPlayer") };
+        StreamVideoSnapshot? detected = null;
+        for (int i = 0; i < 15 && detected == null; i++)
+        {
+            detected = probeSvc.GetOrRefreshLocalVideo(candidates);
+            if (detected == null) await Task.Delay(100);
+        }
+        Assert(detected != null && detected.IsLocalFile && detected.PageTitle == Path.GetFileName(tmpVid),
+            $"LocalMediaProbeService live handle detection found open .mp4 file ({detected?.PageTitle ?? "null"})");
+    }
+    finally
+    {
+        try { if (File.Exists(tmpVid)) File.Delete(tmpVid); } catch { }
+    }
+}
+
+// OsdSessionRecorder unit check (dual GPU+CPU power CSV + SVG HTML export)
+{
+    string recDir = Path.Combine(Path.GetTempPath(), $"gpu_codec_osd_rec_{Guid.NewGuid():N}");
+    try
+    {
+        var rec = new OsdSessionRecorder();
+        rec.Start();
+        var localVid = new StreamVideoSnapshot(
+            DateTime.UtcNow, "Microsoft.Media.Player", "test_4k.mkv", "hevc",
+            new ParsedCodecSpec("HEVC", "10-bit", "4:2:0", true, "hevc"),
+            3840, 2160, 60, false, true, IsLocalFile: true, BitrateText: "20 Mbps");
+        rec.Append(new OsdDisplaySnapshot(
+            OsdDecodeMode.HardwareDecode, "RTX 5090", "解码显卡功耗", true, 32.5, "NVML",
+            45.0, 0, 12.0, "活跃进程 · 硬解: Microsoft.Media.Player", localVid, true,
+            GpuName: "RTX 5090", GpuPowerWatts: 32.5, CpuName: "Ryzen 7 9800X3D", CpuPowerWatts: 24.1));
+        await Task.Delay(50);
+        rec.Append(new OsdDisplaySnapshot(
+            OsdDecodeMode.SoftwareDecode, "Ryzen 7 9800X3D", "CPU封装功耗", true, 48.2, "Windows Energy Meter",
+            0, 0, 30.0, "本地播放器软解 · Microsoft.Media.Player", localVid, true,
+            GpuName: "GTX TITAN X", GpuPowerWatts: 58.0, CpuName: "Ryzen 7 9800X3D", CpuPowerWatts: 48.2));
+        var osdExported = rec.StopAndExport(recDir);
+        Assert(osdExported != null && osdExported.SampleCount == 2 &&
+               File.Exists(osdExported.CsvPath) && File.Exists(osdExported.HtmlPath),
+            "OsdSessionRecorder exports CSV and HTML report with dual GPU+CPU power");
+        string osdCsvText = File.ReadAllText(osdExported!.CsvPath);
+        string osdHtmlText = File.ReadAllText(osdExported.HtmlPath);
+        Assert(osdCsvText.Contains("GPU功耗(W)") && osdCsvText.Contains("CPU封装功耗(W)") &&
+               osdCsvText.Contains("32.50") && osdCsvText.Contains("48.20") && osdCsvText.Contains("test_4k.mkv"),
+            "OsdSessionRecorder CSV includes GPU+CPU power, modes, and local video filename");
+        Assert(osdHtmlText.Contains("<svg") && osdHtmlText.Contains("GPU 功耗") && osdHtmlText.Contains("CPU 封装功耗"),
+            "OsdSessionRecorder HTML embeds SVG power and utilization timeline charts");
+    }
+    finally
+    {
+        try { if (Directory.Exists(recDir)) Directory.Delete(recDir, true); } catch { }
+    }
+}
+
 Console.WriteLine($"=== Done: {passed} passed, {failed} failed ===");
 return failed == 0 ? 0 : 1;
 

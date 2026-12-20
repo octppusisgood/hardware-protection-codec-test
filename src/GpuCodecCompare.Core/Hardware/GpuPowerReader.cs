@@ -1245,6 +1245,7 @@ namespace GpuCodecCompare.Power
         internal double Decode, Encode, Shared, Render3D;
         internal string DecodeReason = "驱动未提供独立解码引擎计数器", EncodeReason = "驱动未提供独立编码引擎计数器";
         internal string ActiveDecodeProcess = "", ActiveEncodeProcess = "", Active3DProcess = "";
+        internal int ActiveDecodePid, ActiveEncodePid, Active3DPid;
     }
     internal sealed class EngineSampler
     {
@@ -1314,9 +1315,9 @@ namespace GpuCodecCompare.Power
             foreach (var kv in encodeByPid) if (kv.Value > topEncVal) { topEncVal = kv.Value; topEncPid = kv.Key; }
             int top3dPid = 0; double top3dVal = 0;
             foreach (var kv in render3dByPid) if (kv.Value > top3dVal) { top3dVal = kv.Value; top3dPid = kv.Key; }
-            if (topDecPid > 0) totals.ActiveDecodeProcess = ResolveProcessName(topDecPid);
-            if (topEncPid > 0) totals.ActiveEncodeProcess = ResolveProcessName(topEncPid);
-            if (top3dPid > 0) totals.Active3DProcess = ResolveProcessName(top3dPid);
+            if (topDecPid > 0) { totals.ActiveDecodePid = topDecPid; totals.ActiveDecodeProcess = ResolveProcessName(topDecPid); }
+            if (topEncPid > 0) { totals.ActiveEncodePid = topEncPid; totals.ActiveEncodeProcess = ResolveProcessName(topEncPid); }
+            if (top3dPid > 0) { totals.Active3DPid = top3dPid; totals.Active3DProcess = ResolveProcessName(top3dPid); }
             if (totals.DecodeAvailable) totals.DecodeReason = "整卡所有进程合计，同类中最忙的解码引擎";
             if (totals.EncodeAvailable) totals.EncodeReason = "整卡所有进程合计，同类中最忙的编码引擎";
             return totals;
@@ -1402,6 +1403,9 @@ namespace GpuCodecCompare.Power
         public string ActiveDecodeProcess { get; internal set; } = "";
         public string ActiveEncodeProcess { get; internal set; } = "";
         public string Active3DProcess { get; internal set; } = "";
+        public int ActiveDecodePid { get; internal set; }
+        public int ActiveEncodePid { get; internal set; }
+        public int Active3DPid { get; internal set; }
         public double EffectiveDecodePercent => DecodeAvailable ? DecodePercent : (SharedAvailable ? SharedPercent : 0);
         public double EffectiveEncodePercent => EncodeAvailable ? EncodePercent : (SharedAvailable ? SharedPercent : 0);
         public double Effective3DPercent => Render3DAvailable ? Render3DPercent : 0;
@@ -1431,7 +1435,10 @@ namespace GpuCodecCompare.Power
                         Render3DPercent = kv.Value.Render3D,
                         ActiveDecodeProcess = kv.Value.ActiveDecodeProcess ?? "",
                         ActiveEncodeProcess = kv.Value.ActiveEncodeProcess ?? "",
-                        Active3DProcess = kv.Value.Active3DProcess ?? ""
+                        Active3DProcess = kv.Value.Active3DProcess ?? "",
+                        ActiveDecodePid = kv.Value.ActiveDecodePid,
+                        ActiveEncodePid = kv.Value.ActiveEncodePid,
+                        Active3DPid = kv.Value.Active3DPid
                     };
                 }
             }

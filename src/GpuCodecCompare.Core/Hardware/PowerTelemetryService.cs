@@ -21,9 +21,9 @@ public sealed class PowerTelemetryService : IDisposable
 
     public Reading ReadOnce(GpuTargetInfo target)
     {
-        if (target.IsSoftware) return new Reading();
         lock (_readerLock)
         {
+            if (target.IsSoftware) return _reader.ReadCpuPackagePower();
             return _reader.Read(target.VendorKey, target.PnpDeviceId, target.PciBus, target.PciSlot, target.PciFunction, target.LuidString);
         }
     }
@@ -47,8 +47,8 @@ public sealed class PowerTelemetryService : IDisposable
     public async Task<(double? IdleWatts, string Source, string Reason)> MeasureIdleBaselineAsync(
         GpuTargetInfo target, bool enabled, CancellationToken ct)
     {
-        if (!enabled || target.IsSoftware)
-            return (null, "", target.IsSoftware ? "CPU 软解无显卡功耗" : "功耗采样已关闭");
+        if (!enabled)
+            return (null, "", "功耗采样已关闭");
 
         _liveMonitor.SetPaused(true);
         try
@@ -112,7 +112,6 @@ public sealed class PowerTelemetryService : IDisposable
     {
         string detectedSource = "";
         var cts = new CancellationTokenSource();
-        if (target.IsSoftware) return cts;
 
         _ = Task.Run(async () =>
         {

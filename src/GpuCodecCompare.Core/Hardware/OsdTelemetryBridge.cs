@@ -48,7 +48,15 @@ public sealed record OsdDisplaySnapshot(
     double Render3DPercent,
     string ActiveProcessText,
     StreamVideoSnapshot? Stream,
-    bool BridgeListening);
+    bool BridgeListening,
+    string GpuName = "",
+    double? GpuPowerWatts = null,
+    string CpuName = "",
+    double? CpuPowerWatts = null,
+    bool IsRecording = false,
+    int RecordedSamples = 0,
+    double RecordedSeconds = 0,
+    string RecordingNote = "");
 
 public sealed record StreamVideoSnapshot(
     DateTime UpdatedUtc,
@@ -60,7 +68,9 @@ public sealed record StreamVideoSnapshot(
     int Height,
     double Fps,
     bool IsPaused,
-    bool IsHdr)
+    bool IsHdr,
+    bool IsLocalFile = false,
+    string BitrateText = "")
 {
     public bool IsFresh => (DateTime.UtcNow - UpdatedUtc).TotalSeconds <= 6.5;
 
@@ -70,8 +80,9 @@ public sealed record StreamVideoSnapshot(
         {
             string res = Width > 0 && Height > 0 ? $"{Width}×{Height}" : "--";
             string fps = Fps >= 1.0 ? $" @ {Fps:0.#} fps" : "";
+            string bitrate = !string.IsNullOrWhiteSpace(BitrateText) ? $" · {BitrateText}" : "";
             string state = IsPaused ? " (已暂停)" : "";
-            return $"{res}{fps}{state}";
+            return $"{res}{fps}{bitrate}{state}";
         }
     }
 }

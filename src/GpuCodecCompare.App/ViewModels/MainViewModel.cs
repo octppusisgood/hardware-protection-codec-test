@@ -127,8 +127,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private readonly SourceMediaManager _sourceManager;
     private readonly PowerTelemetryService _powerService;
     private readonly OsdTelemetryBridge _osdBridge = new();
+    private readonly OsdSessionRecorder _osdRecorder = new();
+    private readonly LocalMediaProbeService _localMediaProbe;
     private readonly GpuCodecCompare.Power.MultiGpuEngineMonitor _osdEngineMonitor = new();
     private readonly string _cpuModelName = GpuDiscoveryService.GetCpuModelName();
+    private string _osdRecordingNote = "";
     private readonly BenchmarkRunner _runner;
     private readonly DispatcherTimer _liveTimer;
     private CancellationTokenSource? _runCts;
@@ -200,6 +203,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                     var engineMap = _osdEngineMonitor.PollAll(luids);
                     var stream = _osdBridge.GetLatestSnapshot();
                     var snap = BuildIndependentOsdSnapshot(hwGpus, engineMap, stream);
+                    if (_osdRecorder.IsRecording)
+                    {
+                        _osdRecorder.Append(snap);
+                        snap = snap with
+                        {
+                            IsRecording = true,
+                            RecordedSamples = _osdRecorder.SampleCount,
+                            RecordedSeconds = _osdRecorder.ElapsedSeconds,
+                            RecordingNote = _osdRecordingNote
+                        };
+                    }
                     Application.Current?.Dispatcher.BeginInvoke(() => OsdSnapshotUpdated?.Invoke(snap));
                 }
                 catch { }
@@ -208,8 +222,51 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }, ct);
     }
 
+    public void ToggleOsdRecording()
+    {
+        if (!_osdRecorder.IsRecording)
+        {
+            _osdRecorder.Start();
+            _osdRecordingNote = "⏺ 录制中 · 同时记录 GPU + CPU 功耗与编解码状态";
+            AppendLog("[OSD] 开始录制编解码功耗与状态时间轴...");
+            return;
+        }
+
+        string outDir = Path.Combine(AppContext.BaseDirectory, "results", "osd-logs");
+        var res = _osdRecorder.StopAndExport(outDir);
+        if (res != null)
+        {
+            _osdRecordingNote = $"已保存 {res.SampleCount} 点 ({res.DurationSec:0.#}s): {Path.GetFileName(res.HtmlPath)}";
+            AppendLog($"[OSD] 录制已导出 ({res.SampleCount} 点 / {res.DurationSec:0.#}s): {res.CsvPath} | {res.HtmlPath}");
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = $"/select,\"{res.HtmlPath}\"",
+                    UseShellExecute = true
+                });
+            }
+            catch { }
+        }
+        else
+        {
+            _osdRecordingNote = "录制已停止（无采样点）";
+        }
+    }
+
     public void StopOsdMonitoring()
     {
+        if (_osdRecorder.IsRecording)
+        {
+            string outDir = Path.Combine(AppContext.BaseDirectory, "results", "osd-logs");
+            var res = _osdRecorder.StopAndExport(outDir);
+            if (res != null)
+            {
+                _osdRecordingNote = $"已自动保存: {Path.GetFileName(res.HtmlPath)}";
+                AppendLog($"[OSD] 关闭前已自动保存录制 ({res.SampleCount} 点): {res.CsvPath}");
+            }
+        }
         try { _osdPollCts?.Cancel(); } catch { }
         try { _osdPollCts?.Dispose(); } catch { }
         _osdPollCts = null;
@@ -230,6 +287,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             ActiveProcessText: "活跃进程 · 检测中...",
             Stream: _osdBridge.GetLatestSnapshot(),
             BridgeListening: _osdBridge.IsListening);
+    }
+
+    private static bool IsDesktopShellProcess(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName)) return false;
+        string p = processName.ToLowerInvariant();
+        return p == "dwm" || p == "csrss" || p == "explorer"
+            || p == "shellexperiencehost" || p == "startmenuexperiencehost"
+            || p == "searchhost" || p == "textinputhost" || p == "lockapp"
+            || p == "gpucodeccompare";
     }
 
     private static bool IsKnownLocalVideoPlayer(string? processName)
@@ -269,6 +336,51 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (eng.Effective3DPercent > best3d) { best3d = eng.Effective3DPercent; active3dGpu = gpu; active3dEng = eng; }
         }
 
+        // Resolve local video file info when no active browser stream is playing.
+        StreamVideoSnapshot? effectiveStream = stream;
+        if (effectiveStream == null || effectiveStream.IsPaused)
+        {
+            var localCandidates = new List<(int Pid, string ProcessName)>();
+            if (activeDecEng != null && bestDec >= 1.0 && activeDecEng.ActiveDecodePid > 0 &&
+                !LocalMediaProbeService.IsBrowserProcess(activeDecEng.ActiveDecodeProcess))
+            {
+                localCandidates.Add((activeDecEng.ActiveDecodePid, activeDecEng.ActiveDecodeProcess));
+            }
+            if (active3dEng != null && best3d >= 1.5 && active3dEng.Active3DPid > 0 &&
+                IsKnownLocalVideoPlayer(active3dEng.Active3DProcess))
+            {
+                localCandidates.Add((active3dEng.Active3DPid, active3dEng.Active3DProcess));
+            }
+            foreach (var eng in engineMap.Values)
+            {
+                if (eng.EffectiveDecodePercent >= 1.0 && eng.ActiveDecodePid > 0 &&
+                    !LocalMediaProbeService.IsBrowserProcess(eng.ActiveDecodeProcess))
+                {
+                    localCandidates.Add((eng.ActiveDecodePid, eng.ActiveDecodeProcess));
+                }
+                if (eng.Effective3DPercent >= 1.5 && eng.Active3DPid > 0 &&
+                    IsKnownLocalVideoPlayer(eng.Active3DProcess))
+                {
+                    localCandidates.Add((eng.Active3DPid, eng.Active3DProcess));
+                }
+            }
+
+            var localMedia = _localMediaProbe.GetOrRefreshLocalVideo(localCandidates);
+            if (localMedia != null) effectiveStream = localMedia;
+        }
+        else
+        {
+            _localMediaProbe.Clear();
+        }
+
+        // Always read CPU package power as well so GPU + CPU dual power is recorded simultaneously.
+        var cpuPwrGlobal = _powerService.ReadCpuPackagePower();
+        double? cpuWattsGlobal = cpuPwrGlobal.Available ? cpuPwrGlobal.Watts : null;
+        bool isRec = _osdRecorder.IsRecording;
+        int recSamples = _osdRecorder.SampleCount;
+        double recSecs = _osdRecorder.ElapsedSeconds;
+        string recNote = _osdRecordingNote;
+
         // Case A: Active GPU hardware decode (and optionally hardware encode simultaneously, e.g., video editor export)
         if (activeDecGpu != null && activeDecEng != null && bestDec >= 1.0)
         {
@@ -289,8 +401,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 EncodePercent: activeDecEng.EffectiveEncodePercent,
                 Render3DPercent: activeDecEng.Effective3DPercent,
                 ActiveProcessText: procText,
-                Stream: stream,
-                BridgeListening: _osdBridge.IsListening);
+                Stream: effectiveStream,
+                BridgeListening: _osdBridge.IsListening,
+                GpuName: activeDecGpu.ShortName,
+                GpuPowerWatts: pwr.Available ? pwr.Watts : null,
+                CpuName: _cpuModelName,
+                CpuPowerWatts: cpuWattsGlobal,
+                IsRecording: isRec,
+                RecordedSamples: recSamples,
+                RecordedSeconds: recSecs,
+                RecordingNote: recNote);
         }
 
         // Case B: Active GPU hardware encode only (e.g., Premiere/Resolve/Jianying/OBS exporting)
@@ -311,35 +431,57 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 EncodePercent: bestEnc,
                 Render3DPercent: activeEncEng.Effective3DPercent,
                 ActiveProcessText: procText,
-                Stream: stream,
-                BridgeListening: _osdBridge.IsListening);
+                Stream: effectiveStream,
+                BridgeListening: _osdBridge.IsListening,
+                GpuName: activeEncGpu.ShortName,
+                GpuPowerWatts: pwr.Available ? pwr.Watts : null,
+                CpuName: _cpuModelName,
+                CpuPowerWatts: cpuWattsGlobal,
+                IsRecording: isRec,
+                RecordedSamples: recSamples,
+                RecordedSeconds: recSecs,
+                RecordingNote: recNote);
         }
 
         // Case C: Browser video actively playing OR local video player rendering with 0% GPU hardware decode -> CPU Software Decode!
         bool localPlayerSw = active3dEng != null && best3d >= 2.0 && IsKnownLocalVideoPlayer(active3dEng.Active3DProcess);
         if ((stream != null && !stream.IsPaused) || localPlayerSw)
         {
-            var cpuPwr = _powerService.ReadCpuPackagePower();
+            var renderGpu = active3dGpu ?? hwGpus.FirstOrDefault();
+            var renderGpuPwr = renderGpu != null ? _powerService.ReadOnce(renderGpu) : new GpuCodecCompare.Power.Reading();
             string procText = localPlayerSw
                 ? $"本地播放器软解 · {active3dEng!.Active3DProcess} (渲染卡 {active3dGpu?.ShortName} 3D {best3d:0.#}%)"
                 : "所有显卡硬解均为 0%，当前由 CPU 软件解码";
+            string srcNote = cpuPwrGlobal.Available ? cpuPwrGlobal.Source : cpuPwrGlobal.Reason;
+            if (renderGpu != null && renderGpuPwr.Available)
+                srcNote = $"{srcNote} · 渲染卡 {renderGpu.ShortName} {renderGpuPwr.Watts:0.1}W";
             return new OsdDisplaySnapshot(
                 Mode: OsdDecodeMode.SoftwareDecode,
                 HardwareName: _cpuModelName,
                 PowerLabel: "CPU封装功耗",
-                PowerAvailable: cpuPwr.Available,
-                PowerWatts: cpuPwr.Watts,
-                PowerSource: cpuPwr.Available ? cpuPwr.Source : cpuPwr.Reason,
+                PowerAvailable: cpuPwrGlobal.Available,
+                PowerWatts: cpuPwrGlobal.Watts,
+                PowerSource: srcNote,
                 DecodePercent: 0,
                 EncodePercent: 0,
                 Render3DPercent: best3d,
                 ActiveProcessText: procText,
-                Stream: stream,
-                BridgeListening: _osdBridge.IsListening);
+                Stream: effectiveStream,
+                BridgeListening: _osdBridge.IsListening,
+                GpuName: renderGpu?.ShortName ?? "",
+                GpuPowerWatts: renderGpuPwr.Available ? renderGpuPwr.Watts : null,
+                CpuName: _cpuModelName,
+                CpuPowerWatts: cpuWattsGlobal,
+                IsRecording: isRec,
+                RecordedSamples: recSamples,
+                RecordedSeconds: recSecs,
+                RecordingNote: recNote);
         }
 
         // Case D: Active GPU 3D/Compute rendering (e.g., DaVinci/PR color grading, Jianying preview, games)
-        if (active3dGpu != null && active3dEng != null && best3d >= 5.0)
+        // Ignore low-utilization desktop compositor jitter (dwm/explorer/etc. when moving mouse on desktop).
+        double render3dThreshold = (active3dEng != null && IsDesktopShellProcess(active3dEng.Active3DProcess)) ? 25.0 : 8.0;
+        if (active3dGpu != null && active3dEng != null && best3d >= render3dThreshold)
         {
             var pwr = _powerService.ReadOnce(active3dGpu);
             string procText = !string.IsNullOrEmpty(active3dEng.Active3DProcess)
@@ -356,10 +498,20 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 EncodePercent: 0,
                 Render3DPercent: best3d,
                 ActiveProcessText: procText,
-                Stream: stream,
-                BridgeListening: _osdBridge.IsListening);
+                Stream: effectiveStream,
+                BridgeListening: _osdBridge.IsListening,
+                GpuName: active3dGpu.ShortName,
+                GpuPowerWatts: pwr.Available ? pwr.Watts : null,
+                CpuName: _cpuModelName,
+                CpuPowerWatts: cpuWattsGlobal,
+                IsRecording: isRec,
+                RecordedSamples: recSamples,
+                RecordedSeconds: recSecs,
+                RecordingNote: recNote);
         }
 
+        var idleGpu = (SelectedGpu != null && !SelectedGpu.IsSoftware) ? SelectedGpu : hwGpus.FirstOrDefault();
+        var idleGpuPwr = (isRec && idleGpu != null) ? _powerService.ReadOnce(idleGpu) : new GpuCodecCompare.Power.Reading();
         return new OsdDisplaySnapshot(
             Mode: OsdDecodeMode.Idle,
             HardwareName: $"空闲 · 自动监测 {hwGpus.Count} 张显卡 + CPU",
@@ -371,8 +523,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             EncodePercent: 0,
             Render3DPercent: best3d,
             ActiveProcessText: "活跃进程 · 空闲",
-            Stream: stream,
-            BridgeListening: _osdBridge.IsListening);
+            Stream: effectiveStream,
+            BridgeListening: _osdBridge.IsListening,
+            GpuName: idleGpu?.ShortName ?? "",
+            GpuPowerWatts: idleGpuPwr.Available ? idleGpuPwr.Watts : null,
+            CpuName: _cpuModelName,
+            CpuPowerWatts: cpuWattsGlobal,
+            IsRecording: isRec,
+            RecordedSamples: recSamples,
+            RecordedSeconds: recSecs,
+            RecordingNote: recNote);
     }
 
     public string? FindBrowserExtensionDirectory()
@@ -454,6 +614,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public MainViewModel()
     {
         _ffmpegLocator = new FfmpegLocator();
+        _localMediaProbe = new LocalMediaProbeService(_ffmpegLocator);
         _sourceManager = new SourceMediaManager(_ffmpegLocator);
         _powerService = new PowerTelemetryService();
         _runner = new BenchmarkRunner(_ffmpegLocator, _sourceManager, _powerService);

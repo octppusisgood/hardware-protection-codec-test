@@ -191,6 +191,7 @@ public partial class MainWindow : Window
         _vm.StartOsdMonitoring();
         var osd = new OsdOverlayWindow();
         osd.LaunchMonitorBrowserRequested += () => _vm.LaunchMonitorBrowser();
+        osd.ToggleRecordingRequested += () => _vm.ToggleOsdRecording();
         osd.Closed += (_, _) =>
         {
             _vm.StopOsdMonitoring();

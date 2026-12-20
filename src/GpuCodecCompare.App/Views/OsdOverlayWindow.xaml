@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="GPU 编解码实时 OSD"
-        Width="356" SizeToContent="Height"
+        Width="396" SizeToContent="Height"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize"
         FontFamily="Microsoft YaHei UI, Segoe UI">
@@ -20,6 +20,10 @@
                     <TextBlock x:Name="ModeBadgeText" Text="⏸ 空闲待机" FontSize="11" FontWeight="Bold" Foreground="#9CA3AF"/>
                 </Border>
                 <StackPanel Grid.Column="2" Orientation="Horizontal">
+                    <Button x:Name="RecordBtn" Content="⏺ 录制" FontSize="10.5" Padding="6,2" Margin="4,0,0,0"
+                            Background="#21262D" Foreground="#F85149" BorderBrush="#30363D" BorderThickness="1"
+                            Cursor="Hand" Click="OnToggleRecordClick"
+                            ToolTip="开始/停止按秒录制 GPU + CPU 功耗与编解码状态，停止后自动导出 CSV 与 HTML 曲线报告"/>
                     <Button x:Name="BrowserBtn" Content="🌐 浏览器" FontSize="10.5" Padding="6,2" Margin="4,0,0,0"
                             Background="#1F3A5F" Foreground="#93C5FD" BorderBrush="#3B82F6" BorderThickness="1"
                             Cursor="Hand" Click="OnLaunchBrowserClick"
@@ -83,7 +87,7 @@
             <TextBlock x:Name="ProcessLineText" Text="活跃进程 · 空闲" FontSize="11" Foreground="#9CA3AF"
                        TextTrimming="CharacterEllipsis" Margin="0,0,0,6"/>
 
-            <!-- Streaming Video Codec Info Card -->
+            <!-- Streaming / Local Video Codec Info Card -->
             <Border Background="#161B22" BorderBrush="#26303C" BorderThickness="1" CornerRadius="6" Padding="8,6">
                 <StackPanel>
                     <Grid>
@@ -91,13 +95,15 @@
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="流媒体视频编码" FontSize="10" Foreground="#8B949E"/>
+                        <TextBlock x:Name="MediaCardTitleText" Text="视频编码信息" FontSize="10" Foreground="#8B949E"/>
                         <TextBlock x:Name="SiteHostText" Grid.Column="1" Text="监听 127.0.0.1:47621" FontSize="10" Foreground="#58A6FF"/>
                     </Grid>
-                    <TextBlock x:Name="CodecSpecText" Text="等待网页流媒体播放..." FontSize="13.5" FontWeight="Bold"
+                    <TextBlock x:Name="CodecSpecText" Text="等待网页或本地视频播放..." FontSize="13.5" FontWeight="Bold"
                                Foreground="#E6EDF3" Margin="0,2,0,1" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock x:Name="ResFpsText" Text="在监控浏览器中播放视频即可自动识别编码与位深" FontSize="10.5"
+                    <TextBlock x:Name="ResFpsText" Text="支持浏览器流媒体及本地播放器自动识别编码与位深" FontSize="10.5"
                                Foreground="#8B949E" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock x:Name="FileNameText" Text="" FontSize="10" Visibility="Collapsed"
+                               Foreground="#79C0FF" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
                     <Button x:Name="QuickLaunchBrowserBtn" Content="🌐 一键启动监控模式浏览器（免装插件）"
                             FontSize="11" FontWeight="SemiBold" Padding="8,4" Margin="0,6,0,0"
                             Background="#1D4ED8" Foreground="White" BorderBrush="#3B82F6" BorderThickness="1"

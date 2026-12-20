@@ -128,7 +128,7 @@ public sealed class BenchmarkRunner
             }
 
             string detectedPowerSource = "";
-            Func<IDisposable?>? beginSteadyPowerScope = (options.EnablePowerSampling && !target.IsSoftware)
+            Func<IDisposable?>? beginSteadyPowerScope = options.EnablePowerSampling
                 ? () => _powerService.StartScopedCellPowerSampling(target, cell.PowerSamples, src =>
                 {
                     if (string.IsNullOrEmpty(detectedPowerSource)) detectedPowerSource = src;
@@ -269,7 +269,7 @@ public sealed class BenchmarkRunner
                     }
                 }
 
-                Func<IDisposable?>? beginSteadyPowerScope = (options.EnablePowerSampling && !target.IsSoftware)
+                Func<IDisposable?>? beginSteadyPowerScope = options.EnablePowerSampling
                     ? () => _powerService.StartScopedCellPowerSampling(target, cell.PowerSamples, src =>
                     {
                         if (string.IsNullOrEmpty(detectedPowerSource)) detectedPowerSource = src;
