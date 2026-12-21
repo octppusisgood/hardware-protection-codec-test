@@ -22,6 +22,13 @@ enum NativeChromaId : int32_t {
     CHROMA_444 = 444
 };
 
+// Pipeline modes
+enum NativePipelineMode : int32_t {
+    NATIVE_PIPE_GPU_ONLY      = 0,
+    NATIVE_PIPE_PLATFORM      = 1,
+    NATIVE_PIPE_REAL_PLAYBACK = 2
+};
+
 #pragma pack(push, 8)
 struct NativeCapQuery {
     uint32_t luidLow;
@@ -55,6 +62,9 @@ struct NativeDecodeRequest {
     int32_t  zeroCopy;
     int32_t  quickCheckOnly;
     int32_t  dumpRawFrames;
+    int32_t  pipelineMode;
+    int32_t  streamCount;
+    int32_t  reserved0;
     double   durationSec;
     double   warmupSec;
     char     inputPathUtf8[1024];
@@ -78,6 +88,8 @@ struct NativeEncodeRequest {
     int32_t  qualityVsSpeed;
     int32_t  quickCheckOnly;
     int32_t  probeFrames;
+    int32_t  pipelineMode;
+    int32_t  streamCount;
     double   durationSec;
     double   warmupSec;
     char     probeOutPathUtf8[1024];
@@ -89,6 +101,8 @@ struct NativeBenchResult {
     int32_t hardwareVerified;
     int32_t frames;
     int32_t probeFramesWritten;
+    int32_t activeStreams;
+    int32_t vpRendered;
     double  elapsedSec;
     double  fps;
     double  bitrateMbps;

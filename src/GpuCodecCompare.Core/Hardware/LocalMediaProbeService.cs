@@ -492,6 +492,14 @@ public sealed class LocalMediaProbeService
 
     // ========================== Windows Kernel Handle Enumeration ==========================
 
+    public static bool CanEnumerateKernelHandles()
+    {
+        IntPtr buf = QueryAllExtendedHandles(out long count);
+        if (buf == IntPtr.Zero) return false;
+        Marshal.FreeHGlobal(buf);
+        return count > 0;
+    }
+
     private List<(int Pid, string FilePath)> FindOpenVideoFiles(IEnumerable<int> targetPids)
     {
         var results = new List<(int Pid, string FilePath)>();

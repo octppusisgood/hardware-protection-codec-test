@@ -56,6 +56,7 @@ public static class GpuDiscoveryService
 
             string shortName = CodecCatalog.GetGpuShortName(d.Name);
             string arch = vendor == GpuVendor.Nvidia ? OfficialNvidiaMatrix.GetArchitecture(d.Name) : "";
+            var engCounts = Reader.GetCodecEngineCounts(d.LuidLow, d.LuidHigh, d.LuidString);
 
             targets.Add(new GpuTargetInfo
             {
@@ -75,7 +76,10 @@ public static class GpuDiscoveryService
                 LuidHigh = d.LuidHigh,
                 LuidString = d.LuidString ?? "",
                 DriverVersion = driverVer,
-                OfficialArch = arch
+                OfficialArch = arch,
+                DecodeEngineCount = engCounts.DecodeEngines,
+                EncodeEngineCount = engCounts.EncodeEngines,
+                VideoProcessingEngineCount = engCounts.VideoProcessingEngines
             });
         }
 
@@ -88,7 +92,9 @@ public static class GpuDiscoveryService
                 ShortName = "CPU 软解/软编",
                 Vendor = GpuVendor.Software,
                 DxgiIndex = -1,
-                NvIndex = -1
+                NvIndex = -1,
+                DecodeEngineCount = 0,
+                EncodeEngineCount = 0
             });
         }
 

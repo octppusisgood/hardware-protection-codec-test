@@ -68,7 +68,8 @@ HRESULT FindAndActivateHwEncoderMft(
     ComPtr<IMFActivate>& outActivate,
     std::string& outMftName,
     bool& outIsAsync,
-    std::string& outError);
+    std::string& outError,
+    int32_t preferredInstanceIndex = 0);
 
 // Shared dynamic frame generator (NV12 / P010 / YUY2 / Y210 / AYUV / Y410)
 void FillDynamicTestFrame(

@@ -22,14 +22,23 @@ if (-not $msbuild) {
 }
 
 Write-Host "[1/3] Building C++20 Native Engine (GpuCodecNative.dll)..." -ForegroundColor Cyan
-& $msbuild (Join-Path $srcDir "GpuCodecCompare.Native\GpuCodecCompare.Native.vcxproj") /p:Configuration=$Configuration /p:Platform=x64 /m /nologo
+& $msbuild (Join-Path $srcDir "GpuCodecCompare.Native\GpuCodecCompare.Native.vcxproj") /p:Configuration=$Configuration /p:Platform=x64 /p:TrackFileAccess=false /p:BuildStlModules=false /m /nologo
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[2/3] Building .NET 10 Core, WPF App & Tests..." -ForegroundColor Cyan
-dotnet build (Join-Path $srcDir "GpuCodecCompare.App\GpuCodecCompare.App.csproj") -c $Configuration -nologo
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-dotnet build (Join-Path $srcDir "GpuCodecCompare.Tests\GpuCodecCompare.Tests.csproj") -c $Configuration -nologo
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$appAssets = Join-Path $srcDir "GpuCodecCompare.App\obj\project.assets.json"
+$testAssets = Join-Path $srcDir "GpuCodecCompare.Tests\obj\project.assets.json"
+if ((Test-Path $appAssets) -and (Test-Path $testAssets)) {
+    dotnet build (Join-Path $srcDir "GpuCodecCompare.App\GpuCodecCompare.App.csproj") -c $Configuration --no-restore -nologo
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    dotnet build (Join-Path $srcDir "GpuCodecCompare.Tests\GpuCodecCompare.Tests.csproj") -c $Configuration --no-restore -nologo
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} else {
+    dotnet build (Join-Path $srcDir "GpuCodecCompare.App\GpuCodecCompare.App.csproj") -c $Configuration -nologo
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    dotnet build (Join-Path $srcDir "GpuCodecCompare.Tests\GpuCodecCompare.Tests.csproj") -c $Configuration -nologo
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 
 if ($RunTests) {
     Write-Host "[3/3] Running Automated Verification Suite..." -ForegroundColor Cyan

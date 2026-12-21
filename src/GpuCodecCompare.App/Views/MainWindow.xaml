@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:models="clr-namespace:GpuCodecCompare.Core.Models;assembly=GpuCodecCompare.Core"
-        Title="硬件保护协会 — GPU 编解码全格式对比工具 v2.5.1 (.NET 10 · 原生 + FFmpeg 双引擎)"
+        Title="硬件保护协会 — GPU 编解码全格式对比工具 v2.7.0 (.NET 10 · 原生 + FFmpeg 双引擎)"
         Width="1360" Height="860" MinWidth="1120" MinHeight="720"
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource AppBgBrush}"
@@ -24,7 +24,7 @@
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <StackPanel Orientation="Vertical">
-                <TextBlock Text="GPU 视频编解码全格式评测工具 v2.5.1 (.NET 10)" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                <TextBlock Text="GPU 视频编解码全格式评测工具 v2.7.0 (.NET 10)" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}"/>
                 <TextBlock Text="{Binding EngineStatusBadge}" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0"/>
             </StackPanel>
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
@@ -163,11 +163,16 @@
                         </ItemsControl>
                     </StackPanel>
 
-                    <!-- Row 3: Speed Tier -->
+                    <!-- Row 3: Speed Tier + Smooth Stream Target FPS -->
                     <TextBlock Grid.Row="3" Grid.Column="0" Text="档位" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
                     <StackPanel Grid.Row="3" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                        <RadioButton GroupName="SpeedTier" Content="2秒标准" Style="{StaticResource SegmentPill}" MinWidth="84" IsChecked="{Binding IsSpeedStd}"/>
-                        <RadioButton GroupName="SpeedTier" Content="5秒精准" Style="{StaticResource SegmentPill}" MinWidth="84" IsChecked="{Binding IsSpeedPrec}"/>
+                        <RadioButton GroupName="SpeedTier" Content="2秒标准" Style="{StaticResource SegmentPill}" MinWidth="76" IsChecked="{Binding IsSpeedStd}"/>
+                        <RadioButton GroupName="SpeedTier" Content="5秒精准" Style="{StaticResource SegmentPill}" MinWidth="76" IsChecked="{Binding IsSpeedPrec}"/>
+                        <TextBlock Text="流畅基准" Margin="10,0,8,0" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                        <RadioButton GroupName="TargetFps" Content="30帧" Style="{StaticResource SegmentPill}" MinWidth="54" IsChecked="{Binding IsTargetFps30}"
+                                     ToolTip="按 30 FPS (如 8K30 / 4K30 视频) 折算可同时流畅播放/编码的路数"/>
+                        <RadioButton GroupName="TargetFps" Content="60帧" Style="{StaticResource SegmentPill}" MinWidth="54" IsChecked="{Binding IsTargetFps60}"
+                                     ToolTip="按 60 FPS (如 8K60 / 4K60 视频) 折算可同时流畅播放/编码的路数"/>
                     </StackPanel>
 
                     <!-- Row 4: Selection summary -->
@@ -194,12 +199,16 @@
                     </WrapPanel>
 
                     <!-- Pipeline mode row -->
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8" IsEnabled="{Binding CanEditOptions}">
-                        <RadioButton GroupName="PipeMode" Content="纯显卡性能 (显存零拷贝)" Style="{StaticResource SegmentPill}" IsChecked="{Binding IsGpuOnlyMode}"/>
-                        <RadioButton GroupName="PipeMode" Content="平台综合 (内存回传/喂帧)" Style="{StaticResource SegmentPill}" IsChecked="{Binding IsPlatformMode}"/>
-                        <CheckBox Content="同码率对齐" ToolTip="按 分辨率×色度×位深 公式对齐目标码率与 VBV/GOP (720p=8M / 1080p=15M / 4K=50M / 8K=150M × 4:2:0=1.0 / 4:2:2=1.25 / 4:4:4=1.5 × 8b=1.0 / 10b=1.2 / 12b=1.4)" Style="{StaticResource CheckPill}" IsChecked="{Binding UniformBitrate}"/>
-                        <CheckBox Content="功耗采样" Style="{StaticResource CheckPill}" IsChecked="{Binding EnablePower}"/>
-                    </StackPanel>
+                    <WrapPanel Margin="0,0,0,8" IsEnabled="{Binding CanEditOptions}">
+                        <RadioButton GroupName="PipeMode" Content="真实多流 (多路+渲染)" Style="{StaticResource SegmentPill}" Margin="0,0,6,3" IsChecked="{Binding IsRealPlaybackMode}"
+                                     ToolTip="推荐：多路错峰并发压满双/多编解码器，同时执行 GPU 缩放渲染合成与长稳态预热，真实反映 6W vs 30W 等不同功耗墙下的多流承载路数与功耗差异"/>
+                        <RadioButton GroupName="PipeMode" Content="单流零拷贝" Style="{StaticResource SegmentPill}" Margin="0,0,6,3" IsChecked="{Binding IsGpuOnlyMode}"
+                                     ToolTip="单路纯解码器/编码器理论吞吐（显存零拷贝，不经过渲染合成管线）"/>
+                        <RadioButton GroupName="PipeMode" Content="单流内存回传" Style="{StaticResource SegmentPill}" Margin="0,0,6,3" IsChecked="{Binding IsPlatformMode}"
+                                     ToolTip="单路 CPU 全分辨率喂帧 + 硬解拷回系统内存"/>
+                        <CheckBox Content="同码率对齐" Margin="0,0,6,3" ToolTip="按 分辨率×色度×位深 公式对齐目标码率与 VBV/GOP (720p=8M / 1080p=15M / 4K=50M / 8K=150M × 4:2:0=1.0 / 4:2:2=1.25 / 4:4:4=1.5 × 8b=1.0 / 10b=1.2 / 12b=1.4)" Style="{StaticResource CheckPill}" IsChecked="{Binding UniformBitrate}"/>
+                        <CheckBox Content="功耗采样" Margin="0,0,0,3" Style="{StaticResource CheckPill}" IsChecked="{Binding EnablePower}"/>
+                    </WrapPanel>
 
                     <!-- Live Telemetry Tiles -->
                     <Grid Margin="0,0,0,0">
@@ -289,7 +298,7 @@
                               SelectionMode="Single"
                               FrozenColumnCount="1"
                               ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                              RowHeight="42"
+                              RowHeight="50"
                               FontSize="12">
                         <DataGrid.ColumnHeaderStyle>
                             <Style TargetType="DataGridColumnHeader">
@@ -363,13 +372,16 @@
                                 </DataTemplate>
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
-                        <DataGridTextColumn Header="官方" Binding="{Binding Official}" Width="58"/>
-                        <DataGridTextColumn Header="FPS" Binding="{Binding FpsText}" Width="72"/>
-                        <DataGridTextColumn Header="MPix/s" Binding="{Binding MpixText}" Width="74"/>
-                        <DataGridTextColumn Header="加权MB/s" Binding="{Binding BwText}" Width="80"/>
-                        <DataGridTextColumn Header="码率M" Binding="{Binding BitrateText}" Width="66"/>
-                        <DataGridTextColumn Header="PSNR" Binding="{Binding PsnrText}" Width="60"/>
-                        <DataGridTextColumn Header="功耗W" Binding="{Binding PowerText}" Width="62"/>
+                        <DataGridTextColumn Header="官方" Binding="{Binding Official}" Width="54"/>
+                        <DataGridTextColumn Header="引擎" Binding="{Binding EngineCountText}" Width="48"/>
+                        <DataGridTextColumn Header="流畅路数" Binding="{Binding SmoothStreamsText}" Width="72"/>
+                        <DataGridTextColumn Header="FPS" Binding="{Binding FpsText}" Width="68"/>
+                        <DataGridTextColumn Header="MPix/s" Binding="{Binding MpixText}" Width="72"/>
+                        <DataGridTextColumn Header="加权MB/s" Binding="{Binding BwText}" Width="76"/>
+                        <DataGridTextColumn Header="码率M" Binding="{Binding BitrateText}" Width="64"/>
+                        <DataGridTextColumn Header="PSNR" Binding="{Binding PsnrText}" Width="58"/>
+                        <DataGridTextColumn Header="核显/卡W" Binding="{Binding PowerText}" Width="68"/>
+                        <DataGridTextColumn Header="封装W" Binding="{Binding PackagePowerText}" Width="60"/>
                         <DataGridTextColumn Header="备注" Binding="{Binding Note}" Width="*"/>
                     </DataGrid.Columns>
                 </DataGrid>

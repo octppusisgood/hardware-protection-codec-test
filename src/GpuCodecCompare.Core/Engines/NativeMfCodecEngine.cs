@@ -261,7 +261,17 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             return;
         }
 
-        double warmupSec = options.EnablePowerSampling ? 1.5 : 0.45;
+        int targetStreams = options.ResolveConcurrentStreams(cell.Target, CodecDirection.Decode, cell.Width, cell.Height);
+        int pipeMode = options.PipelineMode switch
+        {
+            BenchPipelineMode.RealPlayback => NativeInterop.PipeRealPlayback,
+            BenchPipelineMode.Platform => NativeInterop.PipePlatform,
+            _ => NativeInterop.PipeGpuOnly
+        };
+        double warmupSec = options.PipelineMode == BenchPipelineMode.RealPlayback
+            ? options.WarmupDurationSeconds
+            : (options.EnablePowerSampling ? 1.5 : 0.45);
+
         var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, beginSteadyPowerScope, () =>
         {
             var req = new NativeInterop.NativeDecodeRequest
@@ -277,6 +287,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 ZeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly ? 1 : 0,
                 QuickCheckOnly = 0,
                 DumpRawFrames = 4,
+                PipelineMode = pipeMode,
+                StreamCount = targetStreams,
                 DurationSec = options.BenchDurationSeconds,
                 WarmupSec = warmupSec
             };
@@ -313,6 +325,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         cell.Supported = true;
         cell.State = CellRunState.Supported;
         cell.Frames = nativeRes.Frames;
+        cell.ConcurrentStreams = Math.Max(1, nativeRes.ActiveStreams);
         cell.ElapsedSeconds = Math.Round(nativeRes.ElapsedSec, 2);
         cell.Fps = Math.Round(nativeRes.Fps, 1);
         cell.Note = decNote;
@@ -352,7 +365,17 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             _ => 35
         };
 
-        double warmupSec = options.EnablePowerSampling ? 1.5 : 0.45;
+        int targetStreams = options.ResolveConcurrentStreams(cell.Target, CodecDirection.Encode, cell.Width, cell.Height);
+        int pipeMode = options.PipelineMode switch
+        {
+            BenchPipelineMode.RealPlayback => NativeInterop.PipeRealPlayback,
+            BenchPipelineMode.Platform => NativeInterop.PipePlatform,
+            _ => NativeInterop.PipeGpuOnly
+        };
+        double warmupSec = options.PipelineMode == BenchPipelineMode.RealPlayback
+            ? options.WarmupDurationSeconds
+            : (options.EnablePowerSampling ? 1.5 : 0.45);
+
         var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, beginSteadyPowerScope, () =>
         {
             var req = new NativeInterop.NativeEncodeRequest
@@ -373,6 +396,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 QualityVsSpeed = qvs,
                 QuickCheckOnly = 0,
                 ProbeFrames = 8,
+                PipelineMode = pipeMode,
+                StreamCount = targetStreams,
                 DurationSec = options.BenchDurationSeconds,
                 WarmupSec = warmupSec
             };
@@ -417,6 +442,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         cell.Supported = true;
         cell.State = CellRunState.Supported;
         cell.Frames = nativeRes.Frames;
+        cell.ConcurrentStreams = Math.Max(1, nativeRes.ActiveStreams);
         cell.ElapsedSeconds = Math.Round(nativeRes.ElapsedSec, 2);
         cell.Fps = Math.Round(nativeRes.Fps, 1);
         cell.BitrateMbps = nativeRes.BitrateMbps > 0 ? Math.Round(nativeRes.BitrateMbps, 2) : null;

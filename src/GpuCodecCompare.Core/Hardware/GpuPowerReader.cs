@@ -112,6 +112,14 @@ namespace GpuCodecCompare.Power
         }
     }
 
+    public sealed class HardwareEngineCounts
+    {
+        public int DecodeEngines { get; init; } = 1;
+        public int EncodeEngines { get; init; } = 1;
+        public int VideoProcessingEngines { get; init; }
+        public string Source { get; init; } = "";
+    }
+
     public sealed class DxgiAdapterInfo
     {
         public int Index { get; internal set; }
@@ -1117,6 +1125,10 @@ namespace GpuCodecCompare.Power
             }
             catch { return new DxgiAdapterInfo[0]; }
         }
+        public static HardwareEngineCounts GetCodecEngineCounts(uint luidLow, int luidHigh, string luidString = null)
+        {
+            return AdapterIdentity.QueryCodecEngineCounts(luidLow, luidHigh, luidString);
+        }
         [DllImport("kernel32.dll")] private static extern uint SetThreadExecutionState(uint esFlags);
         public static void SetSystemBusy(bool busy)
         {
@@ -1164,10 +1176,131 @@ namespace GpuCodecCompare.Power
         [StructLayout(LayoutKind.Sequential)] private struct OpenAdapter { public Luid Luid; public uint Handle; }
         [StructLayout(LayoutKind.Sequential)] private struct QueryInfo { public uint Handle, Type; public IntPtr Data; public uint Size; }
         [StructLayout(LayoutKind.Sequential)] private struct Address { public uint Bus, Slot, Function; }
+        [StructLayout(LayoutKind.Sequential, Pack = 1, CharSet = CharSet.Unicode)]
+        private struct NodeMetadata
+        {
+            public uint NodeOrdinalAndAdapterIndex;
+            public int EngineType;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string FriendlyName;
+            public uint Flags;
+            public byte GpuMmuSupported;
+            public byte IoMmuSupported;
+        }
         [DllImport("dxgi.dll", CallingConvention = CallingConvention.StdCall)] private static extern int CreateDXGIFactory1(ref Guid iid, out IntPtr factory);
         [DllImport("gdi32.dll")] private static extern int D3DKMTOpenAdapterFromLuid(ref OpenAdapter adapter);
         [DllImport("gdi32.dll")] private static extern int D3DKMTQueryAdapterInfo(ref QueryInfo info);
         [DllImport("gdi32.dll")] private static extern int D3DKMTCloseAdapter(ref uint handle);
+
+        internal static HardwareEngineCounts QueryCodecEngineCounts(uint luidLow, int luidHigh, string luidString)
+        {
+            if (luidLow != 0 || luidHigh != 0)
+            {
+                var opened = new OpenAdapter { Luid = new Luid { Low = luidLow, High = luidHigh } };
+                if (D3DKMTOpenAdapterFromLuid(ref opened) == 0)
+                {
+                    int metaSize = Marshal.SizeOf(typeof(NodeMetadata));
+                    IntPtr buffer = Marshal.AllocHGlobal(metaSize);
+                    try
+                    {
+                        int typedDecode = 0, typedEncode = 0, typedCodec = 0, typedVp = 0;
+                        int namedDecode = 0, namedEncode = 0, namedCodec = 0, namedVp = 0;
+                        int queriedNodes = 0;
+
+                        // KMTQAITYPE_NODEMETADATA = 25 (WDDM 2.0+ kernel engine node enumeration)
+                        for (uint node = 0; node < 64; node++)
+                        {
+                            var req = new NodeMetadata { NodeOrdinalAndAdapterIndex = node };
+                            Marshal.StructureToPtr(req, buffer, false);
+                            var query = new QueryInfo { Handle = opened.Handle, Type = 25, Data = buffer, Size = (uint)metaSize };
+                            if (D3DKMTQueryAdapterInfo(ref query) != 0) break;
+                            queriedNodes++;
+
+                            var nm = (NodeMetadata)Marshal.PtrToStructure(buffer, typeof(NodeMetadata));
+                            string name = (nm.FriendlyName ?? "").Trim().ToLowerInvariant();
+                            bool isJpeg = name.Contains("jpeg") || name.Contains("mjpeg");
+                            if (isJpeg) continue;
+
+                            // DXGK_ENGINE_TYPE: 2 = VIDEO_DECODE, 3 = VIDEO_ENCODE, 4 = VIDEO_PROCESSING, 9 = VIDEO_CODEC
+                            if (nm.EngineType == 2) typedDecode++;
+                            else if (nm.EngineType == 3) typedEncode++;
+                            else if (nm.EngineType == 4) typedVp++;
+                            else if (nm.EngineType == 9) typedCodec++;
+                            else if (!string.IsNullOrEmpty(name))
+                            {
+                                if (name.Contains("video decode") || name.Contains("nvdec") || name.Contains("vdbox"))
+                                    namedDecode++;
+                                else if (name.Contains("video encode") || name.Contains("nvenc"))
+                                    namedEncode++;
+                                else if (name.Contains("video codec") || name.StartsWith("vcn"))
+                                    namedCodec++;
+                                else if (name.Contains("video processing"))
+                                    namedVp++;
+                            }
+                        }
+
+                        if (queriedNodes > 0)
+                        {
+                            int dec = Math.Max(typedDecode > 0 ? typedDecode : namedDecode, typedCodec > 0 ? typedCodec : namedCodec);
+                            int enc = Math.Max(typedEncode > 0 ? typedEncode : namedEncode, typedCodec > 0 ? typedCodec : namedCodec);
+                            int vp = typedVp > 0 ? typedVp : namedVp;
+                            return new HardwareEngineCounts
+                            {
+                                DecodeEngines = Math.Max(1, dec),
+                                EncodeEngines = Math.Max(1, enc),
+                                VideoProcessingEngines = vp,
+                                Source = "WDDM D3DKMT"
+                            };
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(buffer);
+                        D3DKMTCloseAdapter(ref opened.Handle);
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(luidString))
+            {
+                try
+                {
+                    var cat = new System.Diagnostics.PerformanceCounterCategory("GPU Engine");
+                    var decEngines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var encEngines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var codecEngines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var vpEngines = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (string inst in cat.GetInstanceNames())
+                    {
+                        if (inst.IndexOf("_" + luidString + "_", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        var m = Regex.Match(inst, @"_phys_(\d+)_eng_(\d+)_engtype_(.*)$", RegexOptions.IgnoreCase);
+                        if (!m.Success) continue;
+                        string type = m.Groups[3].Value.Replace(" ", "").Replace("_", "").ToLowerInvariant();
+                        if (type.Contains("jpeg")) continue;
+                        string engId = m.Groups[1].Value + ":" + m.Groups[2].Value;
+                        if (type.Contains("codec") || (type.Contains("decode") && type.Contains("encode"))) codecEngines.Add(engId);
+                        else if (type.Contains("decode")) decEngines.Add(engId);
+                        else if (type.Contains("encode")) encEngines.Add(engId);
+                        else if (type.Contains("videoprocessing")) vpEngines.Add(engId);
+                    }
+
+                    if (decEngines.Count > 0 || encEngines.Count > 0 || codecEngines.Count > 0)
+                    {
+                        return new HardwareEngineCounts
+                        {
+                            DecodeEngines = Math.Max(1, Math.Max(decEngines.Count, codecEngines.Count)),
+                            EncodeEngines = Math.Max(1, Math.Max(encEngines.Count, codecEngines.Count)),
+                            VideoProcessingEngines = vpEngines.Count,
+                            Source = "Windows GPU Engine"
+                        };
+                    }
+                }
+                catch { }
+            }
+
+            return new HardwareEngineCounts { DecodeEngines = 1, EncodeEngines = 1, Source = "Default" };
+        }
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int Enumerate(IntPtr factory, uint index, out IntPtr adapter);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int Describe(IntPtr adapter, out Description description);
         private static T Method<T>(IntPtr instance, int slot) where T : class

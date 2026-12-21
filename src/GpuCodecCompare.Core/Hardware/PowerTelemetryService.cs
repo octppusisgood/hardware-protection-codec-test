@@ -103,12 +103,20 @@ public sealed class PowerTelemetryService : IDisposable
         }
     }
 
-    public IDisposable StartScopedCellPowerSampling(GpuTargetInfo target, List<double> samples, Action<string>? onSourceDetected = null)
+    public IDisposable StartScopedCellPowerSampling(
+        GpuTargetInfo target,
+        List<double> samples,
+        Action<string>? onSourceDetected = null,
+        List<double>? packageSamples = null)
     {
-        return new ScopedPowerSampler(StartCellPowerSampling(target, samples, onSourceDetected));
+        return new ScopedPowerSampler(StartCellPowerSampling(target, samples, onSourceDetected, packageSamples));
     }
 
-    public CancellationTokenSource StartCellPowerSampling(GpuTargetInfo target, List<double> samples, Action<string>? onSourceDetected = null)
+    public CancellationTokenSource StartCellPowerSampling(
+        GpuTargetInfo target,
+        List<double> samples,
+        Action<string>? onSourceDetected = null,
+        List<double>? packageSamples = null)
     {
         string detectedSource = "";
         var cts = new CancellationTokenSource();
@@ -128,6 +136,14 @@ public sealed class PowerTelemetryService : IDisposable
                         onSourceDetected?.Invoke(detectedSource);
                     }
                 }
+                if (packageSamples != null && !target.IsSoftware)
+                {
+                    var firstPkg = ReadCpuPackagePower();
+                    if (firstPkg.Available)
+                    {
+                        lock (packageSamples) { packageSamples.Add(firstPkg.Watts); }
+                    }
+                }
                 while (!cts.Token.IsCancellationRequested)
                 {
                     await Task.Delay(200, cts.Token);
@@ -139,6 +155,14 @@ public sealed class PowerTelemetryService : IDisposable
                         {
                             detectedSource = r.Source;
                             onSourceDetected?.Invoke(detectedSource);
+                        }
+                    }
+                    if (packageSamples != null && !target.IsSoftware)
+                    {
+                        var pkg = ReadCpuPackagePower();
+                        if (pkg.Available)
+                        {
+                            lock (packageSamples) { packageSamples.Add(pkg.Watts); }
                         }
                     }
                 }

@@ -54,6 +54,7 @@ public sealed class BenchmarkRunner
                             Id = $"{dir}|{codecKey}|{resName}|{comboKey}",
                             Target = target,
                             EngineMode = options.EngineMode,
+                            PipelineMode = options.PipelineMode,
                             Direction = dir,
                             CodecKey = codecKey,
                             CodecTitle = desc.DisplayName,
@@ -65,6 +66,9 @@ public sealed class BenchmarkRunner
                             BitLabel = combo.BitLabel,
                             ToolName = string.IsNullOrEmpty(toolPreview) ? "(无)" : toolPreview,
                             OfficialStatus = OfficialNvidiaMatrix.Lookup(target, dir, codecKey, comboKey, res.Width, res.Height),
+                            HwEngineCount = target.GetEngineCount(dir),
+                            ConcurrentStreams = options.ResolveConcurrentStreams(target, dir, res.Width, res.Height),
+                            TargetStreamFps = options.TargetStreamFps,
                             State = CellRunState.Pending
                         });
                     }
@@ -96,14 +100,22 @@ public sealed class BenchmarkRunner
         try
         {
             cell.State = CellRunState.Running;
+            cell.PipelineMode = options.PipelineMode;
+            cell.HwEngineCount = target.GetEngineCount(cell.Direction);
+            cell.ConcurrentStreams = options.ResolveConcurrentStreams(target, cell.Direction, cell.Width, cell.Height);
+            cell.TargetStreamFps = options.TargetStreamFps;
             cell.Supported = false;
             cell.Fps = null;
+            cell.SmoothStreamCount = null;
             cell.BitrateMbps = null;
             cell.PsnrDb = null;
             cell.PowerSamples.Clear();
+            cell.PackagePowerSamples.Clear();
             cell.PowerAvgW = null;
             cell.PowerMaxW = null;
             cell.PowerNetW = null;
+            cell.PackagePowerAvgW = null;
+            cell.PackagePowerMaxW = null;
             cell.EfficiencyFpsPerW = null;
             cell.Note = "单格测试中...";
             onCellUpdated?.Invoke(cell);
@@ -118,7 +130,7 @@ public sealed class BenchmarkRunner
                 if (!preOk)
                 {
                     var preCombo = CodecCatalog.Combos[cell.ComboKey];
-                    cell.FinalizeDerivedMetrics(preCombo, cell.PowerIdleW);
+                    cell.FinalizeDerivedMetrics(preCombo, cell.PowerIdleW, options.TargetStreamFps);
                     onCellUpdated?.Invoke(cell);
                     onLog?.Invoke($"  -> [单格完成] 不支持 | {cell.Note}");
                     return;
@@ -132,17 +144,19 @@ public sealed class BenchmarkRunner
                 ? () => _powerService.StartScopedCellPowerSampling(target, cell.PowerSamples, src =>
                 {
                     if (string.IsNullOrEmpty(detectedPowerSource)) detectedPowerSource = src;
-                })
+                }, cell.PackagePowerSamples)
                 : null;
 
             await engine.RunCellAsync(cell, options, sourceFile, msg => onLog?.Invoke(msg), ct, beginSteadyPowerScope);
 
             var combo = CodecCatalog.Combos[cell.ComboKey];
             cell.PowerSource = detectedPowerSource;
-            cell.FinalizeDerivedMetrics(combo, cell.PowerIdleW);
+            cell.FinalizeDerivedMetrics(combo, cell.PowerIdleW, options.TargetStreamFps);
             onCellUpdated?.Invoke(cell);
 
-            string fpsStr = cell.Supported ? (cell.Fps.HasValue ? $"{cell.Fps:F1} FPS" : "支持") : "不支持";
+            string fpsStr = cell.Supported
+                ? (cell.Fps.HasValue ? $"{cell.Fps:F1} FPS{(cell.SmoothStreamCount.HasValue ? $" ({cell.SmoothStreamCount}路@{cell.TargetStreamFps}帧)" : "")}" : "支持")
+                : "不支持";
             onLog?.Invoke($"  -> [单格完成] {fpsStr} | {cell.Note}");
         }
         finally
@@ -176,7 +190,8 @@ public sealed class BenchmarkRunner
             string engineLogVer = options.EngineMode == BenchEngineMode.Ffmpeg
                 ? $"{engine.DisplayName} ({_locator.VersionSummary})"
                 : engine.DisplayName;
-            onLog?.Invoke($"=== 开始测试: {target.FullName} | 引擎: {engineLogVer} ===");
+            string engCntInfo = target.IsSoftware ? "CPU多线程" : $"硬解引擎×{target.DecodeEngineCount} / 硬编引擎×{target.EncodeEngineCount}";
+            onLog?.Invoke($"=== 开始测试: {target.FullName} ({engCntInfo}) | 引擎: {engineLogVer} | 模式: {options.PipelineModeLabel} ===");
             if (options.EngineMode == BenchEngineMode.Ffmpeg && !string.IsNullOrEmpty(_locator.FfmpegPath))
                 onLog?.Invoke($"FFmpeg 路径: {_locator.FfmpegPath}");
 
@@ -214,6 +229,10 @@ public sealed class BenchmarkRunner
             {
                 ct.ThrowIfCancellationRequested();
                 var cell = cells[i];
+                cell.PipelineMode = options.PipelineMode;
+                cell.HwEngineCount = target.GetEngineCount(cell.Direction);
+                cell.ConcurrentStreams = options.ResolveConcurrentStreams(target, cell.Direction, cell.Width, cell.Height);
+                cell.TargetStreamFps = options.TargetStreamFps;
                 cell.State = CellRunState.Running;
                 onCellUpdated?.Invoke(cell);
                 onProgress?.Invoke(i, cells.Count, $"{ffVerTag}[{i + 1}/{cells.Count}] {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}");
@@ -243,7 +262,7 @@ public sealed class BenchmarkRunner
                     if (!preOk)
                     {
                         var preCombo = CodecCatalog.Combos[cell.ComboKey];
-                        cell.FinalizeDerivedMetrics(preCombo, idleWatts);
+                        cell.FinalizeDerivedMetrics(preCombo, idleWatts, options.TargetStreamFps);
                         onCellUpdated?.Invoke(cell);
                         onLog?.Invoke($"  -> {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}: {cell.SupportLabel} | {cell.Note}");
                         continue;
@@ -273,7 +292,7 @@ public sealed class BenchmarkRunner
                     ? () => _powerService.StartScopedCellPowerSampling(target, cell.PowerSamples, src =>
                     {
                         if (string.IsNullOrEmpty(detectedPowerSource)) detectedPowerSource = src;
-                    })
+                    }, cell.PackagePowerSamples)
                     : null;
 
                 try
@@ -295,11 +314,11 @@ public sealed class BenchmarkRunner
 
                 var combo = CodecCatalog.Combos[cell.ComboKey];
                 cell.PowerSource = detectedPowerSource;
-                cell.FinalizeDerivedMetrics(combo, idleWatts);
+                cell.FinalizeDerivedMetrics(combo, idleWatts, options.TargetStreamFps);
                 onCellUpdated?.Invoke(cell);
 
                 string fpsStr = cell.Supported
-                    ? (cell.Fps.HasValue ? $"{cell.Fps:F1} FPS" : "支持")
+                    ? (cell.Fps.HasValue ? $"{cell.Fps:F1} FPS{(cell.SmoothStreamCount.HasValue ? $" ({cell.SmoothStreamCount}路@{cell.TargetStreamFps}帧)" : "")}" : "支持")
                     : "不支持";
                 onLog?.Invoke($"  -> {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}: {fpsStr} | {cell.Note}");
             }

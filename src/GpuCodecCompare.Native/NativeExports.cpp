@@ -231,7 +231,7 @@ ProbeCacheVal VerifyMfEncoderOutputFormatCached(
 
 NATIVE_API void NativeGetEngineVersion(char* buf, int32_t bufLen) {
     if (!buf || bufLen <= 0) return;
-    CopyUtf8(buf, (size_t)bufLen, "Windows Native D3D11 Video + Media Foundation HW MFT v1.4 (x64 · 12-bit + In-Memory/GPU PSNR)");
+    CopyUtf8(buf, (size_t)bufLen, "Windows Native D3D11 Video + Media Foundation HW MFT v1.5 (x64 · Multi-Stream + VideoProcessor Render)");
 }
 
 NATIVE_API void NativeRequestStop(int32_t stop) {

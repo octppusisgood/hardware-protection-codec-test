@@ -19,6 +19,7 @@ public static class HtmlReportWriter
         var encSum = SummaryCalculator.SummarizeDirection(encRows);
         var peaks = SummaryCalculator.ComputePeakRows(report.Rows);
         bool hasAnyPower = report.Rows.Any(r => r.PowerAvgW is > 0);
+        bool hasAnyPkgPower = hasAnyPower && report.Rows.Any(r => r.PackagePowerAvgW is > 0);
 
         var sb = new StringBuilder(32_768);
         sb.AppendLine("<!DOCTYPE html>");
@@ -111,9 +112,13 @@ public static class HtmlReportWriter
 
         // Detailed results table
         sb.AppendLine("<h2>全格式明细数据</h2>");
-        sb.AppendLine("<table><thead><tr><th>方向</th><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编解码器</th><th>支持</th><th>官方标称</th><th class=\"num\">FPS</th><th class=\"num\">MPix/s</th><th class=\"num\">加权MB/s</th><th class=\"num\">码率(Mbps)</th><th class=\"num\">PSNR(dB)</th>");
+        sb.AppendLine("<table><thead><tr><th>方向</th><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编解码器</th><th>引擎数</th><th>支持</th><th>官方标称</th><th class=\"num\">流畅路数</th><th class=\"num\">FPS</th><th class=\"num\">MPix/s</th><th class=\"num\">加权MB/s</th><th class=\"num\">码率(Mbps)</th><th class=\"num\">PSNR(dB)</th>");
         if (hasAnyPower)
-            sb.AppendLine("<th class=\"num\">均值功耗(W)</th><th class=\"num\">净增(W)</th><th class=\"num\">能效(FPS/W)</th>");
+        {
+            sb.Append("<th class=\"num\">均值功耗(W)</th><th class=\"num\">净增(W)</th>");
+            if (hasAnyPkgPower) sb.Append("<th class=\"num\">封装功耗(W)</th>");
+            sb.AppendLine("<th class=\"num\">能效(FPS/W)</th>");
+        }
         sb.AppendLine("<th>备注</th></tr></thead><tbody>");
 
         foreach (var r in report.Rows)
@@ -121,10 +126,16 @@ public static class HtmlReportWriter
             string supTag = r.State == CellRunState.Error
                 ? "<span style=\"color:#f59e0b;font-weight:700\">异常</span>"
                 : (r.Supported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>");
-            sb.Append($"<tr><td>{E(r.DirectionLabel)}</td><td>{E(r.CodecTitle)}</td><td>{E(r.ResolutionName)}</td><td>{E(r.BitLabel)}</td><td>{E(r.ChromaLabel)}</td><td>{E(r.ToolName)}</td><td>{supTag}</td><td>{E(string.IsNullOrEmpty(r.OfficialStatus) ? "—" : r.OfficialStatus)}</td>");
-            sb.Append($"<td class=\"num\">{Fmt(r.Fps)}</td><td class=\"num\">{Fmt(r.MegapixelsPerSec)}</td><td class=\"num\">{Fmt(r.WeightedBandwidthMBps)}</td><td class=\"num\">{Fmt(r.BitrateMbps, "0.00")}</td><td class=\"num\">{Fmt(r.PsnrDb)}</td>");
+            string engTag = r.Target.IsSoftware ? "CPU" : $"×{Math.Max(1, r.HwEngineCount)}";
+            string streamTag = r.SmoothStreamCount.HasValue ? $"{r.SmoothStreamCount.Value}路@{r.TargetStreamFps}" : "—";
+            sb.Append($"<tr><td>{E(r.DirectionLabel)}</td><td>{E(r.CodecTitle)}</td><td>{E(r.ResolutionName)}</td><td>{E(r.BitLabel)}</td><td>{E(r.ChromaLabel)}</td><td>{E(r.ToolName)}</td><td class=\"num\">{E(engTag)}</td><td>{supTag}</td><td>{E(string.IsNullOrEmpty(r.OfficialStatus) ? "—" : r.OfficialStatus)}</td>");
+            sb.Append($"<td class=\"num\">{E(streamTag)}</td><td class=\"num\">{Fmt(r.Fps)}</td><td class=\"num\">{Fmt(r.MegapixelsPerSec)}</td><td class=\"num\">{Fmt(r.WeightedBandwidthMBps)}</td><td class=\"num\">{Fmt(r.BitrateMbps, "0.00")}</td><td class=\"num\">{Fmt(r.PsnrDb)}</td>");
             if (hasAnyPower)
-                sb.Append($"<td class=\"num\">{Fmt(r.PowerAvgW)}</td><td class=\"num\">{Fmt(r.PowerNetW)}</td><td class=\"num\">{Fmt(r.EfficiencyFpsPerW, "0.00")}</td>");
+            {
+                sb.Append($"<td class=\"num\">{Fmt(r.PowerAvgW)}</td><td class=\"num\">{Fmt(r.PowerNetW)}</td>");
+                if (hasAnyPkgPower) sb.Append($"<td class=\"num\">{Fmt(r.PackagePowerAvgW)}</td>");
+                sb.Append($"<td class=\"num\">{Fmt(r.EfficiencyFpsPerW, "0.00")}</td>");
+            }
             sb.AppendLine($"<td>{E(r.Note)}</td></tr>");
         }
         sb.AppendLine("</tbody></table>");

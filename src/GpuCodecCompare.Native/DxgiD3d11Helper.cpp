@@ -376,7 +376,8 @@ HRESULT FindAndActivateHwEncoderMft(
     ComPtr<IMFActivate>& outActivate,
     std::string& outMftName,
     bool& outIsAsync,
-    std::string& outError)
+    std::string& outError,
+    int32_t preferredInstanceIndex)
 {
     GUID subtype = GetMfVideoSubtypeForCodec(codecId);
     if (IsEqualGUID(subtype, GUID_NULL)) {
@@ -441,6 +442,12 @@ HRESULT FindAndActivateHwEncoderMft(
     }
     if (enumeratedByLuid && ordered.empty()) {
         for (UINT32 i = 0; i < count; ++i) ordered.push_back(i);
+    }
+
+    // Rotate candidate MFTs by preferredInstanceIndex so multi-encoder GPUs (e.g. NVIDIA Encoder MFT 1 / 2 / 3) distribute sessions across all physical encoders
+    if (ordered.size() > 1 && preferredInstanceIndex > 0) {
+        size_t rot = (size_t)preferredInstanceIndex % ordered.size();
+        std::rotate(ordered.begin(), ordered.begin() + rot, ordered.end());
     }
 
     HRESULT lastHr = E_FAIL;

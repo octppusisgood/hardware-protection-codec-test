@@ -68,33 +68,85 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
         _ => "—"
     };
 
-    public string MatrixCellText => Model.State switch
+    public bool HasMultiEngineBadge =>
+        Model.HwEngineCount >= 2 &&
+        Model.State != CellRunState.Unsupported &&
+        !string.Equals(Model.OfficialStatus, "不支持", StringComparison.OrdinalIgnoreCase);
+
+    public Visibility EngineBadgeVisibility => HasMultiEngineBadge ? Visibility.Visible : Visibility.Collapsed;
+    public string EngineBadgeText => Model.HwEngineCount >= 2 ? $"×{Model.HwEngineCount}" : "";
+    public string EngineCountText => Model.Target.IsSoftware ? "CPU" : (Model.HwEngineCount > 0 ? $"×{Model.HwEngineCount}" : "×1");
+    public string SmoothStreamsText => Model.SmoothStreamCount.HasValue ? $"{Model.SmoothStreamCount}路@{Model.TargetStreamFps}" : "—";
+    public string PackagePowerText => Model.PackagePowerAvgW.HasValue ? $"{Model.PackagePowerAvgW:F1}" : "—";
+
+    public string MatrixCellText
     {
-        CellRunState.Pending => "未测",
-        CellRunState.Running => "测试中",
-        CellRunState.Supported => Model.Fps.HasValue
-            ? (Model.PowerAvgW is > 0
-                ? $"{Model.Fps:F1} FPS\n{(Model.PowerAvgW.Value < 1.0 ? $"{Model.PowerAvgW.Value:F2}" : $"{Model.PowerAvgW.Value:F1}")} W"
-                : $"{Model.Fps:F1}\nFPS")
-            : "支持",
-        CellRunState.Unsupported => "不支持",
-        CellRunState.Skipped => "跳过",
-        CellRunState.Error => "异常",
-        _ => "—"
-    };
+        get
+        {
+            return Model.State switch
+            {
+                CellRunState.Pending => "未测",
+                CellRunState.Running => "测试中",
+                CellRunState.Supported => FormatSupportedMatrixCell(),
+                CellRunState.Unsupported => "不支持",
+                CellRunState.Skipped => "跳过",
+                CellRunState.Error => "异常",
+                _ => "—"
+            };
+        }
+    }
+
+    private string FormatSupportedMatrixCell()
+    {
+        if (!Model.Fps.HasValue) return "支持";
+
+        bool isRealMulti = Model.PipelineMode == BenchPipelineMode.RealPlayback && Model.SmoothStreamCount.HasValue;
+        string line1 = isRealMulti
+            ? $"{Model.SmoothStreamCount}路 · {Model.Fps:F1} FPS"
+            : $"{Model.Fps:F1} FPS";
+
+        if (Model.PowerAvgW is > 0)
+        {
+            string gpuW = Model.PowerAvgW.Value < 1.0 ? $"{Model.PowerAvgW.Value:F2}" : $"{Model.PowerAvgW.Value:F1}";
+            if (Model.HasSharedPackageWall && Model.PackagePowerAvgW is > 0)
+            {
+                string pkgW = Model.PackagePowerAvgW.Value < 1.0 ? $"{Model.PackagePowerAvgW.Value:F2}" : $"{Model.PackagePowerAvgW.Value:F1}";
+                return $"{line1}\n{gpuW}W / 封{pkgW}W";
+            }
+            return $"{line1}\n{gpuW} W";
+        }
+
+        return isRealMulti
+            ? $"{line1}\n@{Model.TargetStreamFps}帧基准"
+            : $"{Model.Fps:F1}\nFPS";
+    }
 
     public string CellTooltip
     {
         get
         {
             string head = $"{Model.CodecTitle} {Model.DirectionLabel} · {Model.ResolutionName} {Model.BitLabel} {Model.ChromaLabel}";
+            string engLine = Model.Target.IsSoftware
+                ? "执行单元: CPU 多线程软件编解码"
+                : $"硬件单元: {Math.Max(1, Model.HwEngineCount)} 组硬件{(Model.Direction == CodecDirection.Decode ? "解码器" : "编码器")}{(Model.ConcurrentStreams > 1 ? $" · {Model.ConcurrentStreams} 路并发压测" : "")}";
+
             if (Model.State == CellRunState.Pending)
-                return $"{head}\n状态: 未测\n点击此格可单独测试这一项";
-            var lines = new List<string> { head, $"状态: {StatusText} | 编解码器: {Model.ToolName}" };
-            if (Model.Fps.HasValue) lines.Add($"速度: {Model.Fps:F1} FPS ({Model.MegapixelsPerSec:F1} MPix/s · {Model.WeightedBandwidthMBps:F1} MB/s)");
-            if (Model.BitrateMbps.HasValue) lines.Add($"码率: {Model.BitrateMbps:F2} Mbps");
+                return $"{head}\n{engLine}\n状态: 未测\n点击此格可单独测试这一项";
+
+            var lines = new List<string> { head, $"状态: {StatusText} | 编解码器: {Model.ToolName}", engLine };
+            if (Model.Fps.HasValue) lines.Add($"总吞吐: {Model.Fps:F1} FPS ({Model.MegapixelsPerSec:F1} MPix/s · {Model.WeightedBandwidthMBps:F1} MB/s)");
+            if (Model.SmoothStreamCount.HasValue)
+            {
+                string verb = Model.Direction == CodecDirection.Decode ? "流畅播放" : "实时编码";
+                lines.Add($"多流承载: 可同时{verb} {Model.SmoothStreamCount} 路 {Model.ResolutionName}@{Model.TargetStreamFps}帧");
+            }
+            if (Model.BitrateMbps.HasValue) lines.Add($"单流码率: {Model.BitrateMbps:F2} Mbps");
             if (Model.PsnrDb.HasValue) lines.Add($"PSNR: {Model.PsnrDb:F1} dB");
-            if (Model.PowerAvgW.HasValue) lines.Add($"功耗: {Model.PowerAvgW:F1} W (能效 {Model.EfficiencyFpsPerW:F2} FPS/W)");
+            if (Model.PowerAvgW.HasValue)
+            {
+                string pkgPart = Model.PackagePowerAvgW.HasValue ? $" | CPU/SoC封装 {Model.PackagePowerAvgW:F1} W" : "";
+                lines.Add($"功耗: 显卡/媒体域 {Model.PowerAvgW:F1} W{pkgPart} (能效 {Model.EfficiencyFpsPerW:F2} FPS/W)");
+            }
             if (!string.IsNullOrWhiteSpace(Model.Note)) lines.Add($"备注: {Model.Note}");
             lines.Add("(点击此格可单独重测)");
             return string.Join("\n", lines);
@@ -146,7 +198,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private GpuTargetInfo? _selectedGpu;
     private bool _isNativeEngine;
-    private bool _isPlatformMode;
+    private BenchPipelineMode _pipelineMode = BenchPipelineMode.RealPlayback;
+    private int _targetStreamFps = 30;
     private bool _uniformBitrate = true;
     private bool _enablePower = true;
     private bool _includeDecode = true;
@@ -697,16 +750,63 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         set => IsNativeEngine = !value;
     }
 
-    public bool IsPlatformMode
+    public bool IsRealPlaybackMode
     {
-        get => _isPlatformMode;
-        set { if (_isPlatformMode != value) { _isPlatformMode = value; OnPropertyChanged(); OnPropertyChanged(nameof(IsGpuOnlyMode)); } }
+        get => _pipelineMode == BenchPipelineMode.RealPlayback;
+        set { if (value) SetPipelineMode(BenchPipelineMode.RealPlayback); }
     }
 
     public bool IsGpuOnlyMode
     {
-        get => !_isPlatformMode;
-        set => IsPlatformMode = !value;
+        get => _pipelineMode == BenchPipelineMode.GpuOnly;
+        set { if (value) SetPipelineMode(BenchPipelineMode.GpuOnly); }
+    }
+
+    public bool IsPlatformMode
+    {
+        get => _pipelineMode == BenchPipelineMode.Platform;
+        set { if (value) SetPipelineMode(BenchPipelineMode.Platform); }
+    }
+
+    private void SetPipelineMode(BenchPipelineMode mode)
+    {
+        if (_pipelineMode == mode) return;
+        _pipelineMode = mode;
+        OnPropertyChanged(nameof(IsRealPlaybackMode));
+        OnPropertyChanged(nameof(IsGpuOnlyMode));
+        OnPropertyChanged(nameof(IsPlatformMode));
+        UpdateSelectionSummary();
+        foreach (var r in MatrixRows)
+        {
+            r.Model.PipelineMode = mode;
+            r.Refresh();
+        }
+    }
+
+    public bool IsTargetFps30
+    {
+        get => _targetStreamFps == 30;
+        set { if (value) SetTargetStreamFps(30); }
+    }
+
+    public bool IsTargetFps60
+    {
+        get => _targetStreamFps == 60;
+        set { if (value) SetTargetStreamFps(60); }
+    }
+
+    private void SetTargetStreamFps(int fps)
+    {
+        if (_targetStreamFps == fps) return;
+        _targetStreamFps = fps;
+        OnPropertyChanged(nameof(IsTargetFps30));
+        OnPropertyChanged(nameof(IsTargetFps60));
+        UpdateSelectionSummary();
+        foreach (var r in MatrixRows)
+        {
+            r.Model.RecalculateSmoothStreams(fps);
+            r.Refresh();
+        }
     }
 
     public bool UniformBitrate
@@ -792,8 +892,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         return new BenchOptions
         {
             EngineMode = _isNativeEngine ? BenchEngineMode.NativeD3d11Mf : BenchEngineMode.Ffmpeg,
-            PipelineMode = _isPlatformMode ? BenchPipelineMode.Platform : BenchPipelineMode.GpuOnly,
+            PipelineMode = _pipelineMode,
             SpeedTier = _speedTier,
+            TargetStreamFps = _targetStreamFps,
             UniformBitrate = _uniformBitrate,
             EnablePowerSampling = _enablePower,
             IncludeDecode = _includeDecode,

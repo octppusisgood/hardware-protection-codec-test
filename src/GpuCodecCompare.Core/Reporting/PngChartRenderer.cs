@@ -86,10 +86,10 @@ public static class PngChartRenderer
         const int outerPad = 24;
         const int headerAreaH = 114;
         const int leftColW = 156;
-        int cellW = colSpecs.Count <= 12 ? 96 : 84;
+        int cellW = colSpecs.Count <= 12 ? 106 : 92;
         const int groupHdrH = 30;
         const int subHdrH = 28;
-        const int rowH = 46;
+        const int rowH = 52;
         const int footerH = 44;
 
         int tableW = leftColW + colSpecs.Count * cellW;
@@ -234,7 +234,12 @@ public static class PngChartRenderer
         int hy = outerPad;
         DrawTextInRect(dc, $"{report.Target.FullName} — GPU 编解码全格式评测矩阵", YaHeiBold, 20, textPrimary, new Rect(hx, hy, tableW, 28), TextAlignment.Left);
 
-        string modeShort = report.Options.PipelineMode == BenchPipelineMode.GpuOnly ? "纯显卡性能 (显存零拷贝)" : "平台综合 (内存回传/喂帧)";
+        string modeShort = report.Options.PipelineMode switch
+        {
+            BenchPipelineMode.RealPlayback => $"真实多流场景 (多路+渲染 · {report.Options.TargetStreamFps}帧基准)",
+            BenchPipelineMode.GpuOnly => "单流纯显卡 (显存零拷贝)",
+            _ => "单流平台综合 (内存回传/喂帧)"
+        };
         string metaText = $"引擎: {report.Options.EngineModeLabel}   |   模式: {modeShort}   |   时间: {report.GeneratedAt:yyyy-MM-dd HH:mm:ss}";
         DrawTextInRect(dc, metaText, YaHeiRegular, 12.5, textSecondary, new Rect(hx, hy + 34, tableW, 20), TextAlignment.Left);
 
@@ -304,11 +309,24 @@ public static class PngChartRenderer
                     dc.DrawRectangle(supBg, null, cellRect);
                     if (cell.Fps is > 0)
                     {
-                        DrawTextInRect(dc, $"{cell.Fps:F1}", ConsolasBold, 13.5, supFg,
-                            new Rect(cx + 1, ry + 5, cellW - 2, 20), TextAlignment.Center);
-                        string sub = cell.PowerAvgW is > 0 ? $"FPS · {cell.PowerAvgW:F0}W" : "FPS";
-                        DrawTextInRect(dc, sub, YaHeiRegular, 10.5, supUnitFg,
-                            new Rect(cx + 1, ry + 24, cellW - 2, 15), TextAlignment.Center);
+                        bool isRealMulti = cell.PipelineMode == BenchPipelineMode.RealPlayback && cell.SmoothStreamCount.HasValue;
+                        string mainLine = isRealMulti ? $"{cell.SmoothStreamCount}路·{cell.Fps:F1}" : $"{cell.Fps:F1}";
+                        DrawTextInRect(dc, mainLine, ConsolasBold, isRealMulti ? 11.8 : 13.5, supFg,
+                            new Rect(cx + 1, ry + 11, cellW - 2, 19), TextAlignment.Center);
+
+                        string sub;
+                        if (cell.PowerAvgW is > 0)
+                        {
+                            sub = (cell.HasSharedPackageWall && cell.PackagePowerAvgW is > 0)
+                                ? $"{cell.PowerAvgW:F1}W/封{cell.PackagePowerAvgW:F0}W"
+                                : (isRealMulti ? $"FPS · {cell.PowerAvgW:F1}W" : $"FPS · {cell.PowerAvgW:F0}W");
+                        }
+                        else
+                        {
+                            sub = isRealMulti ? $"FPS (@{cell.TargetStreamFps}帧)" : "FPS";
+                        }
+                        DrawTextInRect(dc, sub, YaHeiRegular, 10.0, supUnitFg,
+                            new Rect(cx + 1, ry + 31, cellW - 2, 15), TextAlignment.Center);
                     }
                     else
                     {
@@ -319,6 +337,16 @@ public static class PngChartRenderer
                 {
                     dc.DrawRectangle(unsupBg, null, cellRect);
                     DrawTextInRect(dc, "不支持", YaHeiBold, 12, unsupFg, cellRect, TextAlignment.Center);
+                }
+
+                // Draw top-right micro-badge when GPU has >= 2 hardware codec engines and format is not unsupported
+                if (cell != null && cell.HwEngineCount >= 2 &&
+                    cell.State != CellRunState.Unsupported &&
+                    !string.Equals(cell.OfficialStatus, "不支持", StringComparison.OrdinalIgnoreCase))
+                {
+                    var badgeRect = new Rect(cx + cellW - 22, ry + 2, 19, 12);
+                    dc.DrawRoundedRectangle(BrushOf(23, 37, 84), PenOf(2, 132, 199, 0.8), badgeRect, 2.5, 2.5);
+                    DrawTextInRect(dc, $"×{cell.HwEngineCount}", ConsolasBold, 8.8, BrushOf(125, 211, 252), badgeRect, TextAlignment.Center);
                 }
                 dc.DrawRectangle(null, gridPen, new Rect(cx, ry, cellW, rowH));
             }

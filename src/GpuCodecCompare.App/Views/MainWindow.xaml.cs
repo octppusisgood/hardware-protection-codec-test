@@ -58,7 +58,7 @@ public partial class MainWindow : Window
             {
                 Header = colSpec.HeaderText,
                 Width = new DataGridLength(1, DataGridLengthUnitType.Star),
-                MinWidth = 72,
+                MinWidth = 92,
                 CellTemplate = BuildMatrixCellTemplate(colSpec.Key)
             };
             Matrix2DGrid.Columns.Add(col);
@@ -116,13 +116,16 @@ public partial class MainWindow : Window
 
         borderFactory.SetValue(FrameworkElement.StyleProperty, style);
 
+        var cellGridFactory = new FrameworkElementFactory(typeof(Grid));
+
         var txtFactory = new FrameworkElementFactory(typeof(TextBlock));
         txtFactory.SetBinding(TextBlock.TextProperty, new Binding(nameof(BenchCellRowViewModel.MatrixCellText)) { Mode = BindingMode.OneWay });
         txtFactory.SetValue(TextBlock.TextAlignmentProperty, TextAlignment.Center);
         txtFactory.SetValue(TextBlock.HorizontalAlignmentProperty, HorizontalAlignment.Center);
         txtFactory.SetValue(TextBlock.VerticalAlignmentProperty, VerticalAlignment.Center);
-        txtFactory.SetValue(TextBlock.LineHeightProperty, 15.0);
-        txtFactory.SetValue(TextBlock.FontSizeProperty, 11.0);
+        txtFactory.SetValue(TextBlock.MarginProperty, new Thickness(1, 5, 1, 1));
+        txtFactory.SetValue(TextBlock.LineHeightProperty, 14.5);
+        txtFactory.SetValue(TextBlock.FontSizeProperty, 10.8);
 
         var txtStyle = new Style(typeof(TextBlock));
         txtStyle.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("TextSecondaryBrush")));
@@ -148,8 +151,32 @@ public partial class MainWindow : Window
         txtStyle.Triggers.Add(tsRun);
 
         txtFactory.SetValue(FrameworkElement.StyleProperty, txtStyle);
+        cellGridFactory.AppendChild(txtFactory);
 
-        borderFactory.AppendChild(txtFactory);
+        // Top-right micro-badge displaying dual/multi hardware codec engine count (e.g. "×2", "×3")
+        var badgeBorderFactory = new FrameworkElementFactory(typeof(Border));
+        badgeBorderFactory.SetBinding(UIElement.VisibilityProperty, new Binding(nameof(BenchCellRowViewModel.EngineBadgeVisibility)) { Mode = BindingMode.OneWay });
+        badgeBorderFactory.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right);
+        badgeBorderFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Top);
+        badgeBorderFactory.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 1, 0));
+        badgeBorderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(3));
+        badgeBorderFactory.SetValue(Border.PaddingProperty, new Thickness(3, 0, 3, 0.5));
+        badgeBorderFactory.SetValue(Border.BorderThicknessProperty, new Thickness(0.8));
+        badgeBorderFactory.SetResourceReference(Border.BackgroundProperty, "BadgeBgBrush");
+        badgeBorderFactory.SetResourceReference(Border.BorderBrushProperty, "BadgeBorderBrush");
+        badgeBorderFactory.SetValue(UIElement.IsHitTestVisibleProperty, false);
+
+        var badgeTxtFactory = new FrameworkElementFactory(typeof(TextBlock));
+        badgeTxtFactory.SetBinding(TextBlock.TextProperty, new Binding(nameof(BenchCellRowViewModel.EngineBadgeText)) { Mode = BindingMode.OneWay });
+        badgeTxtFactory.SetValue(TextBlock.FontSizeProperty, 9.0);
+        badgeTxtFactory.SetValue(TextBlock.FontFamilyProperty, new FontFamily("Consolas"));
+        badgeTxtFactory.SetValue(TextBlock.FontWeightProperty, FontWeights.Bold);
+        badgeTxtFactory.SetResourceReference(TextBlock.ForegroundProperty, "BadgeFgBrush");
+
+        badgeBorderFactory.AppendChild(badgeTxtFactory);
+        cellGridFactory.AppendChild(badgeBorderFactory);
+
+        borderFactory.AppendChild(cellGridFactory);
         return new DataTemplate { VisualTree = borderFactory };
     }
 

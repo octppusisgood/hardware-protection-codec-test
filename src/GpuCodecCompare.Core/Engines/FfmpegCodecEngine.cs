@@ -12,6 +12,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
     private readonly Dictionary<string, (bool Ok, double? Psnr, string Reason)> _tinyDecodeCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, bool> _resDecodeHwProbeCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (bool Ok, double? Psnr, string Reason)> _resDecodePsnrCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (string? GpuFilter, bool ZeroCopy, string ModeLabel)> _realPlaybackDecodeFilterCache = new(StringComparer.OrdinalIgnoreCase);
 
     public FfmpegCodecEngine(FfmpegLocator locator, SourceMediaManager sourceManager)
     {
@@ -31,6 +32,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         _tinyDecodeCache.Clear();
         _resDecodeHwProbeCache.Clear();
         _resDecodePsnrCache.Clear();
+        _realPlaybackDecodeFilterCache.Clear();
     }
 
     public Task<List<NativeCapabilityEntry>> ProbeCapabilitiesAsync(
@@ -126,6 +128,113 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         if (maxFrames > 0) args.AddRange(["-frames:v", maxFrames.ToString()]);
         args.AddRange(["-an", "-f", "null", "-"]);
         return args;
+    }
+
+    public static string? GetCandidateGpuRenderFilter(GpuVendor vendor, int width, int height)
+    {
+        int vpW = Math.Min(1920, Math.Max(640, width));
+        int vpH = Math.Min(1080, Math.Max(360, height));
+        return vendor switch
+        {
+            GpuVendor.Intel => $"vpp_qsv=w={vpW}:h={vpH}:format=bgra",
+            GpuVendor.Nvidia => $"scale_cuda={vpW}:{vpH}",
+            GpuVendor.Amd => $"scale_d3d11=width={vpW}:height={vpH}",
+            _ => null
+        };
+    }
+
+    public static List<string> BuildRealPlaybackDecodeArgs(
+        GpuTargetInfo target,
+        string codecKey,
+        string inputFile,
+        bool zeroCopy,
+        string? gpuFilter,
+        double startOffsetSec = 0,
+        int maxFrames = 0,
+        string? concatFile = null)
+    {
+        var d = CodecCatalog.Codecs[codecKey];
+        var args = new List<string> { "-hide_banner", "-y", "-nostdin", "-nostats", "-benchmark" };
+        int nvIdx = Math.Max(0, target.NvIndex);
+
+        switch (target.Vendor)
+        {
+            case GpuVendor.Nvidia:
+                args.AddRange(["-init_hw_device", $"cuda=cu:{nvIdx}", "-hwaccel", "cuda", "-hwaccel_device", "cu"]);
+                if (zeroCopy) args.AddRange(["-hwaccel_output_format", "cuda"]);
+                if (!string.IsNullOrEmpty(gpuFilter)) args.AddRange(["-filter_hw_device", "cu"]);
+                args.AddRange(["-c:v", d.NvDecoder]);
+                break;
+
+            case GpuVendor.Intel:
+                args.AddRange(BuildD3d11DeviceInitArgs(target));
+                args.AddRange(["-init_hw_device", "qsv=hw@d3d", "-hwaccel", "qsv", "-hwaccel_device", "hw"]);
+                if (zeroCopy) args.AddRange(["-hwaccel_output_format", "qsv"]);
+                if (!string.IsNullOrEmpty(gpuFilter)) args.AddRange(["-filter_hw_device", "hw"]);
+                args.AddRange(["-c:v", d.IntelDecoder]);
+                break;
+
+            case GpuVendor.Software:
+                args.AddRange(["-c:v", d.SwDecoder]);
+                break;
+
+            default:
+                args.AddRange(BuildD3d11DeviceInitArgs(target));
+                args.AddRange(["-hwaccel", "d3d11va", "-hwaccel_device", "d3d"]);
+                if (zeroCopy) args.AddRange(["-hwaccel_output_format", "d3d11"]);
+                if (!string.IsNullOrEmpty(gpuFilter)) args.AddRange(["-filter_hw_device", "d3d"]);
+                args.AddRange(["-c:v", d.D3d11Decoder]);
+                break;
+        }
+
+        if (startOffsetSec > 0.05)
+            args.AddRange(["-ss", startOffsetSec.ToString("0.00", CultureInfo.InvariantCulture)]);
+
+        if (!string.IsNullOrEmpty(concatFile))
+            args.AddRange(["-f", "concat", "-safe", "0", "-i", concatFile]);
+        else
+            args.AddRange(["-i", inputFile]);
+
+        if (!string.IsNullOrEmpty(gpuFilter))
+            args.AddRange(["-vf", gpuFilter]);
+
+        if (maxFrames > 0) args.AddRange(["-frames:v", maxFrames.ToString()]);
+        args.AddRange(["-an", "-f", "null", "-"]);
+        return args;
+    }
+
+    private async Task<(string? GpuFilter, bool ZeroCopy, string ModeLabel)> ResolveRealPlaybackDecodeFilterAsync(
+        GpuTargetInfo target,
+        string codecKey,
+        string comboKey,
+        int width,
+        int height,
+        string sourceFile,
+        CancellationToken ct)
+    {
+        if (target.IsSoftware)
+            return (null, false, "CPU软解");
+
+        string cacheKey = $"{target.Key}|{codecKey}|{comboKey}|{width}x{height}";
+        if (_realPlaybackDecodeFilterCache.TryGetValue(cacheKey, out var cached))
+            return cached;
+
+        string? candidate = GetCandidateGpuRenderFilter(target.Vendor, width, height);
+        if (!string.IsNullOrEmpty(candidate))
+        {
+            var probeArgs = BuildRealPlaybackDecodeArgs(target, codecKey, sourceFile, zeroCopy: true, gpuFilter: candidate, startOffsetSec: 0, maxFrames: 2);
+            var (code, _, stderr) = await SourceMediaManager.RunProcessAsync(_locator.FfmpegPath!, probeArgs, 15_000, ct);
+            if (code == 0 && !TestDecodeSwFallback(stderr, expectHwSurface: true))
+            {
+                var okPlan = (candidate, true, "GPU硬件缩放渲染");
+                _realPlaybackDecodeFilterCache[cacheKey] = okPlan;
+                return okPlan;
+            }
+        }
+
+        var fallbackPlan = ((string?)null, false, "显存拷回内存合成");
+        _realPlaybackDecodeFilterCache[cacheKey] = fallbackPlan;
+        return fallbackPlan;
     }
 
     public static List<string> BuildHwDecodeRamArgs(GpuTargetInfo target, string codecKey)
@@ -505,14 +614,53 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         }
 
         // Step 2: Run steady-state benchmark
-        bool zeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly && !cell.Target.IsSoftware;
         string concatFile = _sourceManager.CreateConcatLoopFile(sourceFile, 80);
-        var args = BuildDecodeArgs(cell.Target, cell.CodecKey, sourceFile, zeroCopy,
-            maxFrames: 0, concatFile: concatFile);
+        TimedRunResult runRes;
+        bool expectHwOutSurface;
+        string modeTag;
 
-        var runRes = await ExecuteTimedFfmpegAsync(args, options.BenchDurationSeconds, ct, beginSteadyPowerScope);
+        if (options.PipelineMode == BenchPipelineMode.RealPlayback)
+        {
+            int targetStreams = options.ResolveConcurrentStreams(cell.Target, CodecDirection.Decode, cell.Width, cell.Height);
+            var (gpuFilter, filterZeroCopy, renderLabel) = await ResolveRealPlaybackDecodeFilterAsync(
+                cell.Target, cell.CodecKey, cell.ComboKey, cell.Width, cell.Height, sourceFile, ct);
+            expectHwOutSurface = filterZeroCopy && !cell.Target.IsSoftware;
 
-        if (!cell.Target.IsSoftware && TestDecodeSwFallback(runRes.StdErr, expectHwSurface: zeroCopy))
+            double clipSec = Math.Max(2.0, SourceMediaManager.GetTotalFrames(cell.Width, cell.Height) / (double)Math.Max(1, options.SourceFps));
+            double maxStaggerSec = Math.Min(6.0, clipSec * 0.5);
+            var streamArgsList = new List<List<string>>(targetStreams);
+            for (int s = 0; s < targetStreams; s++)
+            {
+                double offsetSec = targetStreams > 1 ? Math.Round((maxStaggerSec * s) / targetStreams, 2) : 0;
+                streamArgsList.Add(BuildRealPlaybackDecodeArgs(
+                    cell.Target, cell.CodecKey, sourceFile,
+                    zeroCopy: expectHwOutSurface,
+                    gpuFilter: gpuFilter,
+                    startOffsetSec: offsetSec,
+                    maxFrames: 0,
+                    concatFile: concatFile));
+            }
+
+            runRes = await ExecuteMultiTimedFfmpegAsync(
+                streamArgsList, options.BenchDurationSeconds, options.WarmupDurationSeconds, ct, beginSteadyPowerScope);
+            cell.ConcurrentStreams = Math.Max(1, runRes.ActiveStreams);
+            modeTag = cell.Target.IsSoftware
+                ? "CPU软解(长稳态)"
+                : $"{cell.ConcurrentStreams}路错峰并发+{renderLabel}";
+        }
+        else
+        {
+            bool zeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly && !cell.Target.IsSoftware;
+            expectHwOutSurface = zeroCopy;
+            var args = BuildDecodeArgs(cell.Target, cell.CodecKey, sourceFile, zeroCopy,
+                maxFrames: 0, concatFile: concatFile);
+
+            runRes = await ExecuteTimedFfmpegAsync(args, options.BenchDurationSeconds, ct, beginSteadyPowerScope);
+            cell.ConcurrentStreams = 1;
+            modeTag = cell.Target.IsSoftware ? "CPU软解" : (zeroCopy ? "纯显卡·单流显存零拷回" : "平台综合·单流拷回内存");
+        }
+
+        if (!cell.Target.IsSoftware && TestDecodeSwFallback(runRes.StdErr, expectHwSurface: expectHwOutSurface))
         {
             cell.Supported = false;
             cell.State = CellRunState.Unsupported;
@@ -568,7 +716,6 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         cell.Fps = Math.Round(runRes.Fps, 1);
         cell.PsnrDb = verifiedPsnr.HasValue ? Math.Round(verifiedPsnr.Value, 1) : null;
 
-        string modeTag = cell.Target.IsSoftware ? "CPU软解" : (zeroCopy ? "纯显卡·显存零拷回" : "平台综合·拷回内存");
         cell.Note = cell.PsnrDb.HasValue ? $"{modeTag} · 校验PSNR {cell.PsnrDb:F1}dB" : modeTag;
     }
 
@@ -592,7 +739,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         var combo = CodecCatalog.Combos[cell.ComboKey];
         var encArgs = BuildEncoderCodecArgs(cell.Target, cell.CodecKey, cell.ComboKey, cell.Width, cell.Height, options);
         var hwDevArgs = BuildEncodeHwDeviceArgs(cell.Target);
-        bool wantVram = options.PipelineMode == BenchPipelineMode.GpuOnly && !cell.Target.IsSoftware;
+        bool wantVram = options.PipelineMode is BenchPipelineMode.GpuOnly or BenchPipelineMode.RealPlayback && !cell.Target.IsSoftware;
         string? hwUploadPix = wantVram ? GetHwUploadPixFmt(cell.Target.Vendor, cell.ComboKey) : null;
         string ramPix = GetNonZeroCopyInputPixFmt(cell.Target.Vendor, combo);
 
@@ -678,31 +825,6 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
 
         // Step 2: Steady-state encode speed benchmark
         int seedN = (cell.Width >= 7680 || cell.Height >= 4320) ? 6 : 12;
-        var benchArgs = new List<string> { "-hide_banner", "-y", "-nostdin", "-nostats", "-benchmark" };
-        benchArgs.AddRange(hwDevArgs);
-
-        string feedLabel;
-        if (usedVram && hwUploadPix != null)
-        {
-            string uploadFilter = BuildVramUploadFilter(cell.Target.Vendor, hwUploadPix);
-            string vramSeedLavfi = $"testsrc2=s={cell.Width}x{cell.Height}:r={options.SourceFps},format={combo.FfmpegPixFmt},noise=alls=6:allf=t:all_seed=42,trim=end_frame={seedN}";
-            benchArgs.AddRange(["-f", "lavfi", "-i", vramSeedLavfi, "-vf", $"{uploadFilter},loop=loop=-1:size={seedN}:start=0"]);
-            feedLabel = "显存驻留零拷贝";
-        }
-        else if (wantVram)
-        {
-            string ramLavfi = $"testsrc2=s={cell.Width}x{cell.Height}:r={options.SourceFps},format={ramPix},noise=alls=6:allf=t:all_seed=42,trim=end_frame={seedN},loop=loop=-1:size={seedN}:start=0";
-            benchArgs.AddRange(["-f", "lavfi", "-i", ramLavfi, "-pix_fmt", ramPix]);
-            feedLabel = "内存环驻留喂帧";
-        }
-        else
-        {
-            string cpuLavfi = $"testsrc2=s={cell.Width}x{cell.Height}:r={options.SourceFps},format={ramPix},noise=alls=6:allf=t:all_seed=42";
-            benchArgs.AddRange(["-f", "lavfi", "-i", cpuLavfi, "-pix_fmt", ramPix]);
-            feedLabel = "全分辨率CPU喂帧";
-        }
-
-        benchArgs.AddRange(encArgs);
         string[] steadyNullOut = cell.CodecKey.ToLowerInvariant() switch
         {
             "h264" => ["-an", "-f", "h264", "NUL"],
@@ -710,9 +832,78 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             "av1" or "vp9" or "vp8" => ["-an", "-f", "ivf", "NUL"],
             _ => ["-an", "-f", "matroska", "-flush_packets", "1", "NUL"]
         };
-        benchArgs.AddRange(steadyNullOut);
 
-        var runRes = await ExecuteTimedFfmpegAsync(benchArgs, options.BenchDurationSeconds, ct, beginSteadyPowerScope);
+        TimedRunResult runRes;
+        string feedLabel;
+
+        if (options.PipelineMode == BenchPipelineMode.RealPlayback)
+        {
+            int targetStreams = options.ResolveConcurrentStreams(cell.Target, CodecDirection.Encode, cell.Width, cell.Height);
+            var streamArgsList = new List<List<string>>(targetStreams);
+
+            for (int s = 0; s < targetStreams; s++)
+            {
+                int seedVal = 42 + s * 17;
+                var sArgs = new List<string> { "-hide_banner", "-y", "-nostdin", "-nostats", "-benchmark" };
+                sArgs.AddRange(hwDevArgs);
+
+                if (!cell.Target.IsSoftware && usedVram && hwUploadPix != null)
+                {
+                    // Loop dynamic frames in RAM first, then upload every frame across RAM->VRAM into each hardware encoder
+                    string uploadFilter = BuildVramUploadFilter(cell.Target.Vendor, hwUploadPix);
+                    string ramLoopLavfi = $"testsrc2=s={cell.Width}x{cell.Height}:r={options.SourceFps},format={combo.FfmpegPixFmt},noise=alls=6:allf=t:all_seed={seedVal},trim=end_frame={seedN},loop=loop=-1:size={seedN}:start=0";
+                    sArgs.AddRange(["-f", "lavfi", "-i", ramLoopLavfi, "-vf", uploadFilter]);
+                }
+                else
+                {
+                    string ramLavfi = $"testsrc2=s={cell.Width}x{cell.Height}:r={options.SourceFps},format={ramPix},noise=alls=6:allf=t:all_seed={seedVal},trim=end_frame={seedN},loop=loop=-1:size={seedN}:start=0";
+                    sArgs.AddRange(["-f", "lavfi", "-i", ramLavfi, "-pix_fmt", ramPix]);
+                }
+
+                sArgs.AddRange(encArgs);
+                sArgs.AddRange(steadyNullOut);
+                streamArgsList.Add(sArgs);
+            }
+
+            runRes = await ExecuteMultiTimedFfmpegAsync(
+                streamArgsList, options.BenchDurationSeconds, options.WarmupDurationSeconds, ct, beginSteadyPowerScope);
+            cell.ConcurrentStreams = Math.Max(1, runRes.ActiveStreams);
+            feedLabel = cell.Target.IsSoftware
+                ? "CPU多线程编码(长稳态)"
+                : $"{cell.ConcurrentStreams}路并发动态上传硬编";
+        }
+        else
+        {
+            var benchArgs = new List<string> { "-hide_banner", "-y", "-nostdin", "-nostats", "-benchmark" };
+            benchArgs.AddRange(hwDevArgs);
+
+            if (usedVram && hwUploadPix != null)
+            {
+                string uploadFilter = BuildVramUploadFilter(cell.Target.Vendor, hwUploadPix);
+                string vramSeedLavfi = $"testsrc2=s={cell.Width}x{cell.Height}:r={options.SourceFps},format={combo.FfmpegPixFmt},noise=alls=6:allf=t:all_seed=42,trim=end_frame={seedN}";
+                benchArgs.AddRange(["-f", "lavfi", "-i", vramSeedLavfi, "-vf", $"{uploadFilter},loop=loop=-1:size={seedN}:start=0"]);
+                feedLabel = "显存驻留零拷贝";
+            }
+            else if (wantVram)
+            {
+                string ramLavfi = $"testsrc2=s={cell.Width}x{cell.Height}:r={options.SourceFps},format={ramPix},noise=alls=6:allf=t:all_seed=42,trim=end_frame={seedN},loop=loop=-1:size={seedN}:start=0";
+                benchArgs.AddRange(["-f", "lavfi", "-i", ramLavfi, "-pix_fmt", ramPix]);
+                feedLabel = "内存环驻留喂帧";
+            }
+            else
+            {
+                string cpuLavfi = $"testsrc2=s={cell.Width}x{cell.Height}:r={options.SourceFps},format={ramPix},noise=alls=6:allf=t:all_seed=42";
+                benchArgs.AddRange(["-f", "lavfi", "-i", cpuLavfi, "-pix_fmt", ramPix]);
+                feedLabel = "全分辨率CPU喂帧";
+            }
+
+            benchArgs.AddRange(encArgs);
+            benchArgs.AddRange(steadyNullOut);
+
+            runRes = await ExecuteTimedFfmpegAsync(benchArgs, options.BenchDurationSeconds, ct, beginSteadyPowerScope);
+            cell.ConcurrentStreams = 1;
+        }
+
         if (runRes.Frames <= 0)
         {
             cell.Supported = false;
@@ -773,32 +964,49 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         return (true, psnr, "");
     }
 
-    private sealed record TimedRunResult(int Frames, double ElapsedSec, double Fps, long MeasuredBytes, string StdErr);
+    private sealed record TimedRunResult(int Frames, double ElapsedSec, double Fps, long MeasuredBytes, string StdErr, int ActiveStreams = 1);
 
-    private async Task<TimedRunResult> ExecuteTimedFfmpegAsync(
+    private Task<TimedRunResult> ExecuteTimedFfmpegAsync(
         List<string> baseArgs, double targetDurationSec, CancellationToken ct,
         Func<IDisposable?>? beginSteadyPowerScope = null)
     {
-        string progFile = Path.Combine(_sourceManager.RunDir, $"prog_{Guid.NewGuid():N}.txt");
-        var args = new List<string>(baseArgs.Count + 4) { "-stats_period", "0.05", "-progress", progFile };
-        args.AddRange(baseArgs);
+        return ExecuteMultiTimedFfmpegAsync([baseArgs], targetDurationSec, warmupSec: 1.5, ct, beginSteadyPowerScope);
+    }
 
-        var psi = new ProcessStartInfo
+    private async Task<TimedRunResult> ExecuteMultiTimedFfmpegAsync(
+        IReadOnlyList<List<string>> streamArgsList,
+        double targetDurationSec,
+        double warmupSec,
+        CancellationToken ct,
+        Func<IDisposable?>? beginSteadyPowerScope = null)
+    {
+        int n = Math.Max(1, streamArgsList.Count);
+        var progFiles = new string[n];
+        var procs = new Process[n];
+        var errTasks = new Task<string>[n];
+
+        for (int i = 0; i < n; i++)
         {
-            FileName = _locator.FfmpegPath!,
-            UseShellExecute = false,
-            RedirectStandardOutput = false,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-        foreach (string a in args) psi.ArgumentList.Add(a);
+            progFiles[i] = Path.Combine(_sourceManager.RunDir, $"prog_{Guid.NewGuid():N}_{i}.txt");
+            var args = new List<string>(streamArgsList[i].Count + 4) { "-stats_period", "0.05", "-progress", progFiles[i] };
+            args.AddRange(streamArgsList[i]);
 
-        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 FFmpeg");
-        var errTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+            var psi = new ProcessStartInfo
+            {
+                FileName = _locator.FfmpegPath!,
+                UseShellExecute = false,
+                RedirectStandardOutput = false,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            foreach (string a in args) psi.ArgumentList.Add(a);
+
+            procs[i] = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 FFmpeg");
+            errTasks[i] = procs[i].StandardError.ReadToEndAsync(CancellationToken.None);
+        }
 
         var sw = Stopwatch.StartNew();
-        const double warmupSec = 1.5;
-        double hardTimeoutSec = Math.Max(20.0, warmupSec + targetDurationSec + 14.0);
+        double hardTimeoutSec = Math.Max(22.0, warmupSec + targetDurationSec + 14.0);
 
         int baseFrames = -1;
         double baseTime = 0;
@@ -806,24 +1014,46 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         int lastFrames = 0;
         double lastTime = 0;
         long lastBytes = 0;
+        var perStreamPeakFrames = new int[n];
         IDisposable? powerScope = null;
+
+        void KillAllProcesses()
+        {
+            for (int i = 0; i < n; i++)
+            {
+                try { if (!procs[i].HasExited) procs[i].Kill(entireProcessTree: true); } catch { }
+            }
+        }
 
         try
         {
-            while (!proc.HasExited)
+            while (procs.Any(p => !p.HasExited))
             {
                 ct.ThrowIfCancellationRequested();
                 await Task.Delay(50, ct);
                 double nowSec = sw.Elapsed.TotalSeconds;
-                var (curFrames, curBytes) = ReadLatestProgressStats(progFile);
-                if (curFrames > lastFrames)
+
+                int sumFrames = 0;
+                long sumBytes = 0;
+                int aliveOrProduced = 0;
+                for (int i = 0; i < n; i++)
                 {
-                    lastFrames = curFrames;
+                    var (cf, cb) = ReadLatestProgressStats(progFiles[i]);
+                    if (cf > perStreamPeakFrames[i]) perStreamPeakFrames[i] = cf;
+                    sumFrames += perStreamPeakFrames[i];
+                    sumBytes += cb;
+                    if (!procs[i].HasExited || perStreamPeakFrames[i] > 0) aliveOrProduced++;
+                }
+
+                if (sumFrames > lastFrames)
+                {
+                    lastFrames = sumFrames;
                     lastTime = nowSec;
-                    if (curBytes > lastBytes) lastBytes = curBytes;
-                    if (baseFrames < 0 && nowSec >= warmupSec && curFrames >= 4)
+                    if (sumBytes > lastBytes) lastBytes = sumBytes;
+                    int minWarmFrames = Math.Max(4, aliveOrProduced * 3);
+                    if (baseFrames < 0 && nowSec >= warmupSec && sumFrames >= minWarmFrames)
                     {
-                        baseFrames = curFrames;
+                        baseFrames = sumFrames;
                         baseTime = nowSec;
                         baseBytes = lastBytes;
                         powerScope = beginSteadyPowerScope?.Invoke();
@@ -836,14 +1066,14 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
                 {
                     powerScope?.Dispose();
                     powerScope = null;
-                    try { proc.Kill(entireProcessTree: true); } catch { }
+                    KillAllProcesses();
                     break;
                 }
                 if (nowSec >= hardTimeoutSec)
                 {
                     powerScope?.Dispose();
                     powerScope = null;
-                    try { proc.Kill(entireProcessTree: true); } catch { }
+                    KillAllProcesses();
                     break;
                 }
             }
@@ -852,7 +1082,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         {
             powerScope?.Dispose();
             powerScope = null;
-            try { proc.Kill(entireProcessTree: true); } catch { }
+            KillAllProcesses();
             throw;
         }
         finally
@@ -861,22 +1091,38 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             powerScope = null;
         }
 
-        try { await proc.WaitForExitAsync(CancellationToken.None); } catch { }
-        string stderr;
-        try { stderr = await errTask.WaitAsync(TimeSpan.FromSeconds(3)); }
-        catch { stderr = errTask.IsCompletedSuccessfully ? errTask.Result : ""; }
+        var stderrs = new string[n];
+        for (int i = 0; i < n; i++)
+        {
+            try { await procs[i].WaitForExitAsync(CancellationToken.None); } catch { }
+            try { stderrs[i] = await errTasks[i].WaitAsync(TimeSpan.FromSeconds(3)); }
+            catch { stderrs[i] = errTasks[i].IsCompletedSuccessfully ? errTasks[i].Result : ""; }
+        }
 
         if (baseFrames < 0 || lastFrames <= baseFrames)
         {
-            var (finalProgFrames, finalProgBytes) = ReadLatestProgressStats(progFile);
-            if (finalProgFrames > lastFrames)
+            int finalSumFrames = 0;
+            long finalSumBytes = 0;
+            for (int i = 0; i < n; i++)
             {
-                lastFrames = finalProgFrames;
+                var (ff, fb) = ReadLatestProgressStats(progFiles[i]);
+                if (ff > perStreamPeakFrames[i]) perStreamPeakFrames[i] = ff;
+                finalSumFrames += perStreamPeakFrames[i];
+                finalSumBytes += fb;
+            }
+            if (finalSumFrames > lastFrames)
+            {
+                lastFrames = finalSumFrames;
                 lastTime = sw.Elapsed.TotalSeconds;
             }
-            if (finalProgBytes > lastBytes) lastBytes = finalProgBytes;
+            if (finalSumBytes > lastBytes) lastBytes = finalSumBytes;
         }
-        try { if (File.Exists(progFile)) File.Delete(progFile); } catch { }
+
+        for (int i = 0; i < n; i++)
+        {
+            try { if (File.Exists(progFiles[i])) File.Delete(progFiles[i]); } catch { }
+            try { procs[i].Dispose(); } catch { }
+        }
 
         int measuredFrames;
         double measuredElapsed;
@@ -894,13 +1140,25 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             measuredBytes = lastBytes;
             if (measuredFrames == 0)
             {
-                var m = Regex.Match(stderr, @"frame=\s*(\d+)", RegexOptions.RightToLeft);
-                if (m.Success) int.TryParse(m.Groups[1].Value, out measuredFrames);
+                for (int i = 0; i < n; i++)
+                {
+                    var m = Regex.Match(stderrs[i], @"frame=\s*(\d+)", RegexOptions.RightToLeft);
+                    if (m.Success && int.TryParse(m.Groups[1].Value, out int parsedF) && parsedF > 0)
+                    {
+                        perStreamPeakFrames[i] = parsedF;
+                        measuredFrames += parsedF;
+                    }
+                }
             }
         }
 
+        int activeStreams = perStreamPeakFrames.Count(f => f > 0);
+        // Prefer stderr from an active stream so SW fallback check inspects an active worker rather than a session-capped extra worker
+        int primaryIdx = Array.FindIndex(perStreamPeakFrames, f => f > 0);
+        string primaryStderr = primaryIdx >= 0 ? stderrs[primaryIdx] : (stderrs.FirstOrDefault(s => !string.IsNullOrWhiteSpace(s)) ?? "");
+
         double fps = measuredElapsed > 0 ? (measuredFrames / measuredElapsed) : 0;
-        return new(measuredFrames, measuredElapsed, fps, measuredBytes, stderr);
+        return new(measuredFrames, measuredElapsed, fps, measuredBytes, primaryStderr, Math.Max(1, activeStreams));
     }
 
     private static (int Frames, long TotalSize) ReadLatestProgressStats(string progFile)

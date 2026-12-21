@@ -16,4 +16,7 @@
     <SolidColorBrush x:Key="RunningBgBrush" Color="#1E3A8A"/>
     <SolidColorBrush x:Key="GridHeaderBgBrush" Color="#0F172A"/>
     <SolidColorBrush x:Key="GridRowAltBgBrush" Color="#162235"/>
+    <SolidColorBrush x:Key="BadgeBgBrush" Color="#172554"/>
+    <SolidColorBrush x:Key="BadgeFgBrush" Color="#7DD3FC"/>
+    <SolidColorBrush x:Key="BadgeBorderBrush" Color="#0284C7"/>
 </ResourceDictionary>

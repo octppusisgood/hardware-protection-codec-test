@@ -12,6 +12,10 @@ internal static class NativeInterop
     internal const int CodecVp9  = 3;
     internal const int CodecAv1  = 4;
 
+    internal const int PipeGpuOnly      = 0;
+    internal const int PipePlatform     = 1;
+    internal const int PipeRealPlayback = 2;
+
     [StructLayout(LayoutKind.Sequential, Pack = 8)]
     internal struct NativeCapQuery
     {
@@ -50,6 +54,9 @@ internal static class NativeInterop
         public int ZeroCopy;
         public int QuickCheckOnly;
         public int DumpRawFrames;
+        public int PipelineMode;
+        public int StreamCount;
+        public int Reserved0;
         public double DurationSec;
         public double WarmupSec;
         public fixed byte InputPathUtf8[1024];
@@ -75,6 +82,8 @@ internal static class NativeInterop
         public int QualityVsSpeed;
         public int QuickCheckOnly;
         public int ProbeFrames;
+        public int PipelineMode;
+        public int StreamCount;
         public double DurationSec;
         public double WarmupSec;
         public fixed byte ProbeOutPathUtf8[1024];
@@ -88,6 +97,8 @@ internal static class NativeInterop
         public int HardwareVerified;
         public int Frames;
         public int ProbeFramesWritten;
+        public int ActiveStreams;
+        public int VpRendered;
         public double ElapsedSec;
         public double Fps;
         public double BitrateMbps;
