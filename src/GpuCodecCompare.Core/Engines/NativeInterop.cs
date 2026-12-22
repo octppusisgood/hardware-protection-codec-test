@@ -112,6 +112,12 @@ internal static class NativeInterop
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern unsafe void NativeGetEngineVersion(byte* buf, int bufLen);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int MeasurementObserver(int phase, long frames, double seconds);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void NativeSetMeasurementObserver(MeasurementObserver? observer);
+
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void NativeRequestStop(int stop);
 

@@ -119,3 +119,9 @@ NATIVE_API void    NativeRequestStop(int32_t stop);
 NATIVE_API int32_t NativeProbeCapability(const NativeCapQuery* req, NativeCapResult* res);
 NATIVE_API int32_t NativeRunDecodeBench(const NativeDecodeRequest* req, NativeBenchResult* res);
 NATIVE_API int32_t NativeRunEncodeBench(const NativeEncodeRequest* req, NativeBenchResult* res);
+
+// Per calling thread, so the managed sampler follows the actual measurement window.
+using MeasurementObserver = int32_t (__cdecl *)(int32_t phase, int64_t frames, double elapsed);
+NATIVE_API void NativeSetMeasurementObserver(MeasurementObserver observer);
+void NotifyMeasurement(int32_t phase, int64_t slowestFrames = 0);
+int32_t MeasurementDecision(double seconds, int64_t frames, double legacyDuration);

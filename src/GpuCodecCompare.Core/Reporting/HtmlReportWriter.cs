@@ -110,9 +110,10 @@ public static class HtmlReportWriter
             sb.AppendLine("</tbody></table>");
         }
 
+        sb.AppendLine("<div class=\"legend\">① 从 1 路起逐路增加，首次有一路低于目标帧率就停。≥ 为已验证下限，估 为单流折算。② 另测不限速的总 FPS 与同轮平均功耗。* 表示满载未确认。共享域读数含其他单元。</div>");
         // Detailed results table
         sb.AppendLine("<h2>全格式明细数据</h2>");
-        sb.AppendLine("<table><thead><tr><th>方向</th><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编解码器</th><th>引擎数</th><th>支持</th><th>官方标称</th><th class=\"num\">流畅路数</th><th class=\"num\">FPS</th><th class=\"num\">MPix/s</th><th class=\"num\">加权MB/s</th><th class=\"num\">码率(Mbps)</th><th class=\"num\">PSNR(dB)</th>");
+        sb.AppendLine("<table><thead><tr><th>方向</th><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编解码器</th><th>引擎数</th><th>支持</th><th>官方标称</th><th class=\"num\">路数</th><th class=\"num\">FPS</th><th class=\"num\">MPix/s</th><th class=\"num\">加权MB/s</th><th class=\"num\">码率(Mbps)</th><th class=\"num\">PSNR(dB)</th>");
         if (hasAnyPower)
         {
             sb.Append("<th class=\"num\">均值功耗(W)</th><th class=\"num\">净增(W)</th>");
@@ -127,16 +128,20 @@ public static class HtmlReportWriter
                 ? "<span style=\"color:#f59e0b;font-weight:700\">异常</span>"
                 : (r.Supported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>");
             string engTag = r.Target.IsSoftware ? "CPU" : $"×{Math.Max(1, r.HwEngineCount)}";
-            string streamTag = r.SmoothStreamCount.HasValue ? $"{r.SmoothStreamCount.Value}路@{r.TargetStreamFps}" : "—";
+            string streamTag = r.StressTest ? r.StreamLabel : r.SmoothStreamCount.HasValue ? $"{r.StreamLabel} @{r.TargetStreamFps}" : "—";
             sb.Append($"<tr><td>{E(r.DirectionLabel)}</td><td>{E(r.CodecTitle)}</td><td>{E(r.ResolutionName)}</td><td>{E(r.BitLabel)}</td><td>{E(r.ChromaLabel)}</td><td>{E(r.ToolName)}</td><td class=\"num\">{E(engTag)}</td><td>{supTag}</td><td>{E(string.IsNullOrEmpty(r.OfficialStatus) ? "—" : r.OfficialStatus)}</td>");
-            sb.Append($"<td class=\"num\">{E(streamTag)}</td><td class=\"num\">{Fmt(r.Fps)}</td><td class=\"num\">{Fmt(r.MegapixelsPerSec)}</td><td class=\"num\">{Fmt(r.WeightedBandwidthMBps)}</td><td class=\"num\">{Fmt(r.BitrateMbps, "0.00")}</td><td class=\"num\">{Fmt(r.PsnrDb)}</td>");
+            sb.Append($"<td class=\"num\">{E(streamTag)}</td><td class=\"num\">{Fmt(r.Fps)}{r.LoadMarker}</td><td class=\"num\">{Fmt(r.MegapixelsPerSec)}</td><td class=\"num\">{Fmt(r.WeightedBandwidthMBps)}</td><td class=\"num\">{Fmt(r.BitrateMbps, "0.00")}</td><td class=\"num\">{Fmt(r.PsnrDb)}</td>");
             if (hasAnyPower)
             {
                 sb.Append($"<td class=\"num\">{Fmt(r.PowerAvgW)}</td><td class=\"num\">{Fmt(r.PowerNetW)}</td>");
                 if (hasAnyPkgPower) sb.Append($"<td class=\"num\">{Fmt(r.PackagePowerAvgW)}</td>");
                 sb.Append($"<td class=\"num\">{Fmt(r.EfficiencyFpsPerW, "0.00")}</td>");
             }
-            sb.AppendLine($"<td>{E(r.Note)}</td></tr>");
+            string telemetry = r.PowerAvgW.HasValue
+                ? $" · {r.PowerSource}（{r.PowerSamples.Count} 次）" : r.PowerIssue.Length > 0 ? $" · 功耗 {r.PowerIssue}" : "";
+            string rounds = !r.AllPoints.Any() ? "" :
+                $"<details><summary>各轮实测</summary>{string.Join("<br>", r.AllPoints.Select(p => E(p.Summary)))}</details>";
+            sb.AppendLine($"<td>{E(r.Note + telemetry)}{rounds}</td></tr>");
         }
         sb.AppendLine("</tbody></table>");
         sb.AppendLine("<div class=\"legend\">注：客观画质校验中 <strong>PSNR = 99.9 dB</strong> 代表与软件参考解码完全无损一致（∞ dB 的封顶展示值）；硬件解码校验采用 Fail-Closed 策略，校验失败或低于 32 dB 一律判不支持。</div>");

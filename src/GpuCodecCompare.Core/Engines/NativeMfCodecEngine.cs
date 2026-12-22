@@ -187,51 +187,57 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         }
     }
 
-    private static async Task<T> RunNativeWithScopedPowerAsync<T>(
-        double warmupSec,
-        Func<IDisposable?>? beginSteadyPowerScope,
-        Func<T> nativeCall,
-        CancellationToken ct)
-    {
-        if (beginSteadyPowerScope == null)
-            return await Task.Run(nativeCall, ct);
-
-        using var scopeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var scopeLock = new object();
-        IDisposable? powerScope = null;
-        bool benchDone = false;
-
-        var delayTask = Task.Run(async () =>
+    private static Task<NativeInterop.NativeBenchResult> RunNativeWithScopedPowerAsync(
+        BenchCellResult cell, Func<IDisposable?>? beginSteadyPowerScope,
+        Func<NativeInterop.NativeBenchResult> nativeCall, CancellationToken ct)
+        => Task.Run(() =>
         {
+            IDisposable? sampler = null;
+            long? minFrames = null;
+            NativeInterop.MeasurementObserver observer = (phase, frames, seconds) =>
+            {
+                // Never let a telemetry exception unwind through native worker code.
+                try
+                {
+                    if (phase == 3)
+                    {
+                        if (ct.IsCancellationRequested || cell.Measurement.Observe(seconds, frames)) return 1;
+                        return cell.Measurement.RestartRequested ? 2 : 0;
+                    }
+                    if (phase == 1) sampler = beginSteadyPowerScope?.Invoke();
+                    if (phase == 0)
+                    {
+                        sampler?.Dispose();
+                        sampler = null;
+                        if (cell.Measurement.RestartRequested) cell.Measurement.Restart();
+                    }
+                    if (phase == 2) minFrames = frames;
+                }
+                catch (Exception ex)
+                {
+                    cell.PowerIssue = ex.Message;
+                    cell.Measurement.DisablePower();
+                    if (phase == 3) return 1;
+                }
+                return 0;
+            };
+            NativeInterop.NativeSetMeasurementObserver(observer);
             try
             {
-                if (warmupSec > 0)
-                    await Task.Delay(TimeSpan.FromSeconds(warmupSec), scopeCts.Token);
-                lock (scopeLock)
-                {
-                    if (!benchDone && !scopeCts.IsCancellationRequested)
-                        powerScope = beginSteadyPowerScope();
-                }
+                using var registration = ct.Register(() => NativeInterop.NativeRequestStop(1));
+                var result = nativeCall();
+                ct.ThrowIfCancellationRequested();
+                if (minFrames.HasValue && result.ElapsedSec > 0)
+                    cell.SlowestFps = minFrames.Value / result.ElapsedSec;
+                return result;
             }
-            catch (OperationCanceledException) { }
-        }, CancellationToken.None);
-
-        try
-        {
-            return await Task.Run(nativeCall, ct);
-        }
-        finally
-        {
-            lock (scopeLock)
+            finally
             {
-                benchDone = true;
-                try { scopeCts.Cancel(); } catch { }
-                powerScope?.Dispose();
-                powerScope = null;
+                NativeInterop.NativeSetMeasurementObserver(null);
+                GC.KeepAlive(observer);
+                sampler?.Dispose();
             }
-            try { await delayTask; } catch { }
-        }
-    }
+        }, ct);
 
     private async Task RunNativeDecodeAsync(
         BenchCellResult cell,
@@ -272,7 +278,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             ? options.WarmupDurationSeconds
             : (options.EnablePowerSampling ? 1.5 : 0.45);
 
-        var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, beginSteadyPowerScope, () =>
+        var nativeRes = await RunNativeWithScopedPowerAsync(cell, beginSteadyPowerScope, () =>
         {
             var req = new NativeInterop.NativeDecodeRequest
             {
@@ -284,12 +290,12 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 Height = cell.Height,
                 Chroma = NativeInterop.ToNativeChroma(combo.ChromaKey),
                 BitDepth = combo.BitDepth,
-                ZeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly ? 1 : 0,
+                ZeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly || options.IsLoadRound ? 1 : 0,
                 QuickCheckOnly = 0,
                 DumpRawFrames = 4,
                 PipelineMode = pipeMode,
                 StreamCount = targetStreams,
-                DurationSec = options.BenchDurationSeconds,
+                DurationSec = 0, // observer controls steady-state completion
                 WarmupSec = warmupSec
             };
             unsafe
@@ -376,7 +382,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             ? options.WarmupDurationSeconds
             : (options.EnablePowerSampling ? 1.5 : 0.45);
 
-        var nativeRes = await RunNativeWithScopedPowerAsync(warmupSec, beginSteadyPowerScope, () =>
+        var nativeRes = await RunNativeWithScopedPowerAsync(cell, beginSteadyPowerScope, () =>
         {
             var req = new NativeInterop.NativeEncodeRequest
             {
@@ -389,7 +395,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 Fps = options.SourceFps,
                 Chroma = NativeInterop.ToNativeChroma(combo.ChromaKey),
                 BitDepth = combo.BitDepth,
-                ZeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly ? 1 : 0,
+                ZeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly || options.IsLoadRound ? 1 : 0,
                 UniformBitrate = options.UniformBitrate ? 1 : 0,
                 TargetBitrateBps = CodecCatalog.GetTargetBitrateBps(cell.Width, cell.Height, cell.ComboKey),
                 Quality = options.Quality,
@@ -398,7 +404,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 ProbeFrames = 8,
                 PipelineMode = pipeMode,
                 StreamCount = targetStreams,
-                DurationSec = options.BenchDurationSeconds,
+                DurationSec = 0, // observer controls steady-state completion
                 WarmupSec = warmupSec
             };
             unsafe

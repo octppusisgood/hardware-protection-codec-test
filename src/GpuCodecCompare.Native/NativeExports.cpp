@@ -341,3 +341,16 @@ NATIVE_API int32_t NativeRunDecodeBench(const NativeDecodeRequest* req, NativeBe
 NATIVE_API int32_t NativeRunEncodeBench(const NativeEncodeRequest* req, NativeBenchResult* res) {
     return RunMfNativeEncode(req, res);
 }
+
+static thread_local MeasurementObserver measurementObserver = nullptr;
+NATIVE_API void NativeSetMeasurementObserver(MeasurementObserver observer) {
+    measurementObserver = observer;
+}
+void NotifyMeasurement(int32_t phase, int64_t slowestFrames) {
+    if (measurementObserver) measurementObserver(phase, slowestFrames, 0);
+}
+
+int32_t MeasurementDecision(double seconds, int64_t frames, double legacyDuration) {
+    if (!measurementObserver) return seconds >= legacyDuration;
+    return seconds >= 1.0 ? measurementObserver(3, frames, seconds) : 0;
+}

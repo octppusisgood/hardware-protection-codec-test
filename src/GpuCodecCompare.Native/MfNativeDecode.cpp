@@ -461,7 +461,8 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
     }
 
     const bool isRealPlayback = (req->pipelineMode == NATIVE_PIPE_REAL_PLAYBACK);
-    const int32_t wantedStreams = isRealPlayback ? std::clamp(req->streamCount > 0 ? req->streamCount : 4, 1, 8) : 1;
+    constexpr int32_t maxStreams = 32;
+    const int32_t wantedStreams = isRealPlayback ? std::clamp(req->streamCount > 0 ? req->streamCount : 4, 1, maxStreams) : 1;
     const double warmupSec = req->warmupSec > 0 ? req->warmupSec : (isRealPlayback ? 3.2 : 0.35);
     const double targetSec = req->durationSec > 0 ? req->durationSec : 2.0;
     const double hardMaxSec = std::max(20.0, warmupSec + targetSec + 12.0);
@@ -496,9 +497,9 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
         std::atomic<bool> measuring{ false };
         std::atomic<bool> stopWorkers{ false };
         std::atomic<bool> anyVpRendered{ false };
-        std::atomic<int64_t> workerTotal[8]{};
-        std::atomic<int64_t> workerMeasured[8]{};
-        std::atomic<bool> workerAlive[8]{};
+        std::atomic<int64_t> workerTotal[maxStreams]{};
+        std::atomic<int64_t> workerMeasured[maxStreams]{};
+        std::atomic<bool> workerAlive[maxStreams]{};
         for (int32_t i = 0; i < activeStreams; ++i) workerAlive[i].store(true);
 
         std::vector<std::thread> threads;
@@ -518,7 +519,7 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
 
                 while (!stopWorkers.load(std::memory_order_relaxed) && !g_stopRequested.load(std::memory_order_relaxed)) {
                     // Fair lock-step pacing across concurrent streams so every stream advances evenly like simultaneous browser videos
-                    if (activeStreams > 1) {
+                    if (!req->zeroCopy && activeStreams > 1) {
                         int64_t myProg = workerTotal[idx].load(std::memory_order_relaxed);
                         for (int waitSlice = 0; waitSlice < 16 && !stopWorkers.load(std::memory_order_relaxed); ++waitSlice) {
                             int64_t minProg = myProg;
@@ -550,7 +551,11 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
                     if (!sample) continue;
 
                     ComPtr<IMFMediaBuffer> mediaBuf;
-                    if (SUCCEEDED(sample->GetBufferByIndex(0, &mediaBuf)) && mediaBuf) {
+                    if (req->zeroCopy) {
+                        ComPtr<IMFDXGIBuffer> surface;
+                        if (FAILED(sample->GetBufferByIndex(0, &mediaBuf)) || !mediaBuf ||
+                            FAILED(mediaBuf.As(&surface)) || !surface) break;
+                    } else if (SUCCEEDED(sample->GetBufferByIndex(0, &mediaBuf)) && mediaBuf) {
                         ComPtr<IMFDXGIBuffer> dxgiBuf;
                         if (SUCCEEDED(mediaBuf.As(&dxgiBuf)) && dxgiBuf) {
                             ComPtr<ID3D11Texture2D> tex2d;
@@ -580,12 +585,14 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
         auto tMeasureEnd = tStart;
         startGate.store(true, std::memory_order_release);
         bool didMeasure = false;
+        int64_t lastProgressFrames = 0;
+        double lastProgressTime = 0;
 
         while (!g_stopRequested.load(std::memory_order_relaxed)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
             auto now = std::chrono::steady_clock::now();
             double totalElapsed = std::chrono::duration<double>(now - tStart).count();
-            if (totalElapsed > hardMaxSec) break;
+            if (totalElapsed - lastProgressTime > hardMaxSec) break;
 
             bool anyAlive = false;
             int64_t sumTotal = 0;
@@ -594,6 +601,10 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
                 sumTotal += workerTotal[i].load(std::memory_order_relaxed);
             }
             if (!anyAlive) break;
+            if (sumTotal > lastProgressFrames) {
+                lastProgressTime = totalElapsed;
+                lastProgressFrames = sumTotal;
+            }
 
             if (!didMeasure) {
                 if (totalElapsed >= warmupSec && sumTotal >= (int64_t)activeStreams * 4) {
@@ -602,10 +613,18 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
                         workerMeasured[i].store(0, std::memory_order_relaxed);
                     measuring.store(true, std::memory_order_release);
                     didMeasure = true;
+                    NotifyMeasurement(1);
                 }
             } else {
                 double mElapsed = std::chrono::duration<double>(now - tMeasureStart).count();
-                if (mElapsed >= targetSec) {
+                int64_t progress = 0;
+                for (int32_t i = 0; i < activeStreams; ++i) progress += workerMeasured[i].load();
+                const int decision = MeasurementDecision(mElapsed, progress, targetSec);
+                if (decision == 2) {
+                    measuring.store(false, std::memory_order_release);
+                    NotifyMeasurement(0);
+                    didMeasure = false;
+                } else if (decision == 1) {
                     tMeasureEnd = now;
                     break;
                 }
@@ -616,18 +635,23 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
             tMeasureEnd = std::chrono::steady_clock::now();
         }
 
+        measuring.store(false, std::memory_order_release);
         stopWorkers.store(true, std::memory_order_release);
+        if (didMeasure) NotifyMeasurement(0);
         for (auto& th : threads) {
             if (th.joinable()) th.join();
         }
 
         int64_t sumTotalFrames = 0;
         int64_t sumMeasuredFrames = 0;
+        int64_t slowestFrames = workerMeasured[0].load();
         for (int32_t i = 0; i < activeStreams; ++i) {
             sumTotalFrames += workerTotal[i].load();
             sumMeasuredFrames += workerMeasured[i].load();
+            slowestFrames = std::min(slowestFrames, workerMeasured[i].load());
         }
 
+        if (didMeasure) NotifyMeasurement(2, slowestFrames);
         sessions.clear();
         verifyPsnrInMemory();
 
@@ -651,7 +675,7 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
         res->elapsedSec = elapsed;
         res->fps = finalFrames / elapsed;
 
-        std::string vpTag = anyVpRendered.load() ? "VP硬件缩放渲染合成" : "显存回读合成";
+        std::string vpTag = req->zeroCopy ? "显存零拷回" : anyVpRendered.load() ? "VP硬件缩放渲染合成" : "显存回读合成";
         CopyUtf8(res->note, sizeof(res->note),
             "原生D3D11/MF·" + std::to_string(activeStreams) + "路错峰并发+" + vpTag + " · Profile=" + profileName);
         return S_OK;
@@ -672,7 +696,7 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
     while (!g_stopRequested.load()) {
         auto now = std::chrono::steady_clock::now();
         double totalElapsed = std::chrono::duration<double>(now - tStart).count();
-        if (totalElapsed > hardMaxSec) break;
+        if (!measuring && totalElapsed > hardMaxSec) break;
 
         DWORD streamIdx = 0, flags = 0;
         LONGLONG ts = 0;
@@ -711,19 +735,27 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
             double warmElapsed = std::chrono::duration<double>(now - tStart).count();
             if (warmElapsed >= warmupSec && totalDecoded >= 8) {
                 measuring = true;
+                NotifyMeasurement(1);
                 tMeasureStart = now;
                 measuredFrames = 0;
             }
         } else {
             ++measuredFrames;
             double mElapsed = std::chrono::duration<double>(now - tMeasureStart).count();
-            if (mElapsed >= targetSec) {
+            const int decision = MeasurementDecision(mElapsed, measuredFrames, targetSec);
+            if (decision == 2) {
+                NotifyMeasurement(0);
+                measuredFrames = 0;
+                tMeasureStart = now;
+                NotifyMeasurement(1);
+            } else if (decision == 1) {
                 tMeasureEnd = now;
                 break;
             }
         }
     }
 
+    if (measuring) NotifyMeasurement(0);
     double elapsed = measuring
         ? std::chrono::duration<double>(tMeasureEnd - tMeasureStart).count()
         : std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();

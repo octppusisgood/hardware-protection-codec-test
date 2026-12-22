@@ -622,7 +622,9 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         if (options.PipelineMode == BenchPipelineMode.RealPlayback)
         {
             int targetStreams = options.ResolveConcurrentStreams(cell.Target, CodecDirection.Decode, cell.Width, cell.Height);
-            var (gpuFilter, filterZeroCopy, renderLabel) = await ResolveRealPlaybackDecodeFilterAsync(
+            var (gpuFilter, filterZeroCopy, renderLabel) = options.IsLoadRound && !cell.Target.IsSoftware
+                ? (null, true, "显存零拷回")
+                : await ResolveRealPlaybackDecodeFilterAsync(
                 cell.Target, cell.CodecKey, cell.ComboKey, cell.Width, cell.Height, sourceFile, ct);
             expectHwOutSurface = filterZeroCopy && !cell.Target.IsSoftware;
 
@@ -642,8 +644,9 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             }
 
             runRes = await ExecuteMultiTimedFfmpegAsync(
-                streamArgsList, options.BenchDurationSeconds, options.WarmupDurationSeconds, ct, beginSteadyPowerScope);
+                streamArgsList, cell.Measurement, options.WarmupDurationSeconds, ct, beginSteadyPowerScope);
             cell.ConcurrentStreams = Math.Max(1, runRes.ActiveStreams);
+            cell.SlowestFps = runRes.SlowestFps;
             modeTag = cell.Target.IsSoftware
                 ? "CPU软解(长稳态)"
                 : $"{cell.ConcurrentStreams}路错峰并发+{renderLabel}";
@@ -655,7 +658,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             var args = BuildDecodeArgs(cell.Target, cell.CodecKey, sourceFile, zeroCopy,
                 maxFrames: 0, concatFile: concatFile);
 
-            runRes = await ExecuteTimedFfmpegAsync(args, options.BenchDurationSeconds, ct, beginSteadyPowerScope);
+            runRes = await ExecuteTimedFfmpegAsync(args, cell.Measurement, ct, beginSteadyPowerScope);
             cell.ConcurrentStreams = 1;
             modeTag = cell.Target.IsSoftware ? "CPU软解" : (zeroCopy ? "纯显卡·单流显存零拷回" : "平台综合·单流拷回内存");
         }
@@ -866,8 +869,9 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             }
 
             runRes = await ExecuteMultiTimedFfmpegAsync(
-                streamArgsList, options.BenchDurationSeconds, options.WarmupDurationSeconds, ct, beginSteadyPowerScope);
+                streamArgsList, cell.Measurement, options.WarmupDurationSeconds, ct, beginSteadyPowerScope);
             cell.ConcurrentStreams = Math.Max(1, runRes.ActiveStreams);
+            cell.SlowestFps = runRes.SlowestFps;
             feedLabel = cell.Target.IsSoftware
                 ? "CPU多线程编码(长稳态)"
                 : $"{cell.ConcurrentStreams}路并发动态上传硬编";
@@ -900,7 +904,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             benchArgs.AddRange(encArgs);
             benchArgs.AddRange(steadyNullOut);
 
-            runRes = await ExecuteTimedFfmpegAsync(benchArgs, options.BenchDurationSeconds, ct, beginSteadyPowerScope);
+            runRes = await ExecuteTimedFfmpegAsync(benchArgs, cell.Measurement, ct, beginSteadyPowerScope);
             cell.ConcurrentStreams = 1;
         }
 
@@ -964,49 +968,32 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         return (true, psnr, "");
     }
 
-    private sealed record TimedRunResult(int Frames, double ElapsedSec, double Fps, long MeasuredBytes, string StdErr, int ActiveStreams = 1);
+    private sealed record TimedRunResult(int Frames, double ElapsedSec, double Fps, long MeasuredBytes, string StdErr, int ActiveStreams, double? SlowestFps);
 
     private Task<TimedRunResult> ExecuteTimedFfmpegAsync(
-        List<string> baseArgs, double targetDurationSec, CancellationToken ct,
+        List<string> baseArgs, SteadyMeasurement measurement, CancellationToken ct,
         Func<IDisposable?>? beginSteadyPowerScope = null)
     {
-        return ExecuteMultiTimedFfmpegAsync([baseArgs], targetDurationSec, warmupSec: 1.5, ct, beginSteadyPowerScope);
+        return ExecuteMultiTimedFfmpegAsync([baseArgs], measurement, warmupSec: 1.5, ct, beginSteadyPowerScope);
     }
 
     private async Task<TimedRunResult> ExecuteMultiTimedFfmpegAsync(
         IReadOnlyList<List<string>> streamArgsList,
-        double targetDurationSec,
+        SteadyMeasurement measurement,
         double warmupSec,
         CancellationToken ct,
         Func<IDisposable?>? beginSteadyPowerScope = null)
     {
-        int n = Math.Max(1, streamArgsList.Count);
-        var progFiles = new string[n];
-        var procs = new Process[n];
-        var errTasks = new Task<string>[n];
-
-        for (int i = 0; i < n; i++)
-        {
-            progFiles[i] = Path.Combine(_sourceManager.RunDir, $"prog_{Guid.NewGuid():N}_{i}.txt");
-            var args = new List<string>(streamArgsList[i].Count + 4) { "-stats_period", "0.05", "-progress", progFiles[i] };
-            args.AddRange(streamArgsList[i]);
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = _locator.FfmpegPath!,
-                UseShellExecute = false,
-                RedirectStandardOutput = false,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            };
-            foreach (string a in args) psi.ArgumentList.Add(a);
-
-            procs[i] = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 FFmpeg");
-            errTasks[i] = procs[i].StandardError.ReadToEndAsync(CancellationToken.None);
-        }
+        int limit = streamArgsList.Count;
+        int n = measurement.OnCapacityStep == null ? limit : 1;
+        // Read progress directly from each worker, without polling files on disk.
+        var progress = new WorkerProgress[limit];
+        var readers = new Task[limit];
+        var procs = new Process[limit];
+        var errTasks = new Task<string>[limit];
 
         var sw = Stopwatch.StartNew();
-        double hardTimeoutSec = Math.Max(22.0, warmupSec + targetDurationSec + 14.0);
+        const double noProgressTimeoutSec = 22;
 
         int baseFrames = -1;
         double baseTime = 0;
@@ -1015,19 +1002,53 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         double lastTime = 0;
         long lastBytes = 0;
         var perStreamPeakFrames = new int[n];
+        int[]? startingFrames = null;
         IDisposable? powerScope = null;
 
         void KillAllProcesses()
         {
             for (int i = 0; i < n; i++)
             {
-                try { if (!procs[i].HasExited) procs[i].Kill(entireProcessTree: true); } catch { }
+                try { if (procs[i] is { HasExited: false }) procs[i].Kill(); } catch { }
             }
+        }
+
+        void StartWorker(int i)
+        {
+            var args = new List<string>(streamArgsList[i].Count + 4) { "-stats_period", "0.05", "-progress", "pipe:1" };
+            if (limit > 1) args.AddRange(["-filter_threads", "1"]);
+            args.AddRange(streamArgsList[i]);
+            int concat = args.IndexOf("concat");
+            if (concat > 0 && args[concat - 1] == "-f")
+                args.InsertRange(concat - 1, ["-stream_loop", "-1"]);
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = _locator.FfmpegPath!,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            foreach (string a in args) psi.ArgumentList.Add(a);
+
+            procs[i] = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 FFmpeg");
+            // Windows process pipes can block worker threads. Keep the sampling
+            // timer and power reader off the queue behind all pipe readers.
+            var errorReader = procs[i].StandardError;
+            var stdout = procs[i].StandardOutput;
+            var counter = progress[i] = new WorkerProgress();
+            errTasks[i] = Task.Factory.StartNew(errorReader.ReadToEnd, CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            readers[i] = Task.Factory.StartNew(() => counter.Read(stdout), CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
 
         try
         {
-            while (procs.Any(p => !p.HasExited))
+            for (int i = 0; i < n; i++) StartWorker(i);
+            sw.Restart();
+            while (true)
             {
                 ct.ThrowIfCancellationRequested();
                 await Task.Delay(50, ct);
@@ -1035,14 +1056,12 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
 
                 int sumFrames = 0;
                 long sumBytes = 0;
-                int aliveOrProduced = 0;
                 for (int i = 0; i < n; i++)
                 {
-                    var (cf, cb) = ReadLatestProgressStats(progFiles[i]);
+                    var (cf, cb) = progress[i].Latest;
                     if (cf > perStreamPeakFrames[i]) perStreamPeakFrames[i] = cf;
                     sumFrames += perStreamPeakFrames[i];
                     sumBytes += cb;
-                    if (!procs[i].HasExited || perStreamPeakFrames[i] > 0) aliveOrProduced++;
                 }
 
                 if (sumFrames > lastFrames)
@@ -1050,9 +1069,9 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
                     lastFrames = sumFrames;
                     lastTime = nowSec;
                     if (sumBytes > lastBytes) lastBytes = sumBytes;
-                    int minWarmFrames = Math.Max(4, aliveOrProduced * 3);
-                    if (baseFrames < 0 && nowSec >= warmupSec && sumFrames >= minWarmFrames)
+                    if (baseFrames < 0 && nowSec >= warmupSec && perStreamPeakFrames.All(f => f >= 4))
                     {
+                        startingFrames = (int[])perStreamPeakFrames.Clone();
                         baseFrames = sumFrames;
                         baseTime = nowSec;
                         baseBytes = lastBytes;
@@ -1060,41 +1079,70 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
                     }
                 }
 
-                if (baseFrames >= 0 &&
-                    ((lastFrames > baseFrames && (lastTime - baseTime) >= targetDurationSec) ||
-                     (nowSec - baseTime) >= targetDurationSec + 0.75))
+                bool interrupted = procs.Take(n).Any(p => p.HasExited) ||
+                    (baseFrames < 0 && nowSec >= noProgressTimeoutSec && perStreamPeakFrames.Any(f => f < 4)) ||
+                    nowSec - lastTime >= noProgressTimeoutSec;
+                bool done = false;
+                if (!interrupted && startingFrames != null && lastTime > baseTime)
+                {
+                    double elapsed = lastTime - baseTime;
+                    int frames = lastFrames - baseFrames;
+                    double? minimum = measurement.OnCapacityStep == null ? null :
+                        Enumerable.Range(0, n).Min(i => perStreamPeakFrames[i] - startingFrames[i]) / elapsed;
+                    done = measurement.Observe(elapsed, frames, minimum);
+                    if (done && measurement.OnCapacityStep != null && minimum.HasValue)
+                    {
+                        var step = new LoadPoint(n, frames / elapsed, minimum.Value) { Seconds = elapsed };
+                        if (measurement.OnCapacityStep(step) && n < limit)
+                        {
+                            // Keep the previous streams running. Reset all frame baselines
+                            // after the new worker has warmed up, so every stream is timed together.
+                            StartWorker(n++);
+                            Array.Resize(ref perStreamPeakFrames, n);
+                            measurement.Restart();
+                            startingFrames = null;
+                            baseFrames = -1;
+                            lastTime = baseTime = 0;
+                            sw.Restart();
+                            continue;
+                        }
+                    }
+                }
+                if (done || interrupted)
                 {
                     powerScope?.Dispose();
                     powerScope = null;
                     KillAllProcesses();
                     break;
                 }
-                if (nowSec >= hardTimeoutSec)
+                if (measurement.RestartRequested)
                 {
                     powerScope?.Dispose();
-                    powerScope = null;
-                    KillAllProcesses();
-                    break;
+                    measurement.Restart();
+                    startingFrames = (int[])perStreamPeakFrames.Clone();
+                    baseTime = lastTime;
+                    baseFrames = lastFrames;
+                    baseBytes = lastBytes;
+                    powerScope = beginSteadyPowerScope?.Invoke();
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch
         {
-            powerScope?.Dispose();
-            powerScope = null;
             KillAllProcesses();
+            foreach (var proc in procs) proc?.Dispose();
             throw;
         }
         finally
         {
             powerScope?.Dispose();
-            powerScope = null;
         }
 
         var stderrs = new string[n];
         for (int i = 0; i < n; i++)
         {
             try { await procs[i].WaitForExitAsync(CancellationToken.None); } catch { }
+            await readers[i];
             try { stderrs[i] = await errTasks[i].WaitAsync(TimeSpan.FromSeconds(3)); }
             catch { stderrs[i] = errTasks[i].IsCompletedSuccessfully ? errTasks[i].Result : ""; }
         }
@@ -1105,7 +1153,7 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             long finalSumBytes = 0;
             for (int i = 0; i < n; i++)
             {
-                var (ff, fb) = ReadLatestProgressStats(progFiles[i]);
+                var (ff, fb) = progress[i].Latest;
                 if (ff > perStreamPeakFrames[i]) perStreamPeakFrames[i] = ff;
                 finalSumFrames += perStreamPeakFrames[i];
                 finalSumBytes += fb;
@@ -1120,7 +1168,6 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
 
         for (int i = 0; i < n; i++)
         {
-            try { if (File.Exists(progFiles[i])) File.Delete(progFiles[i]); } catch { }
             try { procs[i].Dispose(); } catch { }
         }
 
@@ -1152,34 +1199,41 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
             }
         }
 
-        int activeStreams = perStreamPeakFrames.Count(f => f > 0);
-        // Prefer stderr from an active stream so SW fallback check inspects an active worker rather than a session-capped extra worker
-        int primaryIdx = Array.FindIndex(perStreamPeakFrames, f => f > 0);
-        string primaryStderr = primaryIdx >= 0 ? stderrs[primaryIdx] : (stderrs.FirstOrDefault(s => !string.IsNullOrWhiteSpace(s)) ?? "");
-
-        double fps = measuredElapsed > 0 ? (measuredFrames / measuredElapsed) : 0;
-        return new(measuredFrames, measuredElapsed, fps, measuredBytes, primaryStderr, Math.Max(1, activeStreams));
+        var active = Enumerable.Range(0, n).Where(i => perStreamPeakFrames[i] > 0).ToArray();
+        string stderr = active.Length > 0
+            ? string.Join("\n", active.Select(i => stderrs[i]))
+            : stderrs.FirstOrDefault(s => !string.IsNullOrWhiteSpace(s)) ?? "";
+        double fps = measuredElapsed > 0 ? measuredFrames / measuredElapsed : 0;
+        double? slowest = startingFrames != null && active.Length == n &&
+                          lastFrames > baseFrames && measurement.Complete
+            ? active.Min(i => perStreamPeakFrames[i] - startingFrames[i]) / measuredElapsed
+            : null;
+        return new(measuredFrames, measuredElapsed, fps, measuredBytes, stderr, active.Length, slowest);
     }
 
-    private static (int Frames, long TotalSize) ReadLatestProgressStats(string progFile)
+    private sealed class WorkerProgress
     {
-        if (!File.Exists(progFile)) return (0, 0);
-        try
+        public sealed record Sample(int Frames, long Bytes);
+        public volatile Sample Latest = new(0, 0);
+
+        public void Read(StreamReader output)
         {
-            using var fs = new FileStream(progFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var sr = new StreamReader(fs);
-            string text = sr.ReadToEnd();
             int frames = 0;
             long bytes = 0;
-            var mf = Regex.Match(text, @"frame=(\d+)", RegexOptions.RightToLeft);
-            if (mf.Success) int.TryParse(mf.Groups[1].Value, out frames);
-            var mb = Regex.Match(text, @"total_size=(\d+)", RegexOptions.RightToLeft);
-            if (mb.Success) long.TryParse(mb.Groups[1].Value, out bytes);
-            return (frames, bytes);
-        }
-        catch
-        {
-            return (0, 0);
+            try
+            {
+                while (output.ReadLine() is string line)
+                {
+                    if (line.StartsWith("frame=", StringComparison.Ordinal))
+                        int.TryParse(line.AsSpan(6), out frames);
+                    else if (line.StartsWith("total_size=", StringComparison.Ordinal))
+                        long.TryParse(line.AsSpan(11), out bytes);
+                    else if (line.StartsWith("progress=", StringComparison.Ordinal))
+                        Latest = new(frames, bytes);
+                }
+            }
+            catch (IOException) { } // A cancelled worker can close the pipe mid-record.
+            catch (ObjectDisposedException) { }
         }
     }
 
@@ -1192,17 +1246,15 @@ public sealed class FfmpegCodecEngine : ICodecBenchEngine
         {
             // Inspect actual Output #0 stream pixel format (do NOT scan the entire stderr, because
             // "[D3D11VA @ ...] Using device ..." always contains "d3d11" even after silent CPU fallback!)
-            var outMatch = Regex.Match(stderr, @"Output\s+#0[\s\S]*?Video:\s*(?:wrapped_avframe|rawvideo),\s*(?:\d+\s+reference\s+frames?,\s*)?([a-z0-9_]+)", RegexOptions.IgnoreCase);
-            if (outMatch.Success)
+            var outMatches = Regex.Matches(stderr, @"Output\s+#0[\s\S]*?Video:\s*(?:wrapped_avframe|rawvideo),\s*(?:\d+\s+reference\s+frames?,\s*)?([a-z0-9_]+)", RegexOptions.IgnoreCase);
+            if (outMatches.Count == 0 && Regex.IsMatch(stderr, @"Output\s+#0[\s\S]*?Video:", RegexOptions.IgnoreCase)) return true;
+            foreach (Match outMatch in outMatches)
             {
                 string outPix = outMatch.Groups[1].Value;
                 if (!Regex.IsMatch(outPix, @"^(cuda|d3d11|qsv|dxva2_vld)$", RegexOptions.IgnoreCase))
                     return true;
             }
-            else if (Regex.IsMatch(stderr, @"Output\s+#0[\s\S]*?Video:", RegexOptions.IgnoreCase))
-            {
-                return true;
-            }
+
         }
         return false;
     }

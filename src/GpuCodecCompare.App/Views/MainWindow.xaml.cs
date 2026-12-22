@@ -58,7 +58,7 @@ public partial class MainWindow : Window
             {
                 Header = colSpec.HeaderText,
                 Width = new DataGridLength(1, DataGridLengthUnitType.Star),
-                MinWidth = 92,
+                MinWidth = 108,
                 CellTemplate = BuildMatrixCellTemplate(colSpec.Key)
             };
             Matrix2DGrid.Columns.Add(col);
@@ -84,100 +84,10 @@ public partial class MainWindow : Window
 
     private DataTemplate BuildMatrixCellTemplate(string colKey)
     {
-        // Bind Border DataContext directly to Row[colKey] (BenchCellRowViewModel)
-        var borderFactory = new FrameworkElementFactory(typeof(Border));
-        borderFactory.SetBinding(FrameworkElement.DataContextProperty, new Binding($"[{colKey}]"));
-        borderFactory.SetValue(FrameworkElement.CursorProperty, Cursors.Hand);
-        borderFactory.SetBinding(FrameworkElement.ToolTipProperty, new Binding(nameof(BenchCellRowViewModel.CellTooltip)) { Mode = BindingMode.OneWay });
-        borderFactory.SetValue(Border.PaddingProperty, new Thickness(2));
-        borderFactory.AddHandler(UIElement.MouseLeftButtonUpEvent, new MouseButtonEventHandler(OnMatrixCellClick));
-
-        // Visual state triggers matching legacy green/red/blue/idle matrix cells
-        var style = new Style(typeof(Border));
-        style.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("CardAltBgBrush")));
-
-        var tSup = new DataTrigger { Binding = new Binding(nameof(BenchCellRowViewModel.State)), Value = CellRunState.Supported };
-        tSup.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("SuccessBgBrush")));
-        style.Triggers.Add(tSup);
-
-        var tUnsup = new DataTrigger { Binding = new Binding(nameof(BenchCellRowViewModel.State)), Value = CellRunState.Unsupported };
-        tUnsup.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("DangerBgBrush")));
-        style.Triggers.Add(tUnsup);
-
-        var tErr = new DataTrigger { Binding = new Binding(nameof(BenchCellRowViewModel.State)), Value = CellRunState.Error };
-        tErr.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("CardAltBgBrush")));
-        tErr.Setters.Add(new Setter(Border.BorderBrushProperty, new DynamicResourceExtension("WarningBrush")));
-        tErr.Setters.Add(new Setter(Border.BorderThicknessProperty, new Thickness(1)));
-        style.Triggers.Add(tErr);
-
-        var tRun = new DataTrigger { Binding = new Binding(nameof(BenchCellRowViewModel.State)), Value = CellRunState.Running };
-        tRun.Setters.Add(new Setter(Border.BackgroundProperty, new DynamicResourceExtension("RunningBgBrush")));
-        style.Triggers.Add(tRun);
-
-        borderFactory.SetValue(FrameworkElement.StyleProperty, style);
-
-        var cellGridFactory = new FrameworkElementFactory(typeof(Grid));
-
-        var txtFactory = new FrameworkElementFactory(typeof(TextBlock));
-        txtFactory.SetBinding(TextBlock.TextProperty, new Binding(nameof(BenchCellRowViewModel.MatrixCellText)) { Mode = BindingMode.OneWay });
-        txtFactory.SetValue(TextBlock.TextAlignmentProperty, TextAlignment.Center);
-        txtFactory.SetValue(TextBlock.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-        txtFactory.SetValue(TextBlock.VerticalAlignmentProperty, VerticalAlignment.Center);
-        txtFactory.SetValue(TextBlock.MarginProperty, new Thickness(1, 5, 1, 1));
-        txtFactory.SetValue(TextBlock.LineHeightProperty, 14.5);
-        txtFactory.SetValue(TextBlock.FontSizeProperty, 10.8);
-
-        var txtStyle = new Style(typeof(TextBlock));
-        txtStyle.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("TextSecondaryBrush")));
-
-        var tsSup = new DataTrigger { Binding = new Binding(nameof(BenchCellRowViewModel.State)), Value = CellRunState.Supported };
-        tsSup.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("SuccessBrush")));
-        tsSup.Setters.Add(new Setter(TextBlock.FontWeightProperty, FontWeights.Bold));
-        txtStyle.Triggers.Add(tsSup);
-
-        var tsUnsup = new DataTrigger { Binding = new Binding(nameof(BenchCellRowViewModel.State)), Value = CellRunState.Unsupported };
-        tsUnsup.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("DangerBrush")));
-        tsUnsup.Setters.Add(new Setter(TextBlock.FontWeightProperty, FontWeights.SemiBold));
-        txtStyle.Triggers.Add(tsUnsup);
-
-        var tsErr = new DataTrigger { Binding = new Binding(nameof(BenchCellRowViewModel.State)), Value = CellRunState.Error };
-        tsErr.Setters.Add(new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("WarningBrush")));
-        tsErr.Setters.Add(new Setter(TextBlock.FontWeightProperty, FontWeights.Bold));
-        txtStyle.Triggers.Add(tsErr);
-
-        var tsRun = new DataTrigger { Binding = new Binding(nameof(BenchCellRowViewModel.State)), Value = CellRunState.Running };
-        tsRun.Setters.Add(new Setter(TextBlock.ForegroundProperty, Brushes.White));
-        tsRun.Setters.Add(new Setter(TextBlock.FontWeightProperty, FontWeights.Bold));
-        txtStyle.Triggers.Add(tsRun);
-
-        txtFactory.SetValue(FrameworkElement.StyleProperty, txtStyle);
-        cellGridFactory.AppendChild(txtFactory);
-
-        // Top-right micro-badge displaying dual/multi hardware codec engine count (e.g. "×2", "×3")
-        var badgeBorderFactory = new FrameworkElementFactory(typeof(Border));
-        badgeBorderFactory.SetBinding(UIElement.VisibilityProperty, new Binding(nameof(BenchCellRowViewModel.EngineBadgeVisibility)) { Mode = BindingMode.OneWay });
-        badgeBorderFactory.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right);
-        badgeBorderFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Top);
-        badgeBorderFactory.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 1, 0));
-        badgeBorderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(3));
-        badgeBorderFactory.SetValue(Border.PaddingProperty, new Thickness(3, 0, 3, 0.5));
-        badgeBorderFactory.SetValue(Border.BorderThicknessProperty, new Thickness(0.8));
-        badgeBorderFactory.SetResourceReference(Border.BackgroundProperty, "BadgeBgBrush");
-        badgeBorderFactory.SetResourceReference(Border.BorderBrushProperty, "BadgeBorderBrush");
-        badgeBorderFactory.SetValue(UIElement.IsHitTestVisibleProperty, false);
-
-        var badgeTxtFactory = new FrameworkElementFactory(typeof(TextBlock));
-        badgeTxtFactory.SetBinding(TextBlock.TextProperty, new Binding(nameof(BenchCellRowViewModel.EngineBadgeText)) { Mode = BindingMode.OneWay });
-        badgeTxtFactory.SetValue(TextBlock.FontSizeProperty, 9.0);
-        badgeTxtFactory.SetValue(TextBlock.FontFamilyProperty, new FontFamily("Consolas"));
-        badgeTxtFactory.SetValue(TextBlock.FontWeightProperty, FontWeights.Bold);
-        badgeTxtFactory.SetResourceReference(TextBlock.ForegroundProperty, "BadgeFgBrush");
-
-        badgeBorderFactory.AppendChild(badgeTxtFactory);
-        cellGridFactory.AppendChild(badgeBorderFactory);
-
-        borderFactory.AppendChild(cellGridFactory);
-        return new DataTemplate { VisualTree = borderFactory };
+        var content = new FrameworkElementFactory(typeof(ContentPresenter));
+        content.SetBinding(ContentPresenter.ContentProperty, new Binding($"[{colKey}]"));
+        content.SetValue(ContentPresenter.ContentTemplateProperty, (DataTemplate)FindResource("MatrixResultTemplate"));
+        return new DataTemplate { VisualTree = content };
     }
 
     private async void OnMatrixCellClick(object sender, MouseButtonEventArgs e)
@@ -196,6 +106,8 @@ public partial class MainWindow : Window
             app.ApplyTheme(_vm.IsDarkTheme);
     }
 
+    private void OnSelectScopeClick(object sender, RoutedEventArgs e) => _vm.SetTestScope(true);
+    private void OnClearScopeClick(object sender, RoutedEventArgs e) => _vm.SetTestScope(false);
     private async void OnStartClick(object sender, RoutedEventArgs e) => await _vm.StartBenchmarkAsync();
     private void OnStopClick(object sender, RoutedEventArgs e) => _vm.StopBenchmark();
     private async void OnDownloadFfmpegClick(object sender, RoutedEventArgs e) => await _vm.DownloadFfmpegAsync();

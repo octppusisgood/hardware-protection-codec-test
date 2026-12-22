@@ -177,6 +177,7 @@ public sealed class GpuTargetInfo
 public sealed class BenchOptions
 {
     public BenchEngineMode EngineMode { get; set; } = BenchEngineMode.Ffmpeg;
+    public bool StressTest { get; set; }
     public BenchPipelineMode PipelineMode { get; set; } = BenchPipelineMode.RealPlayback;
     public BenchSpeedTier SpeedTier { get; set; } = BenchSpeedTier.Standard;
     public bool UniformBitrate { get; set; } = true;
@@ -191,21 +192,27 @@ public sealed class BenchOptions
     public bool IncludeDecode { get; set; } = true;
     public bool IncludeEncode { get; set; } = true;
 
-    public double WarmupDurationSeconds => PipelineMode == BenchPipelineMode.RealPlayback
+    public double WarmupDurationSeconds => _capacity ? 1.0 : PipelineMode == BenchPipelineMode.RealPlayback
         ? (SpeedTier == BenchSpeedTier.Precision ? 4.0 : 3.2)
         : 1.5;
 
-    public double BenchDurationSeconds => SpeedTier switch
+    private bool _capacity;
+    private int? _requestedStreams;
+    internal bool IsLoadRound => _requestedStreams.HasValue && PipelineMode == BenchPipelineMode.RealPlayback;
+    internal BenchOptions ForStreams(int count, bool capacity = false)
     {
-        BenchSpeedTier.Precision => 5.0,
-        _ => PipelineMode == BenchPipelineMode.RealPlayback ? 2.5 : 2.0
-    };
+        var round = (BenchOptions)MemberwiseClone();
+        round._requestedStreams = count;
+        round._capacity = capacity;
+        return round;
+    }
 
     public int ResolveConcurrentStreams(GpuTargetInfo target, CodecDirection direction, int width, int height)
     {
         if (PipelineMode != BenchPipelineMode.RealPlayback || target.IsSoftware)
             return 1;
 
+        if (_requestedStreams.HasValue) return _requestedStreams.Value;
         int hwEngines = Math.Max(1, target.GetEngineCount(direction));
         bool is8k = width >= 7680 || height >= 4320;
         bool lowDedicatedVram = !target.IsLikelyIntegrated && target.VideoMemoryBytes > 512_000_000L && target.VideoMemoryBytes <= 4_600_000_000L;
@@ -227,20 +234,30 @@ public sealed class BenchOptions
 
     public string PipelineModeLabel => PipelineMode switch
     {
-        BenchPipelineMode.RealPlayback => $"真实多流场景 (多路并发压满多编解码器 + GPU缩放渲染合成 · {TargetStreamFps}帧流畅度基准)",
-        BenchPipelineMode.Platform => "单流平台回传 (全分辨率CPU喂帧 + 解码回传内存)",
-        _ => "单流纯显卡 (单引擎显存驻留零拷贝喂帧 + 硬解零拷回)"
+        BenchPipelineMode.RealPlayback => StressTest ? "极限压力 · 持续负载" : $"最优性能 · 最大路数（每路 ≥ {TargetStreamFps} FPS）与稳定吞吐",
+        BenchPipelineMode.Platform => "单流平台性能 (全分辨率CPU喂帧 + 解码回传内存)",
+        _ => "单流硬件性能 (优先使用显存零拷贝)"
     };
 
-    public string SpeedTierLabel => SpeedTier switch
-    {
-        BenchSpeedTier.Precision => "精准跑分 (稳态 5 秒/格)",
-        _ => "标准跑分 (稳态 2 秒/格)"
-    };
+    public string SpeedTierLabel => SpeedTier == BenchSpeedTier.Precision
+        ? "自动收敛 · 精细 (FPS 2%，功耗 2.5%)"
+        : "标准 · 自动收敛 (FPS 4%，功耗 5%)";
 
     public string EngineModeLabel => EngineMode == BenchEngineMode.NativeD3d11Mf
         ? "Windows 原生引擎 (D3D11 Video + Media Foundation 硬件 MFT)"
         : "FFmpeg 引擎 (NVDEC/NVENC · QSV · D3D11VA/AMF)";
+}
+
+public sealed record LoadPoint(int Streams, double Fps, double SlowestFps)
+{
+    public double Seconds { get; init; }
+    public int PowerSampleCount { get; init; }
+    public bool IsCapacity { get; init; }
+    public double? MeanWatts { get; init; }
+    public string Summary => IsCapacity
+        ? $"路数测试 · {Streams} 路 · 最慢 {SlowestFps:F2} FPS · {Seconds:F2} 秒"
+        : $"负载测试 · {Streams} 路 · 总 {Fps:F1} FPS · {Seconds:F2} 秒" +
+          (MeanWatts.HasValue ? $" · {MeanWatts:F1} W（{PowerSampleCount} 次）" : " · 功耗 —");
 }
 
 public sealed class BenchCellResult
@@ -273,6 +290,7 @@ public sealed class BenchCellResult
     public int ConcurrentStreams { get; set; } = 1;
     public int TargetStreamFps { get; set; } = 30;
     public int? SmoothStreamCount { get; set; }
+    public bool StressTest { get; set; }
     public BenchPipelineMode PipelineMode { get; set; } = BenchPipelineMode.RealPlayback;
     public double? MegapixelsPerSec { get; set; }
     public double? WeightedBandwidthMBps { get; set; }
@@ -298,6 +316,69 @@ public sealed class BenchCellResult
         PowerSource.Contains("SoC", StringComparison.OrdinalIgnoreCase) ||
         PowerSource.Contains("APU", StringComparison.OrdinalIgnoreCase);
 
+    internal SteadyMeasurement Measurement { get; set; } = new(false, false);
+    public double? EngineUsage { get; set; }
+    public double? SlowestFps { get; set; }
+    public List<LoadPoint> CapacityPoints { get; } = [];
+    public List<LoadPoint> LoadPoints { get; } = [];
+    public IEnumerable<LoadPoint> AllPoints => CapacityPoints.Concat(LoadPoints);
+    public bool LoadVerified => EngineUsage >= 95;
+    public string LoadMarker => LoadPoints.Count > 0 && !LoadVerified ? "*" : "";
+    public bool AddCapacityStep(LoadPoint step)
+    {
+        if (step.Streams != CapacityPoints.Count + 1 ||
+            (CapacityPoints.Count > 0 && CapacityPoints[^1].SlowestFps < TargetStreamFps))
+            return false;
+        CapacityPoints.Add(step with { IsCapacity = true });
+        return step.SlowestFps >= TargetStreamFps;
+    }
+    public string ProgressText { get; set; } = "";
+    public string RoundSummary => string.Join(" / ", AllPoints.Select(p => p.Summary));
+    public string PowerIssue { get; set; } = "";
+    public bool IsStreamLowerBound => SmoothStreamCount is > 0 && CapacityPoints.Count > 0
+        && !CapacityPoints.Any(p => p.Streams == SmoothStreamCount + 1 && p.SlowestFps < TargetStreamFps);
+    public string StreamLabel => StressTest && Fps.HasValue ? $"{ConcurrentStreams} 路压测" : SmoothStreamCount is not int count ? "—"
+        : $"{(CapacityPoints.Count == 0 ? "估" : IsStreamLowerBound ? "≥" : "")}{count} 路";
+    public string LoadDescription => EngineUsage is double usage
+        ? $"同类引擎最低占用均值 {usage:0.#}%（含其他进程）" : "同类引擎读数不全";
+    public string PowerLabel => PowerAvgW is > 0
+        ? $"{(Target.IsSoftware ? "CPU " : HasSharedPackageWall ? "共享 " : "")}{PowerAvgW:0.##} W"
+        : PowerIssue == "未开启" ? "功耗未开启" : "功耗 —";
+
+    internal BenchCellResult NewRound(int streams) => new()
+    {
+        Id = Id, Target = Target, EngineMode = EngineMode, PipelineMode = PipelineMode, StressTest = StressTest,
+        Direction = Direction, CodecKey = CodecKey, CodecTitle = CodecTitle,
+        ResolutionName = ResolutionName, Width = Width, Height = Height, ComboKey = ComboKey,
+        ChromaLabel = ChromaLabel, BitLabel = BitLabel, ToolName = ToolName,
+        OfficialStatus = OfficialStatus, HwEngineCount = HwEngineCount,
+        ConcurrentStreams = streams, TargetStreamFps = TargetStreamFps,
+        State = CellRunState.Running
+    };
+
+    internal void TakeRound(BenchCellResult round)
+    {
+        ToolName = round.ToolName;
+        State = round.State;
+        Supported = round.Supported;
+        InferredBy = round.InferredBy;
+        Frames = round.Frames;
+        ElapsedSeconds = round.ElapsedSeconds;
+        Fps = round.Fps;
+        SlowestFps = round.SlowestFps;
+        EngineUsage = round.EngineUsage;
+        ConcurrentStreams = round.ConcurrentStreams;
+        BitrateMbps = round.BitrateMbps;
+        PsnrDb = round.PsnrDb;
+        Note = round.Note;
+        PowerSource = round.PowerSource;
+        PowerIssue = round.PowerIssue;
+        PowerSamples.Clear();
+        PowerSamples.AddRange(round.PowerSamples);
+        PackagePowerSamples.Clear();
+        PackagePowerSamples.AddRange(round.PackagePowerSamples);
+    }
+
     public static int ComputeSmoothStreamCount(double fps, int targetStreamFps)
     {
         if (fps <= 0 || double.IsNaN(fps) || double.IsInfinity(fps)) return 0;
@@ -311,9 +392,15 @@ public sealed class BenchCellResult
     public void RecalculateSmoothStreams(int targetStreamFps)
     {
         TargetStreamFps = Math.Max(1, targetStreamFps);
-        SmoothStreamCount = (Supported && Fps is > 0)
-            ? ComputeSmoothStreamCount(Fps.Value, TargetStreamFps)
-            : null;
+        SmoothStreamCount = null;
+        if (CapacityPoints.Count > 0)
+        {
+            SmoothStreamCount = CapacityPoints.TakeWhile(p => p.SlowestFps >= TargetStreamFps).Count();
+        }
+        else if (!StressTest && Supported && Fps is > 0 && (PipelineMode != BenchPipelineMode.RealPlayback || Target.IsSoftware))
+        {
+            SmoothStreamCount = ComputeSmoothStreamCount(Fps.Value, TargetStreamFps);
+        }
     }
 
     public void FinalizeDerivedMetrics(PixelCombo combo, double? idleWatts, int targetStreamFps = 0)
@@ -327,7 +414,7 @@ public sealed class BenchCellResult
             Frames = 0;
             ElapsedSeconds = 0;
             Fps = null;
-            SmoothStreamCount = null;
+            RecalculateSmoothStreams(TargetStreamFps);
             MegapixelsPerSec = null;
             WeightedBandwidthMBps = null;
             BitrateMbps = null;
@@ -343,14 +430,14 @@ public sealed class BenchCellResult
             return;
         }
 
-        if (Fps is > 0)
-        {
-            SmoothStreamCount = ComputeSmoothStreamCount(Fps.Value, TargetStreamFps);
-        }
-        else
-        {
-            SmoothStreamCount = null;
-        }
+        RecalculateSmoothStreams(TargetStreamFps);
+        PowerAvgW = PowerMaxW = PowerNetW = EfficiencyFpsPerW = null;
+        PackagePowerAvgW = PackagePowerMaxW = null;
+        PowerIdleW = idleWatts;
+        PowerSamples.RemoveAll(w => !double.IsFinite(w) || w <= 0);
+        PackagePowerSamples.RemoveAll(w => !double.IsFinite(w) || w <= 0);
+        if (PowerSamples.Count < 3 && PowerIssue.Length == 0)
+            PowerIssue = "有效功耗采样不足 3 次";
 
         if (Fps is > 0 && Width > 0 && Height > 0)
         {
@@ -363,7 +450,7 @@ public sealed class BenchCellResult
             WeightedBandwidthMBps = null;
         }
 
-        if (PowerSamples.Count > 0)
+        if (PowerSamples.Count >= 3 && PowerIssue.Length == 0)
         {
             double avgW = ComputeTrimmedAverage(PowerSamples);
             double maxW = PowerSamples.Max();
@@ -380,7 +467,7 @@ public sealed class BenchCellResult
             }
         }
 
-        if (PackagePowerSamples.Count > 0)
+        if (PackagePowerSamples.Count >= 3)
         {
             double pkgAvg = ComputeTrimmedAverage(PackagePowerSamples);
             double pkgMax = PackagePowerSamples.Max();

@@ -9,6 +9,7 @@ public sealed class PowerTelemetryService : IDisposable
     private readonly object _readerLock = new();
     private readonly LiveMonitor _liveMonitor = new();
     private bool _disposed;
+    private volatile LiveReading? _benchmarkReading;
 
     public static bool IsWarmupReason(string? reason)
     {
@@ -45,7 +46,7 @@ public sealed class PowerTelemetryService : IDisposable
     }
 
     public async Task<(double? IdleWatts, string Source, string Reason)> MeasureIdleBaselineAsync(
-        GpuTargetInfo target, bool enabled, CancellationToken ct)
+        GpuTargetInfo target, bool enabled, CancellationToken ct, bool precise = false)
     {
         if (!enabled)
             return (null, "", "功耗采样已关闭");
@@ -65,23 +66,31 @@ public sealed class PowerTelemetryService : IDisposable
             string source = first.Available ? first.Source : "";
             string lastReason = first.Reason ?? "";
 
-            for (int i = 0; i < 4; i++)
+            var idle = new SteadyMeasurement(precise, watchPower: true, watchFrames: false);
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            while (!idle.Complete)
             {
-                await Task.Delay(350, ct);
+                await Task.Delay(200, ct);
                 var r = ReadOnce(target);
-                if (r.Available)
+                idle.RecordPower(r.Available ? r.Watts : double.NaN);
+                if (r.Available && r.Watts > 0 && double.IsFinite(r.Watts))
                 {
+                    if (source.Length == 0) source = r.Source;
+                    if (source != r.Source) return (null, "", "待机功耗采样来源发生变化");
                     samples.Add(r.Watts);
-                    if (string.IsNullOrEmpty(source)) source = r.Source;
                 }
-                else if (!string.IsNullOrEmpty(r.Reason))
+                else if (!string.IsNullOrEmpty(r.Reason)) lastReason = r.Reason;
+                if (idle.PowerUnavailable)
+                    return (null, source, lastReason.Length > 0 ? lastReason : "待机功耗无有效读数");
+
+                idle.Observe(timer.Elapsed.TotalSeconds, 0);
+                if (idle.RestartRequested)
                 {
-                    lastReason = r.Reason;
+                    samples.Clear();
+                    idle.Restart();
+                    timer.Restart();
                 }
             }
-
-            if (samples.Count == 0)
-                return (null, source, string.IsNullOrEmpty(lastReason) ? "待机功耗采样无有效读数" : lastReason);
 
             double avg = BenchCellResult.ComputeTrimmedAverage(samples);
             return (avg < 1.0 ? Math.Round(avg, 2) : Math.Round(avg, 1), source, "");
@@ -92,86 +101,111 @@ public sealed class PowerTelemetryService : IDisposable
         }
     }
 
-    private sealed class ScopedPowerSampler(CancellationTokenSource cts) : IDisposable
+    private sealed class ScopedPowerSampler(CancellationTokenSource cts, Task worker) : IDisposable
     {
         private int _disposed;
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            try { cts.Cancel(); } catch { }
-            try { cts.Dispose(); } catch { }
+            cts.Cancel();
+            worker.GetAwaiter().GetResult();
+            cts.Dispose();
         }
     }
 
-    public IDisposable StartScopedCellPowerSampling(
-        GpuTargetInfo target,
-        List<double> samples,
-        Action<string>? onSourceDetected = null,
-        List<double>? packageSamples = null)
+    public IDisposable StartScopedCellPowerSampling(BenchCellResult round, bool readWatts)
     {
-        return new ScopedPowerSampler(StartCellPowerSampling(target, samples, onSourceDetected, packageSamples));
-    }
-
-    public CancellationTokenSource StartCellPowerSampling(
-        GpuTargetInfo target,
-        List<double> samples,
-        Action<string>? onSourceDetected = null,
-        List<double>? packageSamples = null)
-    {
-        string detectedSource = "";
+        round.PowerSamples.Clear();
+        round.PackagePowerSamples.Clear();
+        round.EngineUsage = null;
+        if (round.Measurement.PowerUnavailable) readWatts = false;
         var cts = new CancellationTokenSource();
-
-        _ = Task.Run(async () =>
+        var token = cts.Token;
+        var worker = Task.Run(async () =>
         {
             try
             {
-                ResetReader();
-                var first = ReadOnce(target);
-                if (first.Available)
+                var monitor = new MultiGpuEngineMonitor();
+                int usageCount = 0;
+                double usageSum = 0;
+                var luid = round.Target.LuidString;
+                if (readWatts) ResetReader();
+                string reason = "";
+                while (!token.IsCancellationRequested)
                 {
-                    lock (samples) { samples.Add(first.Watts); }
-                    if (string.IsNullOrEmpty(detectedSource) && !string.IsNullOrEmpty(first.Source))
+                    var live = LiveReading.Pending(round.Target.Key);
+                    live.AdapterLuid = luid;
+                    if (!round.Target.IsSoftware && luid.Length > 0 &&
+                        monitor.PollAll([luid]).TryGetValue(luid, out var snap))
                     {
-                        detectedSource = first.Source;
-                        onSourceDetected?.Invoke(detectedSource);
-                    }
-                }
-                if (packageSamples != null && !target.IsSoftware)
-                {
-                    var firstPkg = ReadCpuPackagePower();
-                    if (firstPkg.Available)
-                    {
-                        lock (packageSamples) { packageSamples.Add(firstPkg.Watts); }
-                    }
-                }
-                while (!cts.Token.IsCancellationRequested)
-                {
-                    await Task.Delay(200, cts.Token);
-                    var r = ReadOnce(target);
-                    if (r.Available)
-                    {
-                        lock (samples) { samples.Add(r.Watts); }
-                        if (string.IsNullOrEmpty(detectedSource) && !string.IsNullOrEmpty(r.Source))
+                        live.DecodeAvailable = snap.DecodeAvailable;
+                        live.DecodePercent = snap.DecodePercent;
+                        live.EncodeAvailable = snap.EncodeAvailable;
+                        live.EncodePercent = snap.EncodePercent;
+                        bool decode = round.Direction == CodecDirection.Decode;
+                        var loads = decode ? snap.DecodeLoads : snap.EncodeLoads;
+                        if (loads.Length < Math.Max(1, round.HwEngineCount))
                         {
-                            detectedSource = r.Source;
-                            onSourceDetected?.Invoke(detectedSource);
+                            usageSum = 0;
+                            usageCount = 0;
+                            round.EngineUsage = null;
+                        }
+                        else if (++usageCount > 1)
+                        {
+                            usageSum += loads.Min();
+                            if (usageCount >= 4) round.EngineUsage = Math.Round(usageSum / (usageCount - 1), 1);
                         }
                     }
-                    if (packageSamples != null && !target.IsSoftware)
+                    if (!readWatts)
+                    {
+                        live.PowerReason = round.PowerIssue;
+                        _benchmarkReading = live;
+                        await Task.Delay(200, token).ConfigureAwait(false);
+                        continue;
+                    }
+                    var r = ReadOnce(round.Target);
+                    token.ThrowIfCancellationRequested();
+                    round.Measurement.RecordPower(r.Available ? r.Watts : double.NaN);
+                    if (round.Measurement.PowerUnavailable)
+                    {
+                        round.PowerIssue = reason.Length > 0 ? reason : "连续 15 次无有效读数";
+                        readWatts = false;
+                        continue;
+                    }
+                    if (r.Available && double.IsFinite(r.Watts) && r.Watts > 0)
+                    {
+                        if (round.PowerSamples.Count == 0) round.PowerSource = r.Source;
+                        if (round.PowerSource != r.Source)
+                        {
+                            round.PowerIssue = "采样期间功耗来源发生变化";
+                            round.Measurement.DisablePower();
+                            return;
+                        }
+                        live.PowerAvailable = true;
+                        live.PowerSource = r.Source;
+                        live.Watts = r.Watts;
+                        round.PowerSamples.Add(r.Watts);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(r.Reason)) reason = r.Reason;
+                    if (!live.PowerAvailable && reason.Length > 0) live.PowerReason = reason;
+                    _benchmarkReading = live;
+                    if (round.PowerSamples.Count == 0) round.PowerIssue = reason;
+                    else round.PowerIssue = "";
+
+                    if (!round.Target.IsSoftware)
                     {
                         var pkg = ReadCpuPackagePower();
-                        if (pkg.Available)
-                        {
-                            lock (packageSamples) { packageSamples.Add(pkg.Watts); }
-                        }
+                        token.ThrowIfCancellationRequested();
+                        if (pkg.Available) round.PackagePowerSamples.Add(pkg.Watts);
                     }
+                    await Task.Delay(200, token).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) { }
-            catch { }
-        }, cts.Token);
-
-        return cts;
+            catch (Exception ex) { round.PowerIssue = ex.Message; round.Measurement.DisablePower(); }
+            finally { _benchmarkReading = LiveReading.Pending(round.Target.Key); }
+        });
+        return new ScopedPowerSampler(cts, worker);
     }
 
     public void SetLiveTarget(GpuTargetInfo? target, bool powerEnabled)
@@ -184,9 +218,13 @@ public sealed class PowerTelemetryService : IDisposable
         _liveMonitor.SetTarget(target.VendorKey, target.PnpDeviceId, target.PciBus, target.PciSlot, target.PciFunction, target.Key, powerEnabled);
     }
 
-    public void SetLivePaused(bool paused) => _liveMonitor.SetPaused(paused);
+    public void SetLivePaused(bool paused)
+    {
+        _liveMonitor.SetPaused(paused);
+        _benchmarkReading = paused ? LiveReading.Pending("") : null;
+    }
 
-    public LiveReading GetLiveSnapshot() => _liveMonitor.Snapshot();
+    public LiveReading GetLiveSnapshot() => _benchmarkReading ?? _liveMonitor.Snapshot();
 
     public static void SetSystemBusy(bool busy) => Reader.SetSystemBusy(busy);
 

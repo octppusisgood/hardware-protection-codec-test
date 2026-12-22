@@ -1376,6 +1376,7 @@ namespace GpuCodecCompare.Power
     {
         internal bool DecodeAvailable, EncodeAvailable, SharedAvailable, Render3DAvailable;
         internal double Decode, Encode, Shared, Render3D;
+            internal double[] DecodeLoads = [], EncodeLoads = [];
         internal string DecodeReason = "驱动未提供独立解码引擎计数器", EncodeReason = "驱动未提供独立编码引擎计数器";
         internal string ActiveDecodeProcess = "", ActiveEncodeProcess = "", Active3DProcess = "";
         internal int ActiveDecodePid, ActiveEncodePid, Active3DPid;
@@ -1437,6 +1438,8 @@ namespace GpuCodecCompare.Power
                     }
                 }
             }
+            totals.DecodeLoads = decode.Values.Select(v => Math.Min(100, v)).ToArray();
+            totals.EncodeLoads = encode.Values.Select(v => Math.Min(100, v)).ToArray();
             // Sum processes on one physical engine, then report the busiest engine of each class.
             foreach (double value in decode.Values) { totals.DecodeAvailable = true; totals.Decode = Math.Max(totals.Decode, Math.Min(100, value)); }
             foreach (double value in encode.Values) { totals.EncodeAvailable = true; totals.Encode = Math.Max(totals.Encode, Math.Min(100, value)); }
@@ -1524,6 +1527,7 @@ namespace GpuCodecCompare.Power
 
     public sealed class MultiGpuEngineSnapshot
     {
+        internal double[] DecodeLoads = [], EncodeLoads = [];
         public string AdapterLuid { get; internal set; } = "";
         public bool DecodeAvailable { get; internal set; }
         public double DecodePercent { get; internal set; }
@@ -1559,6 +1563,7 @@ namespace GpuCodecCompare.Power
                     {
                         AdapterLuid = kv.Key,
                         DecodeAvailable = kv.Value.DecodeAvailable,
+                        DecodeLoads = kv.Value.DecodeLoads, EncodeLoads = kv.Value.EncodeLoads,
                         DecodePercent = kv.Value.Decode,
                         EncodeAvailable = kv.Value.EncodeAvailable,
                         EncodePercent = kv.Value.Encode,

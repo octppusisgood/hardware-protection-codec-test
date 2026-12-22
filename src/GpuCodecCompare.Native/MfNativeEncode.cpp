@@ -581,6 +581,7 @@ static int32_t RunSingleStreamMfEncodeCore(
                     double warm = std::chrono::duration<double>(now - tStart).count();
                     if (warm >= warmupSec && outputTotal >= 8) {
                         measuring = true;
+                        NotifyMeasurement(1);
                         tMeasureStart = now;
                         measuredFrames = 0;
                         measuredBytes = 0;
@@ -596,6 +597,18 @@ static int32_t RunSingleStreamMfEncodeCore(
         return S_OK;
     };
 
+    auto checkMeasurement = [&]() {
+        const int decision = MeasurementDecision(std::chrono::duration<double>(tMeasureEnd - tMeasureStart).count(), measuredFrames, targetSec);
+        if (decision == 2) {
+            NotifyMeasurement(0);
+            tMeasureStart = tMeasureEnd;
+            measuredFrames = 0;
+            measuredBytes = 0;
+            NotifyMeasurement(1);
+        }
+        return decision == 1;
+    };
+
     if (isAsync) {
         ComPtr<IMFMediaEventGenerator> evGen;
         hr = mft.As(&evGen);
@@ -606,9 +619,9 @@ static int32_t RunSingleStreamMfEncodeCore(
 
         while (!g_stopRequested.load()) {
             auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration<double>(now - tStart).count() > hardMaxSec) break;
+            if (std::chrono::duration<double>(now - (measuring ? tMeasureEnd : tStart)).count() > hardMaxSec) break;
             if (req->quickCheckOnly && outputTotal >= std::max(8, req->probeFrames)) break;
-            if (measuring && std::chrono::duration<double>(now - tMeasureStart).count() >= targetSec) break;
+            if (measuring && checkMeasurement()) break;
 
             ComPtr<IMFMediaEvent> ev;
             hr = evGen->GetEvent(0, &ev);
@@ -650,9 +663,9 @@ static int32_t RunSingleStreamMfEncodeCore(
     } else {
         while (!g_stopRequested.load()) {
             auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration<double>(now - tStart).count() > hardMaxSec) break;
+            if (std::chrono::duration<double>(now - (measuring ? tMeasureEnd : tStart)).count() > hardMaxSec) break;
             if (req->quickCheckOnly && outputTotal >= std::max(8, req->probeFrames)) break;
-            if (measuring && std::chrono::duration<double>(now - tMeasureStart).count() >= targetSec) break;
+            if (measuring && checkMeasurement()) break;
 
             ComPtr<IMFSample> inSample;
             hr = BuildInputSample(useZeroCopy, (int32_t)(submitted % ringCount), submitted, req->fps, vramRing, ramRing, inSample);
@@ -675,6 +688,7 @@ static int32_t RunSingleStreamMfEncodeCore(
         }
     }
 
+    if (measuring) NotifyMeasurement(0);
     mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
 
@@ -768,7 +782,8 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
     res->probeFramesWritten = probeRes.probeFramesWritten;
 
     // Step 2: Open concurrent independent hardware MFT sessions to saturate dual/triple hardware encoders (VDBox x2 / NVENC x2-x3)
-    const int32_t wantedStreams = std::clamp(req->streamCount > 0 ? req->streamCount : 2, 1, 6);
+    constexpr int32_t maxStreams = 16;
+    const int32_t wantedStreams = std::clamp(req->streamCount > 0 ? req->streamCount : 2, 1, maxStreams);
     std::vector<std::unique_ptr<EncodeWorkerSession>> sessions;
     sessions.reserve((size_t)wantedStreams);
 
@@ -795,11 +810,11 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
     std::atomic<bool> startGate{ false };
     std::atomic<bool> measuring{ false };
     std::atomic<bool> stopWorkers{ false };
-    std::atomic<int64_t> workerTotalFrames[6]{};
-    std::atomic<int64_t> workerMeasuredFrames[6]{};
-    std::atomic<uint64_t> workerTotalBytes[6]{};
-    std::atomic<uint64_t> workerMeasuredBytes[6]{};
-    std::atomic<bool> workerAlive[6]{};
+    std::atomic<int64_t> workerTotalFrames[maxStreams]{};
+    std::atomic<int64_t> workerMeasuredFrames[maxStreams]{};
+    std::atomic<uint64_t> workerTotalBytes[maxStreams]{};
+    std::atomic<uint64_t> workerMeasuredBytes[maxStreams]{};
+    std::atomic<bool> workerAlive[maxStreams]{};
     for (int32_t i = 0; i < activeStreams; ++i) workerAlive[i].store(true);
 
     std::vector<std::thread> threads;
@@ -816,7 +831,7 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
             }
 
             auto paceIfAhead = [&]() {
-                if (activeStreams <= 1) return;
+                if (req->zeroCopy || activeStreams <= 1) return;
                 int64_t myProg = workerTotalFrames[idx].load(std::memory_order_relaxed);
                 for (int w = 0; w < 16 && !stopWorkers.load(std::memory_order_relaxed); ++w) {
                     int64_t minProg = myProg;
@@ -944,12 +959,14 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
     auto tMeasureEnd = tStart;
     startGate.store(true, std::memory_order_release);
     bool didMeasure = false;
+    int64_t lastProgressFrames = 0;
+    double lastProgressTime = 0;
 
     while (!g_stopRequested.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
         auto now = std::chrono::steady_clock::now();
         double totalElapsed = std::chrono::duration<double>(now - tStart).count();
-        if (totalElapsed > hardMaxSec) break;
+        if (totalElapsed - lastProgressTime > hardMaxSec) break;
 
         bool anyAlive = false;
         int64_t sumTotal = 0;
@@ -958,6 +975,10 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
             sumTotal += workerTotalFrames[i].load(std::memory_order_relaxed);
         }
         if (!anyAlive) break;
+        if (sumTotal > lastProgressFrames) {
+            lastProgressTime = totalElapsed;
+            lastProgressFrames = sumTotal;
+        }
 
         if (!didMeasure) {
             if (totalElapsed >= warmupSec && sumTotal >= (int64_t)activeStreams * 4) {
@@ -968,10 +989,18 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
                 }
                 measuring.store(true, std::memory_order_release);
                 didMeasure = true;
+                NotifyMeasurement(1);
             }
         } else {
             double mElapsed = std::chrono::duration<double>(now - tMeasureStart).count();
-            if (mElapsed >= targetSec) {
+            int64_t progress = 0;
+            for (int32_t i = 0; i < activeStreams; ++i) progress += workerMeasuredFrames[i].load();
+            const int decision = MeasurementDecision(mElapsed, progress, targetSec);
+            if (decision == 2) {
+                measuring.store(false, std::memory_order_release);
+                NotifyMeasurement(0);
+                didMeasure = false;
+            } else if (decision == 1) {
                 tMeasureEnd = now;
                 break;
             }
@@ -982,23 +1011,28 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
         tMeasureEnd = std::chrono::steady_clock::now();
     }
 
+    measuring.store(false, std::memory_order_release);
     stopWorkers.store(true, std::memory_order_release);
+    if (didMeasure) NotifyMeasurement(0);
     for (auto& th : threads) {
         if (th.joinable()) th.join();
     }
 
     int64_t sumTotalFrames = 0;
     int64_t sumMeasuredFrames = 0;
+    int64_t slowestFrames = workerMeasuredFrames[0].load();
     uint64_t sumTotalBytes = 0;
     uint64_t sumMeasuredBytes = 0;
     std::string mftName = sessions[0]->mftName;
     for (int32_t i = 0; i < activeStreams; ++i) {
         sumTotalFrames += workerTotalFrames[i].load();
         sumMeasuredFrames += workerMeasuredFrames[i].load();
+        slowestFrames = std::min(slowestFrames, workerMeasuredFrames[i].load());
         sumTotalBytes += workerTotalBytes[i].load();
         sumMeasuredBytes += workerMeasuredBytes[i].load();
     }
 
+    if (didMeasure) NotifyMeasurement(2, slowestFrames);
     sessions.clear();
 
     if (sumTotalFrames <= 0) {

@@ -54,7 +54,7 @@ public sealed class BenchmarkRunner
                             Id = $"{dir}|{codecKey}|{resName}|{comboKey}",
                             Target = target,
                             EngineMode = options.EngineMode,
-                            PipelineMode = options.PipelineMode,
+                            PipelineMode = options.PipelineMode, StressTest = options.StressTest,
                             Direction = dir,
                             CodecKey = codecKey,
                             CodecTitle = desc.DisplayName,
@@ -84,6 +84,196 @@ public sealed class BenchmarkRunner
         return _nativeEngine.ProbeCapabilitiesAsync(target, options.Codecs, options.Resolutions, options.Combos, ct);
     }
 
+    // Respect the native worker arrays, driver session limits and high-resolution surface costs.
+    private static int StreamLimit(BenchCellResult cell)
+    {
+        bool decode = cell.Direction == CodecDirection.Decode;
+        bool smallCard = !cell.Target.IsLikelyIntegrated && cell.Target.VideoMemoryBytes is > 0 and <= 4_600_000_000L;
+        if (cell.Height >= 4320) return smallCard ? (decode ? 2 : 1) : (decode ? 4 : 2);
+        if (cell.Height >= 2160)
+        {
+            if (smallCard) return decode ? 4 : 2;
+            bool ampleMemory = cell.Target.IsLikelyIntegrated
+                ? GC.GetGCMemoryInfo().TotalAvailableMemoryBytes >= 28L * 1024 * 1024 * 1024
+                : cell.Target.VideoMemoryBytes >= 8L * 1024 * 1024 * 1024;
+            if (ampleMemory && cell.ComboKey.StartsWith("420")) return decode ? 16 : 8;
+            return decode ? 8 : 4;
+        }
+        bool lowMemory = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes < 14L * 1024 * 1024 * 1024;
+        if (smallCard || lowMemory || cell.ComboKey.StartsWith("444")) return decode ? 16 : 8;
+        return decode ? 32 : 16;
+    }
+
+    private async Task MeasureAsync(ICodecBenchEngine engine, BenchCellResult cell,
+        BenchOptions options, string? sourceFile, Action<string>? log, CancellationToken ct)
+    {
+        bool sweep = options.PipelineMode == BenchPipelineMode.RealPlayback && !cell.Target.IsSoftware;
+        int limit = sweep ? StreamLimit(cell) : 1;
+        bool precise = options.SpeedTier == BenchSpeedTier.Precision;
+        int target = options.TargetStreamFps;
+        int currentStreams = 1;
+
+        bool CapacityStep(LoadPoint step)
+        {
+            bool pass = cell.AddCapacityStep(step);
+            log?.Invoke($"  ① {step.Streams} 路 · 最慢 {step.SlowestFps:F2} FPS · {(pass ? "达标" : "未达标，停止加路")}");
+            if (pass && step.Streams < limit)
+            {
+                currentStreams = step.Streams + 1;
+                cell.ProgressText = $"① 路数 · {currentStreams} 路\n预热中";
+            }
+            return pass;
+        }
+
+        async Task<BenchCellResult> Run(int n, bool capacity, bool probe = false)
+        {
+            ct.ThrowIfCancellationRequested();
+            var round = cell.NewRound(n);
+            bool watts = !probe && !capacity && options.EnablePowerSampling;
+            bool incremental = capacity && options.EngineMode == BenchEngineMode.Ffmpeg;
+            currentStreams = incremental ? 1 : n;
+            string phase = cell.StressTest ? (probe ? "探测压力" : "持续压测") : capacity ? "① 路数" : sweep ? $"① {cell.StreamLabel} · ② 负载" : "单流";
+            cell.ProgressText = $"{phase} · {currentStreams} 路\n预热中";
+            round.Measurement = new(precise, watts)
+            {
+                MinimumSeconds = cell.StressTest && !probe ? 30 : 0,
+                CapacityTarget = capacity ? target : null,
+                OnCapacityStep = incremental ? CapacityStep : null,
+                Progress = text => cell.ProgressText = $"{phase} · {currentStreams} 路\n{text}"
+            };
+            if (!watts) round.PowerIssue = "未开启";
+            try
+            {
+                await engine.RunCellAsync(round, options.ForStreams(n, capacity), sourceFile, msg => log?.Invoke(msg), ct,
+                    capacity ? null : () => _powerService.StartScopedCellPowerSampling(round, watts));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                round.Supported = false;
+                round.State = CellRunState.Error;
+                round.Note = ex.Message;
+            }
+            ct.ThrowIfCancellationRequested();
+            if (round.Supported && (!round.Measurement.Complete || round.Fps is not > 0 ||
+                (sweep && !incremental && (round.ConcurrentStreams != n || round.SlowestFps == null))))
+            {
+                round.State = CellRunState.Error;
+                round.Supported = false;
+                round.Note = "并发会话不足或输出中断";
+            }
+            return round;
+        }
+
+        if (cell.StressTest)
+        {
+            // Probe without waiting for power, then measure a fresh sustained run.
+            int chosen = 1;
+            for (int n = Math.Min(2, limit); n < limit; n = Math.Min(limit, n * 2))
+            {
+                var test = await Run(n, false, true);
+                log?.Invoke($"  压力探测 · {n} 路 · {(test.Supported ? test.LoadDescription : test.Note)}");
+                if (!test.Supported) break;
+                chosen = n;
+                if (test.LoadVerified) break;
+                if (n * 2 >= limit) chosen = limit;
+            }
+            if (limit <= 2) chosen = limit;
+            while (true)
+            {
+                var stress = await Run(chosen, false);
+                if (!stress.Supported && chosen > 1)
+                {
+                    log?.Invoke($"  {chosen} 路压力测试失败，降低并发 · {stress.Note}");
+                    chosen /= 2;
+                    continue;
+                }
+                cell.TakeRound(stress);
+                if (!stress.Supported) return;
+                RecordLoad(stress);
+                cell.Note += $" · 极限压力 {chosen} 路 · {stress.LoadDescription}" +
+                    (stress.LoadVerified ? "" : " · 未确认满载");
+                return;
+            }
+        }
+
+        if (!sweep)
+        {
+            cell.TakeRound(await Run(1, false));
+            return;
+        }
+
+        void RecordLoad(BenchCellResult result)
+        {
+            cell.LoadPoints.Add(new(result.ConcurrentStreams, result.Fps!.Value, result.SlowestFps ?? result.Fps.Value)
+            {
+                Seconds = result.ElapsedSeconds, PowerSampleCount = result.PowerSamples.Count,
+                MeanWatts = result.PowerIssue.Length == 0 && result.PowerSamples.Count >= 3
+                    ? BenchCellResult.ComputeTrimmedAverage(result.PowerSamples) : null
+            });
+        }
+
+        // 1. Only a contiguous sequence of passing worker counts establishes capacity.
+        // FFmpeg can keep active decoders/encoders alive as a new one joins.
+        log?.Invoke($"  ① 最大路数 · 每路至少 {target} FPS");
+        string capacityIssue = "";
+        bool reuse = options.EngineMode == BenchEngineMode.Ffmpeg;
+        for (int n = 1; n <= limit; n++)
+        {
+            var trial = await Run(reuse ? limit : n, true);
+            if (!trial.Supported)
+            {
+                if (cell.CapacityPoints.Count == 0)
+                {
+                    cell.TakeRound(trial);
+                    return;
+                }
+                capacityIssue = $" · 路数测试中断：{trial.Note}";
+                break;
+            }
+            if (reuse || !CapacityStep(new(n, trial.Fps!.Value, trial.SlowestFps!.Value)
+                { Seconds = trial.ElapsedSeconds })) break;
+        }
+
+        // 2. Start a fresh, uncapped throughput measurement. The best trial only
+        // selects the starting workload. Its FPS and power never enter the score.
+        cell.RecalculateSmoothStreams(target);
+        int maxLoad = capacityIssue.Length == 0 ? limit : cell.CapacityPoints.Count;
+        int start = cell.CapacityPoints.MaxBy(p => p.Fps)!.Streams;
+        BenchCellResult? best = null;
+        log?.Invoke("  ② 满载性能 · 不按目标帧率限速");
+        for (int n = start; ; n = Math.Min(maxLoad, n * 2))
+        {
+            var round = await Run(n, false);
+            if (!round.Supported || round.SlowestFps is not > 0)
+            {
+                if (best != null) break;
+                if (n > 1)
+                {
+                    // A session can fail to reopen after a capacity test.
+                    maxLoad = n - 1;
+                    n = 1;
+                    round = await Run(1, false);
+                }
+                if (!round.Supported || round.SlowestFps is not > 0)
+                {
+                    cell.TakeRound(round);
+                    cell.State = CellRunState.Error;
+                    cell.Supported = false;
+                    cell.Note = $"负载测试失败：{round.Note}";
+                    return;
+                }
+            }
+            RecordLoad(round);
+            log?.Invoke($"  ② {n} 路 · 总计 {round.Fps:F1} FPS · {round.LoadDescription} · 功耗采样 {round.PowerSamples.Count} 次");
+            bool plateau = best != null && round.Fps <= best.Fps * (precise ? 1.02 : 1.04);
+            if (best == null || round.Fps > best.Fps) best = round;
+            if (n == maxLoad || plateau) break;
+        }
+        cell.TakeRound(best!);
+        cell.Note += $" · 负载测试 {cell.ConcurrentStreams} 路，{cell.LoadDescription}" +
+            (cell.LoadVerified ? "" : " · 未确认满载") + capacityIssue;
+    }
+
     public async Task RunSingleCellAsync(
         GpuTargetInfo target,
         BenchOptions options,
@@ -99,13 +289,22 @@ public sealed class BenchmarkRunner
 
         try
         {
+            cell.LoadPoints.Clear();
+            cell.CapacityPoints.Clear();
+            cell.ProgressText = "";
+            cell.EngineUsage = cell.SlowestFps = cell.PowerIdleW = null;
+            cell.PowerIssue = cell.PowerSource = "";
             cell.State = CellRunState.Running;
             cell.PipelineMode = options.PipelineMode;
+            cell.StressTest = options.StressTest;
             cell.HwEngineCount = target.GetEngineCount(cell.Direction);
             cell.ConcurrentStreams = options.ResolveConcurrentStreams(target, cell.Direction, cell.Width, cell.Height);
             cell.TargetStreamFps = options.TargetStreamFps;
             cell.Supported = false;
             cell.Fps = null;
+            cell.Frames = 0;
+            cell.ElapsedSeconds = 0;
+            cell.MegapixelsPerSec = cell.WeightedBandwidthMBps = null;
             cell.SmoothStreamCount = null;
             cell.BitrateMbps = null;
             cell.PsnrDb = null;
@@ -139,23 +338,13 @@ public sealed class BenchmarkRunner
                     cell.CodecKey, cell.Width, cell.Height, options.SourceFps, cell.ComboKey, 0, onLog, ct);
             }
 
-            string detectedPowerSource = "";
-            Func<IDisposable?>? beginSteadyPowerScope = options.EnablePowerSampling
-                ? () => _powerService.StartScopedCellPowerSampling(target, cell.PowerSamples, src =>
-                {
-                    if (string.IsNullOrEmpty(detectedPowerSource)) detectedPowerSource = src;
-                }, cell.PackagePowerSamples)
-                : null;
-
-            await engine.RunCellAsync(cell, options, sourceFile, msg => onLog?.Invoke(msg), ct, beginSteadyPowerScope);
-
+            await MeasureAsync(engine, cell, options, sourceFile, onLog, ct);
             var combo = CodecCatalog.Combos[cell.ComboKey];
-            cell.PowerSource = detectedPowerSource;
             cell.FinalizeDerivedMetrics(combo, cell.PowerIdleW, options.TargetStreamFps);
             onCellUpdated?.Invoke(cell);
 
             string fpsStr = cell.Supported
-                ? (cell.Fps.HasValue ? $"{cell.Fps:F1} FPS{(cell.SmoothStreamCount.HasValue ? $" ({cell.SmoothStreamCount}路@{cell.TargetStreamFps}帧)" : "")}" : "支持")
+                ? (cell.Fps.HasValue ? $"{cell.Fps:F1} FPS{(cell.SmoothStreamCount.HasValue ? $" ({cell.StreamLabel}@{cell.TargetStreamFps}帧)" : "")}" : "支持")
                 : "不支持";
             onLog?.Invoke($"  -> [单格完成] {fpsStr} | {cell.Note}");
         }
@@ -215,7 +404,8 @@ public sealed class BenchmarkRunner
 
             // 2. Measure Idle Power Baseline
             onProgress?.Invoke(0, cells.Count, "正在测量显卡待机功耗基线...");
-            var (idleWatts, powerSource, powerReason) = await _powerService.MeasureIdleBaselineAsync(target, options.EnablePowerSampling, ct);
+            var (idleWatts, powerSource, powerReason) = await _powerService.MeasureIdleBaselineAsync(target, options.EnablePowerSampling, ct, options.SpeedTier == BenchSpeedTier.Precision);
+            _powerService.SetLivePaused(true);
             if (idleWatts.HasValue)
                 onLog?.Invoke($"待机功耗基线: {idleWatts:F1}W ({powerSource})");
             else if (!string.IsNullOrEmpty(powerReason))
@@ -229,7 +419,10 @@ public sealed class BenchmarkRunner
             {
                 ct.ThrowIfCancellationRequested();
                 var cell = cells[i];
+                cell.LoadPoints.Clear();
+                cell.CapacityPoints.Clear();
                 cell.PipelineMode = options.PipelineMode;
+            cell.StressTest = options.StressTest;
                 cell.HwEngineCount = target.GetEngineCount(cell.Direction);
                 cell.ConcurrentStreams = options.ResolveConcurrentStreams(target, cell.Direction, cell.Width, cell.Height);
                 cell.TargetStreamFps = options.TargetStreamFps;
@@ -288,16 +481,9 @@ public sealed class BenchmarkRunner
                     }
                 }
 
-                Func<IDisposable?>? beginSteadyPowerScope = options.EnablePowerSampling
-                    ? () => _powerService.StartScopedCellPowerSampling(target, cell.PowerSamples, src =>
-                    {
-                        if (string.IsNullOrEmpty(detectedPowerSource)) detectedPowerSource = src;
-                    }, cell.PackagePowerSamples)
-                    : null;
-
                 try
                 {
-                    await engine.RunCellAsync(cell, options, sourceFile, msg => onLog?.Invoke(msg), ct, beginSteadyPowerScope);
+                    await MeasureAsync(engine, cell, options, sourceFile, onLog, ct);
                 }
                 catch (OperationCanceledException)
                 {
@@ -313,12 +499,12 @@ public sealed class BenchmarkRunner
                 }
 
                 var combo = CodecCatalog.Combos[cell.ComboKey];
-                cell.PowerSource = detectedPowerSource;
-                cell.FinalizeDerivedMetrics(combo, idleWatts, options.TargetStreamFps);
+                if (cell.PowerSource.Length > 0) detectedPowerSource = cell.PowerSource;
+                cell.FinalizeDerivedMetrics(combo, cell.PowerSource == powerSource ? idleWatts : null, options.TargetStreamFps);
                 onCellUpdated?.Invoke(cell);
 
                 string fpsStr = cell.Supported
-                    ? (cell.Fps.HasValue ? $"{cell.Fps:F1} FPS{(cell.SmoothStreamCount.HasValue ? $" ({cell.SmoothStreamCount}路@{cell.TargetStreamFps}帧)" : "")}" : "支持")
+                    ? (cell.Fps.HasValue ? $"{cell.Fps:F1} FPS{(cell.SmoothStreamCount.HasValue ? $" ({cell.StreamLabel}@{cell.TargetStreamFps}帧)" : "")}" : "支持")
                     : "不支持";
                 onLog?.Invoke($"  -> {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}: {fpsStr} | {cell.Note}");
             }
