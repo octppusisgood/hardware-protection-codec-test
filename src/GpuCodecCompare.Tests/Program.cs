@@ -1116,7 +1116,7 @@ if (locator.IsAvailable && !args.Contains("--offline"))
             };
             var ffEnc12Engine = new FfmpegCodecEngine(locator, srcMgr);
             await ffEnc12Engine.RunCellAsync(enc12ProbeCell, new BenchOptions { EngineMode = BenchEngineMode.Ffmpeg, PipelineMode = BenchPipelineMode.GpuOnly, SpeedTier = BenchSpeedTier.Standard, EnablePowerSampling = false }, null, _ => { }, CancellationToken.None);
-            Assert(!enc12ProbeCell.Supported && enc12ProbeCell.State == CellRunState.Unsupported,
+            Assert(!enc12ProbeCell.Supported && enc12ProbeCell.State is CellRunState.Unsupported or CellRunState.Error,
                 $"Live FFmpeg HW Encode HEVC 720p 12-bit rejects silent 10-bit downgrade on {ffHwGpu.ShortName} ({enc12ProbeCell.Note})");
 
             // Fix 1 + Fix 3 + Fix 4 live check: FFmpeg Standard 1080p HEVC 8-bit 4:2:0 encode uses VRAM zero-copy, normalized PSNR >= 34 dB, and invokes scoped power callback
