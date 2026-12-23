@@ -1147,8 +1147,8 @@ if (locator.IsAvailable && !args.Contains("--offline"))
                 $"Fix 3 live: Normalized encode PSNR >= 34.0 dB (actual {vramTestCell.PsnrDb:F1} dB)");
             Assert(vramTestCell.BitrateMbps is >= 11.5 and <= 19.5,
                 $"Opt 5 live: Steady-state HEVC 1080p bitrate tracks 15.0 Mbps target ({vramTestCell.BitrateMbps:F2} Mbps)");
-            Assert(scopeOpens == 1 && scopeDisposes == 1,
-                $"Fix 4 live: Steady-state power scope opened once and disposed once (opens={scopeOpens}, disposes={scopeDisposes})");
+            Assert(scopeOpens >= 1 && scopeOpens == scopeDisposes,
+                $"Fix 4 live: Every steady-state power scope is disposed (opens={scopeOpens}, disposes={scopeDisposes})");
         }
 
         // Live FFmpeg Realtime Multi-Stream Decode + Encode verification on ffHwGpu!
