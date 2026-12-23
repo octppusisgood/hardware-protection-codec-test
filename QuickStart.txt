@@ -1,0 +1,46 @@
+﻿GpuCodecCompare 2.8.2 • 简体中文 / 繁體中文 / English / 日本語
+
+简体中文
+打开 GpuCodecCompare.exe，在右上角选择语言。切换立即生效，程序会记住上次选择。
+导出前选好语言，已有的报告不会被改写。浏览器扩展按浏览器语言显示。
+本地化版以 2.8.2 为基础。通过“更新”安装官方版本可能覆盖语言功能。
+原版的使用说明和历史版本说明保留在同一目录中。
+
+繁體中文
+執行 GpuCodecCompare.exe，在右上角選取語言。切換會立即生效，下次啟動時會沿用上次的選擇。
+硬體預檢完成後，選擇顯示卡和引擎。若缺少 FFmpeg，可從下拉選單選取版本並下載。
+Windows 原生引擎使用 D3D11 和 Media Foundation，部分格式需要另外安裝影片擴充功能。
+原生解碼測試的素材產生與 PSNR 畫質驗證也會用到 FFmpeg。
+勾選格式、方向、解析度、色度及位元深度，選擇測試方式，再按「開始」。
+• 基準測試會確認格式支援並測量單路穩態 FPS。† 代表尚未確認穩定，不計入穩態平均。
+• 多路測試會找出所有串流都能達到目標幀率的最大路數。≥ 代表已確認的下限。
+• 滿載測試會測量編碼、解碼或兩者同時執行時的處理量與功耗。* 代表尚未確認滿載。
+按一下矩陣中的儲存格即可單獨重測。按「匯出」選擇資料夾，儲存目前語言的 CSV 和 HTML 報告。
+按「OSD」開啟浮動監控視窗。瀏覽器擴充功能使用瀏覽器的語言，安裝步驟見 browser-extension\Setup.txt。
+安裝官方更新可能覆蓋本版的多語言功能。
+
+English
+Run GpuCodecCompare.exe and select a language in the upper right. The change takes effect immediately and is saved for the next launch.
+After the hardware check, choose a GPU and engine. If FFmpeg is missing, select a version from its menu to download it.
+The native Windows engine uses D3D11 and Media Foundation. Some formats require Windows video extensions.
+FFmpeg also prepares clips for native decode tests and checks image quality using PSNR.
+Choose formats, directions, resolutions, chroma sampling and bit depths. Select a mode and click Start.
+• Benchmark checks support and measures steady single-stream FPS. † marks results excluded from the steady-state mean because stability was unconfirmed.
+• Multi-stream finds how many simultaneous streams can all sustain the target FPS. ≥ marks a verified minimum.
+• Full load measures throughput and power for encoding, decoding or both together. * marks unconfirmed full load.
+Click a matrix cell to retest it. Click Export to save CSV and HTML reports in the current language.
+Click OSD to open the overlay. The extension follows the browser language. See browser-extension\Setup.txt for installation.
+Installing an upstream release may replace this multilingual build.
+
+日本語
+GpuCodecCompare.exe を開き、右上で表示言語を選択します。すぐに反映され、次回の起動時にも同じ言語が使われます。
+ハードウェアの確認後、GPU とエンジンを選びます。FFmpeg がない場合はメニューでバージョンを選択してダウンロードします。
+ネイティブエンジンは D3D11 と Media Foundation を使用します。形式によっては Windows のビデオ拡張機能が必要です。
+ネイティブデコードの素材生成と PSNR による画質検証にも FFmpeg を使用します。
+形式、処理方向、解像度、色差、ビット深度を指定し、モードを選んで「開始」をクリックします。
+• ベンチマークでは形式への対応と単一ストリームの安定時 FPS を確認します。† は安定性が未確認のため平均から除いた値です。
+• マルチストリームでは全ストリームが目標 FPS を維持できる最大本数を調べます。≥ は確認済みの下限です。
+• 最大負荷ではエンコード、デコード、同時実行時の処理量と電力を測定します。* は最大負荷が未確認の項目です。
+一覧のセルをクリックすると個別に再テストできます。「出力」をクリックすると現在の言語で CSV と HTML を保存できます。
+「OSD」でオーバーレイを開きます。拡張機能はブラウザーの言語で表示されます。手順は browser-extension\Setup.txt にあります。
+公式の更新を適用すると、この多言語版が置き換わる場合があります。

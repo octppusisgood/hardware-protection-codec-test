@@ -24,8 +24,8 @@ public static class HtmlReportWriter
 
         var sb = new StringBuilder(32_768);
         sb.AppendLine("<!DOCTYPE html>");
-        sb.AppendLine("<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
-        sb.AppendLine($"<title>{E(report.Target.ShortName)} — GPU 编解码全格式测试报告</title>");
+        sb.AppendLine($"<html lang=\"{LocalText.Code}\"><head><meta charset=\"utf-8\">");
+        sb.AppendLine($"<title>{E(report.Target.ShortName)} {E("— GPU 编解码全格式测试报告")}</title>");
         sb.AppendLine("""
 <style>
   :root { --bg:#f8fafc; --card:#ffffff; --text:#0f172a; --muted:#475569; --border:#e2e8f0; --ok:#047857; --okbg:#ecfdf5; --no:#b91c1c; --nobg:#fef2f2; --accent:#2563eb; }
@@ -59,8 +59,8 @@ public static class HtmlReportWriter
 </head><body><div class="wrap">
 """);
 
-        sb.AppendLine($"<h1>{E(report.Target.ShortName)} — GPU 编解码全格式测试报告</h1>");
-        sb.AppendLine($"<div class=\"sub\">生成时间: {report.GeneratedAt:yyyy-MM-dd HH:mm:ss} · {E(report.OsVersion)}</div>");
+        sb.AppendLine($"<h1>{E(report.Target.ShortName)} {E("— GPU 编解码全格式测试报告")}</h1>");
+        sb.AppendLine($"<div class=\"sub\">{E("生成时间")}: {report.GeneratedAt:yyyy-MM-dd HH:mm:ss} · {E(report.OsVersion)}</div>");
 
         sb.AppendLine("<div class=\"cards\">");
         AppendCard(sb, "被测显卡", $"{report.Target.FullName}{(string.IsNullOrEmpty(report.Target.PciBadge) ? "" : $" ({report.Target.PciBadge})")}");
@@ -82,11 +82,11 @@ public static class HtmlReportWriter
 
         if (!basic && !hasAnyPower && !string.IsNullOrEmpty(report.PowerUnavailableReason))
         {
-            sb.AppendLine($"<div class=\"banner\">功耗采样说明：{E(report.PowerUnavailableReason)}（本次报告已自动隐藏空白功耗列与空白功耗图表）</div>");
+            sb.AppendLine($"<div class=\"banner\">{E("功耗采样说明：")}{E(report.PowerUnavailableReason)}{E("（本次报告已自动隐藏空白功耗列与空白功耗图表）")}</div>");
         }
 
         // Peak support table
-        sb.AppendLine("<h2>各格式最高支持规格</h2><table><thead><tr><th>方向 / 格式</th><th>实测最高支持档位</th></tr></thead><tbody>");
+        sb.AppendLine(LocalText.T("<h2>各格式最高支持规格</h2><table><thead><tr><th>方向 / 格式</th><th>实测最高支持档位</th></tr></thead><tbody>"));
         foreach (var p in peaks)
         {
             sb.AppendLine($"<tr><td>{E(p.Name)}</td><td><strong>{E(p.Value)}</strong></td></tr>");
@@ -102,8 +102,8 @@ public static class HtmlReportWriter
                 : chartDownloadName;
             sb.AppendLine("<div class=\"section-head\">");
             string chartTitle = basic ? "单路编解码帧率总览" : "全格式性能与功耗合并总览大图";
-            sb.AppendLine($"  <h2>{chartTitle}</h2>");
-            sb.AppendLine($"  <a class=\"btn-dl\" download=\"{E(dlName)}\" href=\"data:image/png;base64,{b64}\">下载合并大图 (PNG)</a>");
+            sb.AppendLine($"  <h2>{E(chartTitle)}</h2>");
+            sb.AppendLine($"  <a class=\"btn-dl\" download=\"{E(dlName)}\" href=\"data:image/png;base64,{b64}\">{E("下载合并大图 (PNG)")}</a>");
             sb.AppendLine("</div>");
             sb.AppendLine($"<div class=\"chart-card\"><img alt=\"{E(report.Target.ShortName + " " + chartTitle)}\" src=\"data:image/png;base64,{b64}\" /></div>");
         }
@@ -111,36 +111,36 @@ public static class HtmlReportWriter
         // Native D3D11 / MF Driver Capability Table (if probed)
         if (report.NativeCapabilities.Count > 0)
         {
-            sb.AppendLine("<h2>Windows 原生驱动能力探针 (D3D11 Video + Media Foundation HW MFT)</h2>");
-            sb.AppendLine("<table><thead><tr><th>格式</th><th>分辨率</th><th>规格</th><th>D3D11 原生硬解</th><th>D3D11 Profile</th><th>MF 硬件编码</th><th>MF 硬件编码器</th></tr></thead><tbody>");
+            sb.AppendLine(LocalText.T("<h2>Windows 原生驱动能力探针 (D3D11 Video + Media Foundation HW MFT)</h2>"));
+            sb.AppendLine(LocalText.T("<table><thead><tr><th>格式</th><th>分辨率</th><th>规格</th><th>D3D11 原生硬解</th><th>D3D11 Profile</th><th>MF 硬件编码</th><th>MF 硬件编码器</th></tr></thead><tbody>"));
             foreach (var cap in report.NativeCapabilities)
             {
                 string dTag = cap.ProbeSkipped ? "未检测" : cap.D3d11DecodeSupported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>";
                 string eTag = cap.ProbeSkipped ? "未检测" : cap.MfHwEncodeSupported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>";
-                sb.AppendLine($"<tr><td>{E(cap.CodecTitle)}</td><td>{E(cap.ResolutionName)}</td><td>{E(cap.ComboDisplay)}</td><td>{dTag}</td><td>{E(cap.D3d11ProfileName)}</td><td>{eTag}</td><td>{E(cap.MfEncoderName)}</td></tr>");
+                sb.AppendLine($"<tr><td>{E(cap.CodecTitle)}</td><td>{E(cap.ResolutionName)}</td><td>{E(cap.ComboDisplay)}</td><td>{LocalText.T(dTag)}</td><td>{E(cap.D3d11ProfileName)}</td><td>{LocalText.T(eTag)}</td><td>{E(cap.MfEncoderName)}</td></tr>");
             }
             sb.AppendLine("</tbody></table>");
         }
 
         
         if (report.Options.StressTest)
-            sb.AppendLine("<div class=\"legend\">满载测试 · 联合成绩按编码 / 解码排列。* 满载未确认。平均功耗和峰值来自同一计时窗口。</div>");
+            sb.AppendLine(LocalText.T("<div class=\"legend\">满载测试 · 联合成绩按编码 / 解码排列。* 满载未确认。平均功耗和峰值来自同一计时窗口。</div>"));
         else if (report.Options.PipelineMode == BenchPipelineMode.RealtimeCapacity)
-            sb.AppendLine("<div class=\"legend\">每路按目标帧率实时输入，所有路均达标才通过。≥ 表示已验证下限。功耗取复测轮次。</div>");
-        else if (basic) sb.AppendLine("<div class=\"legend\">† 为到达采样上限的单路平均 FPS，尚未确认稳定，未计入稳态均值。</div>");
+            sb.AppendLine(LocalText.T("<div class=\"legend\">每路按目标帧率实时输入，所有路均达标才通过。≥ 表示已验证下限。功耗取复测轮次。</div>"));
+        else if (basic) sb.AppendLine(LocalText.T("<div class=\"legend\">† 为到达采样上限的单路平均 FPS，尚未确认稳定，未计入稳态均值。</div>"));
         // Detailed results table
-        sb.AppendLine("<h2>全格式明细数据</h2>");
-        sb.AppendLine("<table><thead><tr><th>方向</th><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编解码器</th><th>引擎数</th><th>支持</th><th>官方标称</th>" + (basic ? "" : "<th class=\"num\">路数</th>") + "<th class=\"num\">FPS</th>" + (report.Options.PipelineMode == BenchPipelineMode.RealtimeCapacity ? "<th class=\"num\">最慢一路 FPS</th>" : "") + (basic ? "" : "<th class=\"num\">MPix/s</th><th class=\"num\">加权MB/s</th><th class=\"num\">码率(Mbps)</th><th class=\"num\">PSNR(dB)</th>"));
+        sb.AppendLine(LocalText.T("<h2>全格式明细数据</h2>"));
+        sb.AppendLine(LocalText.T("<table><thead><tr><th>方向</th><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编解码器</th><th>引擎数</th><th>支持</th><th>官方标称</th>" + (basic ? "" : "<th class=\"num\">路数</th>") + "<th class=\"num\">FPS</th>" + (report.Options.PipelineMode == BenchPipelineMode.RealtimeCapacity ? "<th class=\"num\">最慢一路 FPS</th>" : "") + (basic ? "" : "<th class=\"num\">MPix/s</th><th class=\"num\">加权MB/s</th><th class=\"num\">码率(Mbps)</th><th class=\"num\">PSNR(dB)</th>")));
         if (hasAnyPower)
         {
-            sb.Append("<th class=\"num\">均值功耗(W)</th><th class=\"num\">净增(W)</th>");
-            if (hasAnyPkgPower) sb.Append("<th class=\"num\">封装功耗(W)</th>");
-            sb.AppendLine("<th class=\"num\">能效(FPS/W)</th>");
+            sb.Append(LocalText.T("<th class=\"num\">均值功耗(W)</th><th class=\"num\">净增(W)</th>"));
+            if (hasAnyPkgPower) sb.Append(LocalText.T("<th class=\"num\">封装功耗(W)</th>"));
+            sb.AppendLine(LocalText.T("<th class=\"num\">能效(FPS/W)</th>"));
         }
-        if (report.Options.StressTest) sb.Append("<th>待机 W</th><th>峰值 W</th><th>编码占用 %</th><th>解码占用 %</th>");
-        if (!basic) sb.Append("<th>媒体节点占用 %</th><th>占用率来源</th><th>实际输出格式</th>");
-        if (basic) sb.Append("<th>供电状态</th><th>测试开始时间</th><th>测试结束时间</th>");
-        sb.AppendLine("<th>备注</th></tr></thead><tbody>");
+        if (report.Options.StressTest) sb.Append(LocalText.T("<th>待机 W</th><th>峰值 W</th><th>编码占用 %</th><th>解码占用 %</th>"));
+        if (!basic) sb.Append(LocalText.T("<th>媒体节点占用 %</th><th>占用率来源</th><th>实际输出格式</th>"));
+        if (basic) sb.Append(LocalText.T("<th>供电状态</th><th>测试开始时间</th><th>测试结束时间</th>"));
+        sb.AppendLine(LocalText.T("<th>备注</th></tr></thead><tbody>"));
 
         foreach (var r in report.Rows)
         {
@@ -149,7 +149,7 @@ public static class HtmlReportWriter
                 : r.State == CellRunState.Error
                 ? $"<span style=\"color:#f59e0b;font-weight:700\">{E(r.SupportLabel)}</span>"
                 : r.FormatDowngraded ? $"<span class=\"downgrade\">{E(r.SupportLabel)}</span>"
-                : (r.Supported ? "<span class=\"ok\">支持</span>" : $"<span class=\"no\">{E(r.SupportLabel)}</span>");
+                : (r.Supported ? $"<span class=\"ok\">{E("支持")}</span>" : $"<span class=\"no\">{E(r.SupportLabel)}</span>");
             string engTag = r.Combined ? r.Target.EngineCountLabel : r.Target.IsSoftware ? "CPU" : (r.HwEngineCount > 0 ? $"×{r.HwEngineCount}" : "未知");
             string streamTag = r.StressTest ? r.StreamLabel : r.SmoothStreamCount.HasValue ? $"{r.StreamLabel} @{r.TargetStreamFps}" : "—";
             sb.Append($"<tr><td>{E(r.DirectionLabel)}</td><td>{E(r.CodecTitle)}</td><td>{E(r.ResolutionName)}</td><td>{E(r.BitLabel)}</td><td>{E(r.ChromaLabel)}</td><td>{E(r.ToolName)}</td><td class=\"num\">{E(engTag)}</td><td>{supTag}</td><td>{E(string.IsNullOrEmpty(r.OfficialStatus) ? "—" : r.OfficialStatus)}</td>");
@@ -168,7 +168,7 @@ public static class HtmlReportWriter
             string telemetry = basic ? "" : r.PowerAvgW.HasValue
                 ? $" · {r.PowerSource}（{r.PowerSamples.Count} 次）" : r.PowerIssue.Length > 0 ? $" · 功耗 {r.PowerIssue}" : "";
             string rounds = !r.AllPoints.Any() ? "" :
-                $"<details><summary>各轮实测</summary>{string.Join("<br>", r.AllPoints.Select(p => E(p.Summary)))}</details>";
+                $"<details><summary>{E("各轮实测")}</summary>{string.Join("<br>", r.AllPoints.Select(p => E(p.Summary)))}</details>";
             if (basic)
             {
                 var ctx = r.RunContext;
@@ -177,7 +177,7 @@ public static class HtmlReportWriter
             sb.AppendLine($"<td>{E(basic && r.HasVerdict && r.Supported ? r.TimingDetails : r.Note + telemetry)}{rounds}</td></tr>");
         }
         sb.AppendLine("</tbody></table>");
-        if (!basic) sb.AppendLine("<div class=\"legend\">注：客观画质校验中 <strong>PSNR = 99.9 dB</strong> 代表与软件参考解码完全无损一致（∞ dB 的封顶展示值）；硬件解码校验采用 Fail-Closed 策略，校验失败或低于 32 dB 一律判不支持。</div>");
+        if (!basic) sb.AppendLine(LocalText.T("<div class=\"legend\">注：客观画质校验中 <strong>PSNR = 99.9 dB</strong> 代表与软件参考解码完全无损一致（∞ dB 的封顶展示值）；硬件解码校验采用 Fail-Closed 策略，校验失败或低于 32 dB 一律判不支持。</div>"));
         sb.AppendLine("</div></body></html>");
 
         File.WriteAllText(path, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
@@ -187,5 +187,5 @@ public static class HtmlReportWriter
         sb.AppendLine($"<div class=\"card\"><div class=\"k\">{E(k)}</div><div class=\"v\">{E(v)}</div></div>");
 
     private static string Fmt(double? v, string fmt = "0.0") => v.HasValue ? v.Value.ToString(fmt) : "—";
-    private static string E(string? s) => WebUtility.HtmlEncode(s ?? "");
+    private static string E(string? s) => WebUtility.HtmlEncode(LocalText.T(s));
 }

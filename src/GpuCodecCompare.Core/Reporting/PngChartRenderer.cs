@@ -453,8 +453,18 @@ public static class PngChartRenderer
     {
         if (string.IsNullOrEmpty(text) || rect.Width <= 1 || rect.Height <= 1) return;
 
+        if (typeface != ConsolasBold && LocalText.Code != "zh-CN")
+        {
+            var family = new FontFamily(LocalText.Code switch
+            {
+                "ja-JP" => "Yu Gothic UI, Meiryo",
+                "zh-TW" => "Microsoft JhengHei UI, Microsoft JhengHei",
+                _ => "Segoe UI"
+            });
+            typeface = new Typeface(family, typeface.Style, typeface.Weight, typeface.Stretch);
+        }
         var ft = new FormattedText(
-            text,
+            LocalText.T(text),
             CultureInfo.CurrentUICulture,
             FlowDirection.LeftToRight,
             typeface,

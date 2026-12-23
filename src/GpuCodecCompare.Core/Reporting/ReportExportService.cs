@@ -12,7 +12,7 @@ public static class ReportExportService
         string safeGpu = CodecCatalog.GetSafeFileLabel(report.Target.ShortName);
         string engineTag = report.Options.EngineMode == BenchEngineMode.NativeD3d11Mf ? "原生引擎" : "FFmpeg";
         string stamp = report.GeneratedAt.ToString("yyyyMMdd-HHmmss");
-        string prefix = $"{safeGpu}-{engineTag}-全格式测试-{stamp}";
+        string prefix = LocalText.T($"{safeGpu}-{engineTag}-全格式测试-{stamp}");
 
         string csvPath = Path.Combine(outputDir, $"{prefix}.csv");
         string htmlPath = Path.Combine(outputDir, $"{prefix}.html");

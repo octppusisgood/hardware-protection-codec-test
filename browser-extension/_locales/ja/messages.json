@@ -1,0 +1,8 @@
+{
+  "appName": {
+    "message": "GPU Codec OSD — 配信動画モニター"
+  },
+  "appDescription": {
+    "message": "配信動画のコーデック（AV1、HEVC、VP9、H.264）、ビット深度、解像度、フレームレートをこの PC の GpuCodecCompare オーバーレイに表示します。"
+  }
+}

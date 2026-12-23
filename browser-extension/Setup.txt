@@ -1,0 +1,19 @@
+﻿GPU Codec OSD • Chrome / Edge
+
+English
+Open chrome://extensions/ or edge://extensions/ and enable Developer mode.
+Choose Load unpacked and select the browser-extension folder.
+Reload the video page and click OSD in GpuCodecCompare.
+The extension sends playback metadata to the local app at 127.0.0.1:47621.
+
+日本語
+chrome://extensions/ または edge://extensions/ でデベロッパー モードを有効にします。
+「パッケージ化されていない拡張機能を読み込む」で browser-extension フォルダーを選択します。
+動画ページを再読み込みし、GpuCodecCompare で「OSD」をクリックします。
+拡張機能は再生情報をこの PC の 127.0.0.1:47621 に送信します。
+
+繁體中文
+開啟 chrome://extensions/ 或 edge://extensions/ 並啟用「開發人員模式」。
+按一下「載入未封裝項目」，選擇 browser-extension 資料夾。
+重新整理影片頁面，在 GpuCodecCompare 按一下「OSD」。
+擴充功能會將播放資訊傳送至本機的 127.0.0.1:47621。

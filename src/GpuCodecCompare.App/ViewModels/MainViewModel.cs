@@ -646,7 +646,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
         else
         {
-            MessageBox.Show("未找到 browser-extension 文件夹，请确认已解压完整便携包。", "未找到扩展目录", MessageBoxButton.OK, MessageBoxImage.Information);
+            UiLanguage.Show("未找到 browser-extension 文件夹，请确认已解压完整便携包。", "未找到扩展目录", MessageBoxButton.OK, MessageBoxImage.Information);
         }
     }
 
@@ -656,7 +656,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         string? extDir = FindBrowserExtensionDirectory();
         if (extDir == null)
         {
-            MessageBox.Show("未找到内置 browser-extension 扩展目录，请确认已解压完整便携包。", "无法启动监控浏览器", MessageBoxButton.OK, MessageBoxImage.Warning);
+            UiLanguage.Show("未找到内置 browser-extension 扩展目录，请确认已解压完整便携包。", "无法启动监控浏览器", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -675,7 +675,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         if (browserExe == null)
         {
-            MessageBox.Show("本机未检测到 Microsoft Edge 或 Google Chrome，请手动在浏览器中加载扩展。", "未找到支持的浏览器", MessageBoxButton.OK, MessageBoxImage.Warning);
+            UiLanguage.Show("本机未检测到 Microsoft Edge 或 Google Chrome，请手动在浏览器中加载扩展。", "未找到支持的浏览器", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -697,7 +697,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"启动监控模式浏览器失败：{ex.Message}", "启动失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            UiLanguage.Show($"启动监控模式浏览器失败：{ex.Message}", "启动失败", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -1265,7 +1265,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             {
                 StatusText = err;
                 AppendLog(err);
-                MessageBox.Show($"{err}\n\n请检查网络连接后重试。", "检查更新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                UiLanguage.Show($"{err}\n\n请检查网络连接后重试。", "检查更新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
@@ -1274,7 +1274,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 UpdateButtonLabel = "🔄 检查更新";
                 StatusText = $"当前已是最新版本 (v{info.CurrentVersion})";
                 AppendLog($"检查更新: 当前已是最新版本 v{info.CurrentVersion}（GitHub 最新 {info.LatestTag}）。");
-                MessageBox.Show($"当前已是最新版本 v{info.CurrentVersion}（GitHub 最新正式版：{info.LatestTag}）。",
+                UiLanguage.Show($"当前已是最新版本 v{info.CurrentVersion}（GitHub 最新正式版：{info.LatestTag}）。",
                     "已是最新版本", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
@@ -1285,7 +1285,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
             bool shouldUpdate = ConfirmAppUpdate != null
                 ? ConfirmAppUpdate(info)
-                : MessageBox.Show($"发现新版本 {info.LatestTag}，是否立即下载更新并自动重启？", "发现新版本", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes;
+                : UiLanguage.Show($"发现新版本 {info.LatestTag}，是否立即下载更新并自动重启？", "发现新版本", MessageBoxButton.YesNo, MessageBoxImage.Information) == MessageBoxResult.Yes;
 
             if (!shouldUpdate) return;
 
@@ -1304,7 +1304,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             StatusText = dlMsg;
             if (!dlOk)
             {
-                MessageBox.Show(dlMsg, "自动更新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                UiLanguage.Show(dlMsg, "自动更新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
@@ -1321,7 +1321,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         {
             StatusText = $"更新异常: {ex.Message}";
             AppendLog($"软件更新异常: {ex}");
-            MessageBox.Show($"更新异常：{ex.Message}", "更新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            UiLanguage.Show($"更新异常：{ex.Message}", "更新失败", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         finally
         {
@@ -1364,7 +1364,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         if (profileOverride == null && profile.MaxCompatibleMajor > rec.MaxCompatibleMajor)
         {
             StatusText = rec.Reason;
-            MessageBox.Show(rec.Reason, "无已知适配下载版本", MessageBoxButton.OK, MessageBoxImage.Information);
+            UiLanguage.Show(rec.Reason, "无已知适配下载版本", MessageBoxButton.OK, MessageBoxImage.Information);
             return false;
         }
         string verTag = profile.VersionTag;
@@ -1396,7 +1396,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             StatusText = msg;
             if (!ok)
             {
-                MessageBox.Show(
+                UiLanguage.Show(
                     $"{msg}\n\n你也可以手动下载 FFmpeg {verTag}：\n将 ffmpeg.exe / ffprobe.exe 放入程序同级的 ffmpeg\\{verTag}\\bin\\ 目录。",
                     "FFmpeg 自动下载失败", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
@@ -1412,7 +1412,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         {
             StatusText = $"FFmpeg 下载异常: {ex.Message}";
             AppendLog($"FFmpeg 下载异常: {ex}");
-            MessageBox.Show($"FFmpeg 下载异常：{ex.Message}", "下载失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            UiLanguage.Show($"FFmpeg 下载异常：{ex.Message}", "下载失败", MessageBoxButton.OK, MessageBoxImage.Warning);
             return false;
         }
         finally
@@ -1448,9 +1448,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (!_ffmpegLocator.HasRecommendedDownload)
             {
                 if (_ffmpegLocator.HasCompleteToolchain)
-                    return MessageBox.Show($"{_ffmpegLocator.RecommendationReason}\n\n当前版本 {_ffmpegLocator.ShortVersionLabel} 尚未确认兼容。是否继续进行实际硬件测试？",
+                    return UiLanguage.Show($"{_ffmpegLocator.RecommendationReason}\n\n当前版本 {_ffmpegLocator.ShortVersionLabel} 尚未确认兼容。是否继续进行实际硬件测试？",
                         "兼容性待确认", MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes;
-                MessageBox.Show(_ffmpegLocator.RecommendationReason, "无已知适配下载版本", MessageBoxButton.OK, MessageBoxImage.Warning);
+                UiLanguage.Show(_ffmpegLocator.RecommendationReason, "无已知适配下载版本", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return false;
             }
             if (_ffmpegLocator.HasCompleteToolchain && !_ffmpegLocator.IsCompatibleWithTarget)
@@ -1470,7 +1470,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             else
             {
                 var rec = FfmpegAutoDownloader.RecommendForTarget(SelectedGpu);
-                var ans = MessageBox.Show(
+                var ans = UiLanguage.Show(
                     $"检测到本机未安装完整的 FFmpeg / ffprobe 组件。\n\n根据当前显卡（{rec.Reason}），推荐下载官方适配版 FFmpeg {recVer}（保存于程序目录 ffmpeg\\{recVer}\\bin\\，下次免下载）。\n\n是否立即自动下载并开始测试？",
                     $"需要适配版 FFmpeg {recVer}", MessageBoxButton.YesNo, MessageBoxImage.Question);
                 if (ans != MessageBoxResult.Yes) return false;
@@ -1479,7 +1479,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
         else
         {
-            var ans = MessageBox.Show(
+            var ans = UiLanguage.Show(
                 $"检测到本机未安装完整的 FFmpeg / ffprobe 组件。\n\nWindows 原生引擎的「解码测试」需要 FFmpeg 生成多规格测试片源，编码/解码的 PSNR 客观画质校验也依赖 FFmpeg。\n\n• 点击「是」：立即自动下载 FFmpeg {recVer} 便携版并继续完整测试（推荐）\n• 点击「否」：跳过下载，继续运行（解码项无素材时将标为缺少组件或素材失败，编码跳过 PSNR）\n• 点击「取消」：取消本次测试",
                 "推荐自动下载 FFmpeg 组件", MessageBoxButton.YesNoCancel, MessageBoxImage.Information);
             if (ans == MessageBoxResult.Cancel) return false;
@@ -1597,7 +1597,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var opts = BuildCurrentOptions();
         if (opts.Codecs.Count == 0 || opts.Resolutions.Count == 0 || opts.Combos.Count == 0 || (!opts.IncludeDecode && !opts.IncludeEncode && !opts.RunCombined))
         {
-            MessageBox.Show("请至少勾选 1 个格式、1 个分辨率、1 个位深/色度规格和 1 个测试方向。", "参数不完整", MessageBoxButton.OK, MessageBoxImage.Warning);
+            UiLanguage.Show("请至少勾选 1 个格式、1 个分辨率、1 个位深/色度规格和 1 个测试方向。", "参数不完整", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 

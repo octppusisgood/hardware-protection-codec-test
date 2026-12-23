@@ -1,0 +1,8 @@
+{
+  "appName": {
+    "message": "GPU Codec OSD 流媒体编码监测助手"
+  },
+  "appDescription": {
+    "message": "将网页流媒体视频的实时编码格式（AV1/HEVC/VP9/H.264）、位深、分辨率与帧率推送至本机 GpuCodecCompare 悬浮 OSD 窗口。"
+  }
+}

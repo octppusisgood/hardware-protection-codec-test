@@ -19,10 +19,11 @@ public partial class App : Application
     {
         DispatcherUnhandledException += (_, exArgs) =>
         {
-            MessageBox.Show(exArgs.Exception.Message, "程序异常", MessageBoxButton.OK, MessageBoxImage.Error);
+            UiLanguage.Show(exArgs.Exception.Message, "程序异常", MessageBoxButton.OK, MessageBoxImage.Error);
             exArgs.Handled = true;
         };
 
+        UiLanguage.Current.Restore();
         base.OnStartup(e);
         var main = new MainWindow();
         MainWindow = main;

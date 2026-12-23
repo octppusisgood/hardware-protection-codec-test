@@ -38,91 +38,101 @@ public partial class OsdOverlayWindow : Window
     public OsdOverlayWindow()
     {
         InitializeComponent();
-        Left = Math.Max(20, SystemParameters.WorkArea.Right - 396);
+        RefreshLanguage();
+        Left = Math.Max(20, SystemParameters.WorkArea.Right - Width);
         Top = 24;
+    }
+
+    private OsdDisplaySnapshot? _last;
+    public void RefreshLanguage()
+    {
+        if (_last != null) UpdateSnapshot(_last);
+        ClickThroughBtn.Content = T(IsClickThrough ? "已穿透" : "穿透");
+        FontFamily = Application.Current.MainWindow.FontFamily;
     }
 
     public void UpdateSnapshot(OsdDisplaySnapshot snap)
     {
+        _last = snap;
         switch (snap.Mode)
         {
             case OsdDecodeMode.HardwareDecode:
                 ModeBadgeBorder.Background = HwBg;
                 ModeBadgeText.Foreground = HwFg;
-                ModeBadgeText.Text = "✅ 硬件解码";
+                ModeBadgeText.Text = T("✅ 硬件解码");
                 break;
             case OsdDecodeMode.HardwareEncode:
                 ModeBadgeBorder.Background = HwBg;
                 ModeBadgeText.Foreground = HwFg;
-                ModeBadgeText.Text = "✅ 硬件编码";
+                ModeBadgeText.Text = T("✅ 硬件编码");
                 break;
             case OsdDecodeMode.HardwareCodecBoth:
                 ModeBadgeBorder.Background = HwBg;
                 ModeBadgeText.Foreground = HwFg;
-                ModeBadgeText.Text = "✅ 硬件编解码";
+                ModeBadgeText.Text = T("✅ 硬件编解码");
                 break;
             case OsdDecodeMode.SoftwareDecode:
                 ModeBadgeBorder.Background = SwBg;
                 ModeBadgeText.Foreground = SwFg;
-                ModeBadgeText.Text = "⚠ CPU 软解";
+                ModeBadgeText.Text = T("⚠ CPU 软解");
                 break;
             case OsdDecodeMode.GpuRender3D:
                 ModeBadgeBorder.Background = RenderBg;
                 ModeBadgeText.Foreground = RenderFg;
-                ModeBadgeText.Text = "🎨 GPU 3D/渲染";
+                ModeBadgeText.Text = T("🎨 GPU 3D/渲染");
                 break;
             default:
                 ModeBadgeBorder.Background = IdleBg;
                 ModeBadgeText.Foreground = IdleFg;
-                ModeBadgeText.Text = "⏸ 空闲待机";
+                ModeBadgeText.Text = T("⏸ 空闲待机");
                 break;
         }
 
-        HardwareNameText.Text = snap.HardwareName;
-        PowerLabelText.Text = snap.PowerLabel;
+        HardwareNameText.Text = T(snap.HardwareName);
+        PowerLabelText.Text = T(snap.PowerLabel);
 
         if (snap.PowerAvailable)
-            PowerValueText.Text = snap.PowerWatts < 1.0 ? $"{snap.PowerWatts:F2} W" : $"{snap.PowerWatts:F1} W";
+            PowerValueText.Text = T(snap.PowerWatts < 1.0 ? $"{snap.PowerWatts:F2} W" : $"{snap.PowerWatts:F1} W");
         else
-            PowerValueText.Text = "N/A";
+            PowerValueText.Text = T("N/A");
 
-        DecodeValueText.Text = snap.Mode == OsdDecodeMode.SoftwareDecode
+        DecodeValueText.Text = T(snap.Mode == OsdDecodeMode.SoftwareDecode
             ? "软解"
-            : (snap.DecodePercent >= 0 ? $"{snap.DecodePercent:0.#}%" : "--");
-        EncodeValueText.Text = snap.EncodePercent >= 0 ? $"{snap.EncodePercent:0.#}%" : "--";
-        Render3DValueText.Text = snap.Render3DPercent >= 0 ? $"{snap.Render3DPercent:0.#}%" : "--";
+            : (snap.DecodePercent >= 0 ? $"{snap.DecodePercent:0.#}%" : "--"));
+        EncodeValueText.Text = T(snap.EncodePercent >= 0 ? $"{snap.EncodePercent:0.#}%" : "--");
+        Render3DValueText.Text = T(snap.Render3DPercent >= 0 ? $"{snap.Render3DPercent:0.#}%" : "--");
 
-        ProcessLineText.Text = string.IsNullOrWhiteSpace(snap.ActiveProcessText)
+        ProcessLineText.Text = T(string.IsNullOrWhiteSpace(snap.ActiveProcessText)
             ? "活跃进程 · 空闲"
-            : snap.ActiveProcessText;
+            : snap.ActiveProcessText);
 
         if (snap.Stream != null)
         {
             if (snap.Stream.IsLocalFile)
             {
-                MediaCardTitleText.Text = "本地视频编码";
-                SiteHostText.Text = string.IsNullOrWhiteSpace(snap.Stream.SiteHost) ? "本地播放器" : snap.Stream.SiteHost;
-                CodecSpecText.Text = snap.Stream.Codec.DisplayLine;
-                ResFpsText.Text = snap.Stream.ResolutionFpsText;
+                MediaCardTitleText.Text = T("本地视频编码");
+                SiteHostText.Text = T(string.IsNullOrWhiteSpace(snap.Stream.SiteHost) ? "本地播放器" : snap.Stream.SiteHost);
+                CodecSpecText.Text = T(snap.Stream.Codec.DisplayLine);
+                ResFpsText.Text = T(snap.Stream.ResolutionFpsText);
                 FileNameText.Text = snap.Stream.PageTitle;
                 FileNameText.Visibility = string.IsNullOrWhiteSpace(snap.Stream.PageTitle) ? Visibility.Collapsed : Visibility.Visible;
             }
             else
             {
-                MediaCardTitleText.Text = "流媒体视频编码";
-                SiteHostText.Text = string.IsNullOrWhiteSpace(snap.Stream.SiteHost) ? "浏览器视频" : snap.Stream.SiteHost;
-                CodecSpecText.Text = snap.Stream.Codec.DisplayLine;
-                ResFpsText.Text = snap.Stream.ResolutionFpsText;
+                MediaCardTitleText.Text = T("流媒体视频编码");
+                SiteHostText.Text = T(string.IsNullOrWhiteSpace(snap.Stream.SiteHost) ? "浏览器视频" : snap.Stream.SiteHost);
+                CodecSpecText.Text = T(snap.Stream.Codec.DisplayLine);
+                ResFpsText.Text = T(snap.Stream.ResolutionFpsText);
                 FileNameText.Visibility = Visibility.Collapsed;
             }
             QuickLaunchBrowserBtn.Visibility = Visibility.Collapsed;
         }
         else
         {
-            MediaCardTitleText.Text = "视频编码信息";
-            SiteHostText.Text = snap.BridgeListening ? "监听 127.0.0.1:47621" : "桥接未启动";
-            CodecSpecText.Text = "等待网页或本地视频播放...";
-            ResFpsText.Text = "支持浏览器流媒体及本地播放器自动识别编码与位深";
+            MediaCardTitleText.Text = T("视频编码信息");
+            SiteHostText.Text = T(snap.BridgeListening ? "监听 127.0.0.1:47621" : "桥接未启动");
+            CodecSpecText.Text = T("等待网页或本地视频播放...");
+            ResFpsText.Text = T("支持浏览器流媒体及本地播放器自动识别编码与位深");
             FileNameText.Visibility = Visibility.Collapsed;
             QuickLaunchBrowserBtn.Visibility = Visibility.Visible;
         }
@@ -130,21 +140,21 @@ public partial class OsdOverlayWindow : Window
         if (snap.IsRecording)
         {
             var ts = TimeSpan.FromSeconds(snap.RecordedSeconds);
-            RecordBtn.Content = $"⏹ {ts:mm\\:ss}";
+            RecordBtn.Content = T($"⏹ {ts:mm\\:ss}");
             RecordBtn.Background = RecActiveBg;
             RecordBtn.Foreground = RecActiveFg;
         }
         else
         {
-            RecordBtn.Content = "⏺ 录制";
+            RecordBtn.Content = T("⏺ 录制");
             RecordBtn.Background = RecIdleBg;
             RecordBtn.Foreground = RecIdleFg;
         }
 
         if (!string.IsNullOrWhiteSpace(snap.RecordingNote))
-            PowerSourceText.Text = snap.RecordingNote;
+            PowerSourceText.Text = T(snap.RecordingNote);
         else
-            PowerSourceText.Text = string.IsNullOrWhiteSpace(snap.PowerSource) ? "" : $"功耗来源: {snap.PowerSource}";
+            PowerSourceText.Text = T(string.IsNullOrWhiteSpace(snap.PowerSource) ? "" : $"功耗来源: {snap.PowerSource}");
     }
 
     public void SetClickThrough(bool enable)
@@ -156,7 +166,7 @@ public partial class OsdOverlayWindow : Window
         if (enable) exStyle |= WS_EX_TRANSPARENT;
         else exStyle &= ~WS_EX_TRANSPARENT;
         SetWindowLong(hwnd, GWL_EXSTYLE, exStyle);
-        ClickThroughBtn.Content = enable ? "已穿透" : "穿透";
+        ClickThroughBtn.Content = T(enable ? "已穿透" : "穿透");
     }
 
     private void OnDragMouseDown(object sender, MouseButtonEventArgs e)

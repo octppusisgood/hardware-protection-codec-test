@@ -1,0 +1,8 @@
+{
+  "appName": {
+    "message": "GPU Codec OSD — Streaming Video Monitor"
+  },
+  "appDescription": {
+    "message": "Show the codec, bit depth, resolution and frame rate of streaming video in the local GpuCodecCompare overlay."
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "appName": {
+    "message": "GPU Codec OSD 串流影片編碼監控助手"
+  },
+  "appDescription": {
+    "message": "將網頁串流影片的編碼格式（AV1、HEVC、VP9、H.264）、位元深度、解析度及幀率即時傳送至本機 GpuCodecCompare 浮動視窗。"
+  }
+}

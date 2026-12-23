@@ -155,13 +155,14 @@ public sealed class OsdSessionRecorder
     private static void WriteCsv(string path, List<OsdRecordedSample> samples)
     {
         var sb = new StringBuilder();
-        sb.AppendLine("时间戳,已录制(s),状态,活跃硬件,GPU名称,GPU功耗(W),CPU名称,CPU封装功耗(W),硬解占用(%),硬编占用(%),3D渲染占用(%),活跃进程,媒体类型,来源/播放器,视频编码,分辨率与帧率,标题/文件名");
+        sb.AppendLine(LocalText.T("时间戳,已录制(s),状态,活跃硬件,GPU名称,GPU功耗(W),CPU名称,CPU封装功耗(W),硬解占用(%),硬编占用(%),3D渲染占用(%),活跃进程,媒体类型,来源/播放器,视频编码,分辨率与帧率,标题/文件名"));
+
         foreach (var s in samples)
         {
             sb.Append(Csv(s.TimestampLocal.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture))).Append(',')
               .Append(s.ElapsedSec.ToString("0.00", CultureInfo.InvariantCulture)).Append(',')
-              .Append(Csv(ModeToChinese(s.Mode))).Append(',')
-              .Append(Csv(s.ActiveHardware)).Append(',')
+              .Append(Csv(LocalText.T(ModeToChinese(s.Mode)))).Append(',')
+              .Append(Csv(LocalText.T(s.ActiveHardware))).Append(',')
               .Append(Csv(s.GpuName)).Append(',')
               .Append(s.GpuPowerWatts.HasValue ? s.GpuPowerWatts.Value.ToString("0.00", CultureInfo.InvariantCulture) : "").Append(',')
               .Append(Csv(s.CpuName)).Append(',')
@@ -169,10 +170,10 @@ public sealed class OsdSessionRecorder
               .Append(s.DecodePercent.ToString("0.0", CultureInfo.InvariantCulture)).Append(',')
               .Append(s.EncodePercent.ToString("0.0", CultureInfo.InvariantCulture)).Append(',')
               .Append(s.Render3DPercent.ToString("0.0", CultureInfo.InvariantCulture)).Append(',')
-              .Append(Csv(s.ActiveProcess)).Append(',')
-              .Append(Csv(s.MediaType)).Append(',')
-              .Append(Csv(s.MediaSource)).Append(',')
-              .Append(Csv(s.MediaCodec)).Append(',')
+              .Append(Csv(LocalText.T(s.ActiveProcess))).Append(',')
+              .Append(Csv(LocalText.T(s.MediaType))).Append(',')
+              .Append(Csv(LocalText.T(s.MediaSource))).Append(',')
+              .Append(Csv(LocalText.T(s.MediaCodec))).Append(',')
               .Append(Csv(s.MediaResolutionFps)).Append(',')
               .Append(Csv(s.MediaTitle)).AppendLine();
         }
@@ -242,23 +243,24 @@ public sealed class OsdSessionRecorder
         sb.AppendLine("<th>时间</th><th>秒</th><th>状态</th><th>活跃硬件</th><th>GPU(W)</th><th>CPU(W)</th><th>硬解%</th><th>硬编%</th><th>3D%</th><th>视频编码</th><th>分辨率/帧率</th><th>标题/进程</th>");
         sb.AppendLine("</tr></thead><tbody>");
         int step = Math.Max(1, samples.Count / 1500);
+        sb = new StringBuilder(LocalText.T(sb.ToString()).Replace("lang=\"zh-CN\"", $"lang=\"{LocalText.Code}\""));
         for (int i = 0; i < samples.Count; i += step)
         {
             var s = samples[i];
             string gpuW = s.GpuPowerWatts.HasValue ? s.GpuPowerWatts.Value.ToString("0.1", CultureInfo.InvariantCulture) : "—";
             string cpuW = s.CpuPowerWatts.HasValue ? s.CpuPowerWatts.Value.ToString("0.1", CultureInfo.InvariantCulture) : "—";
-            string titleOrProc = !string.IsNullOrEmpty(s.MediaTitle) ? s.MediaTitle : s.ActiveProcess;
+            string titleOrProc = !string.IsNullOrEmpty(s.MediaTitle) ? s.MediaTitle : LocalText.T(s.ActiveProcess);
             sb.Append("<tr>")
               .Append($"<td>{s.TimestampLocal:HH:mm:ss}</td>")
               .Append($"<td>{s.ElapsedSec:0.1}</td>")
-              .Append($"<td>{Html(ModeToChinese(s.Mode))}</td>")
-              .Append($"<td>{Html(s.ActiveHardware)}</td>")
+              .Append($"<td>{Html(LocalText.T(ModeToChinese(s.Mode)))}</td>")
+              .Append($"<td>{Html(LocalText.T(s.ActiveHardware))}</td>")
               .Append($"<td>{gpuW}</td>")
               .Append($"<td>{cpuW}</td>")
               .Append($"<td>{s.DecodePercent:0.#}</td>")
               .Append($"<td>{s.EncodePercent:0.#}</td>")
               .Append($"<td>{s.Render3DPercent:0.#}</td>")
-              .Append($"<td>{Html(s.MediaCodec)}</td>")
+              .Append($"<td>{Html(LocalText.T(s.MediaCodec))}</td>")
               .Append($"<td>{Html(s.MediaResolutionFps)}</td>")
               .Append($"<td>{Html(titleOrProc)}</td>")
               .AppendLine("</tr>");

@@ -27,6 +27,16 @@ public partial class MainWindow : Window
             _osdWindow?.UpdateSnapshot(snap);
         };
         DataContext = _vm;
+        LanguagePicker.SelectedValue = Code;
+        ApplyLanguage();
+        LanguagePicker.SelectionChanged += (_, _) =>
+        {
+            if (LanguagePicker.SelectedValue is not string code) return;
+            UiLanguage.Current.Change(code);
+            ApplyLanguage();
+            SyncFfmpegSelection();
+            _osdWindow?.RefreshLanguage();
+        };
         _vm.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(MainViewModel.CurrentFfmpegTag) && FfmpegVersionCombo.IsLoaded)
@@ -56,6 +66,19 @@ public partial class MainWindow : Window
         };
     }
 
+    private void ApplyLanguage()
+    {
+        Language = System.Windows.Markup.XmlLanguage.GetLanguage(Code);
+        FontFamily = new FontFamily(Code switch
+        {
+            "ja-JP" => "Yu Gothic UI, Meiryo, Segoe UI",
+            "zh-TW" => "Microsoft JhengHei UI, Microsoft JhengHei, Segoe UI",
+            "en-US" => "Segoe UI",
+            _ => "Microsoft YaHei UI, Segoe UI"
+        });
+        OsdToggleBtn.Content = _osdWindow == null ? "OSD" : T("📺 关闭 OSD");
+    }
+
     private void RebuildMatrix2DColumns()
     {
         if (Matrix2DGrid == null) return;
@@ -65,9 +88,9 @@ public partial class MainWindow : Window
         var col0 = new DataGridTemplateColumn
         {
             Header = "",
-            Width = new DataGridLength(96),
-            MinWidth = 96,
-            MaxWidth = 96,
+            Width = new DataGridLength(138),
+            MinWidth = 138,
+            MaxWidth = 138,
             CanUserResize = false,
             CellTemplate = BuildRowHeaderTemplate()
         };
@@ -172,13 +195,17 @@ public partial class MainWindow : Window
         borderFactory.SetValue(Border.PaddingProperty, new Thickness(8, 0, 4, 0));
 
         var txtFactory = new FrameworkElementFactory(typeof(TextBlock));
-        txtFactory.SetBinding(TextBlock.TextProperty, new Binding(nameof(MatrixRowViewModel.RowHeader)));
+        txtFactory.SetBinding(TextBlock.TextProperty, new LiveExtension(nameof(MatrixRowViewModel.RowHeader)).Create());
         txtFactory.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
         txtFactory.SetValue(TextBlock.VerticalAlignmentProperty, VerticalAlignment.Center);
         txtFactory.SetValue(TextBlock.HorizontalAlignmentProperty, HorizontalAlignment.Left);
         txtFactory.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
 
-        borderFactory.AppendChild(txtFactory);
+        var fit = new FrameworkElementFactory(typeof(Viewbox));
+        fit.SetValue(Viewbox.StretchDirectionProperty, StretchDirection.DownOnly);
+        fit.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Left);
+        fit.AppendChild(txtFactory);
+        borderFactory.AppendChild(fit);
         return new DataTemplate { VisualTree = borderFactory };
     }
 
@@ -218,12 +245,12 @@ public partial class MainWindow : Window
             {
                 bool active = profile.VersionTag == current;
                 string suffix = active ? " · 正在使用" : _vm.IsProfileInstalled(profile) ? " · 已安装" : " · 下载";
-                return new FfmpegChoice(profile, profile.VersionTag + suffix, active);
+                return new FfmpegChoice(profile, profile.VersionTag + T(suffix), active);
             }).ToList();
-            if (current == null) choices.Insert(0, new FfmpegChoice(null, "未就绪", true));
+            if (current == null) choices.Insert(0, new FfmpegChoice(null, T("未就绪"), true));
             FfmpegVersionCombo.ItemsSource = choices;
             FfmpegVersionCombo.SelectedItem = choices.First(c => c.Active);
-            FfmpegVersionCombo.ToolTip = _vm.FfmpegSelectionHint;
+            FfmpegVersionCombo.ToolTip = T(_vm.FfmpegSelectionHint);
         }
         finally { _syncingFfmpeg = false; }
     }
@@ -266,12 +293,12 @@ public partial class MainWindow : Window
         {
             _vm.StopOsdMonitoring();
             _osdWindow = null;
-            OsdToggleBtn.Content = "📺 悬浮 OSD";
+            OsdToggleBtn.Content = "OSD";
         };
         _osdWindow = osd;
         osd.UpdateSnapshot(_vm.BuildInitialOsdSnapshot());
         osd.Show();
-        OsdToggleBtn.Content = "📺 关闭 OSD";
+        OsdToggleBtn.Content = T("📺 关闭 OSD");
     }
 
     private bool ShowAppUpdateDialog(AppUpdateInfo info)
@@ -279,9 +306,9 @@ public partial class MainWindow : Window
         bool confirmed = false;
         var dlg = new Window
         {
-            Title = $"发现新版本 {info.LatestTag}",
+            Title = T($"发现新版本 {info.LatestTag}"),
             Owner = this,
-            Width = 540,
+            Width = 620,
             SizeToContent = SizeToContent.Height,
             ResizeMode = ResizeMode.NoResize,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
@@ -293,7 +320,7 @@ public partial class MainWindow : Window
         var root = new StackPanel { Margin = new Thickness(20) };
         root.Children.Add(new TextBlock
         {
-            Text = $"发现新版本：{info.ReleaseTitle}",
+            Text = T($"发现新版本：{info.ReleaseTitle}"),
             FontSize = 15,
             FontWeight = FontWeights.Bold,
             Margin = new Thickness(0, 0, 0, 6)
@@ -302,7 +329,8 @@ public partial class MainWindow : Window
         string sizeInfo = info.AssetSizeBytes > 0 ? $" · 更新包约 {info.AssetSizeBytes / 1048576.0:F1} MB" : "";
         root.Children.Add(new TextBlock
         {
-            Text = $"当前版本：v{info.CurrentVersion}   →   最新版本：{info.LatestTag}{sizeInfo}（保留已缓存的 FFmpeg 与测试素材）",
+            Text = T($"当前版本：v{info.CurrentVersion}   →   最新版本：{info.LatestTag}{sizeInfo}（保留已缓存的 FFmpeg 与测试素材）"),
+            TextWrapping = TextWrapping.Wrap,
             FontSize = 12,
             Foreground = (Brush)FindResource("TextSecondaryBrush"),
             Margin = new Thickness(0, 0, 0, 12)
@@ -310,7 +338,7 @@ public partial class MainWindow : Window
 
         var notesBox = new TextBox
         {
-            Text = string.IsNullOrWhiteSpace(info.ReleaseNotes) ? "暂无更新说明。" : info.ReleaseNotes,
+            Text = string.IsNullOrWhiteSpace(info.ReleaseNotes) ? T("暂无更新说明。") : info.ReleaseNotes,
             IsReadOnly = true,
             TextWrapping = TextWrapping.Wrap,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -333,7 +361,7 @@ public partial class MainWindow : Window
 
         var btnWeb = new Button
         {
-            Content = "查看发布页",
+            Content = T("查看发布页"),
             Style = (Style)FindResource("ModernBtn"),
             Padding = new Thickness(12, 7, 12, 7),
             Margin = new Thickness(0, 0, 8, 0)
@@ -345,7 +373,7 @@ public partial class MainWindow : Window
 
         var btnUpdate = new Button
         {
-            Content = $"立即更新并重启 ({info.LatestTag})",
+            Content = T($"立即更新并重启 ({info.LatestTag})"),
             Style = (Style)FindResource("PrimaryBtn"),
             Padding = new Thickness(14, 7, 14, 7),
             Margin = new Thickness(0, 0, 8, 0),
@@ -355,7 +383,7 @@ public partial class MainWindow : Window
 
         var btnLater = new Button
         {
-            Content = "稍后",
+            Content = T("稍后"),
             Style = (Style)FindResource("ModernBtn"),
             Padding = new Thickness(14, 7, 14, 7)
         };
@@ -376,9 +404,9 @@ public partial class MainWindow : Window
         var result = FfmpegMismatchAction.Cancel;
         var dlg = new Window
         {
-            Title = "FFmpeg 版本不适配提示",
+            Title = T("FFmpeg 版本不适配提示"),
             Owner = this,
-            Width = 480,
+            Width = 580,
             SizeToContent = SizeToContent.Height,
             ResizeMode = ResizeMode.NoResize,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
@@ -390,14 +418,14 @@ public partial class MainWindow : Window
         var root = new StackPanel { Margin = new Thickness(20) };
         root.Children.Add(new TextBlock
         {
-            Text = "检测到当前 FFmpeg 版本与显卡驱动不适配",
+            Text = T("检测到当前 FFmpeg 版本与显卡驱动不适配"),
             FontSize = 15,
             FontWeight = FontWeights.Bold,
             Margin = new Thickness(0, 0, 0, 10)
         });
         root.Children.Add(new TextBlock
         {
-            Text = $"{reason}。\n\n继续使用当前 {currentVer} 可能导致老显卡硬件编码器（NVENC）无法打开。请选择：",
+            Text = T($"{reason}。\n\n继续使用当前 {currentVer} 可能导致老显卡硬件编码器（NVENC）无法打开。请选择："),
             TextWrapping = TextWrapping.Wrap,
             FontSize = 13,
             LineHeight = 20,
@@ -413,7 +441,7 @@ public partial class MainWindow : Window
 
         var btnDownload = new Button
         {
-            Content = $"下载适配的版本 (FFmpeg {recommendedVer})",
+            Content = T($"下载适配的版本 (FFmpeg {recommendedVer})"),
             Style = (Style)FindResource("PrimaryBtn"),
             Padding = new Thickness(14, 7, 14, 7),
             Margin = new Thickness(0, 0, 10, 0),
@@ -423,7 +451,7 @@ public partial class MainWindow : Window
 
         var btnContinue = new Button
         {
-            Content = "继续测试",
+            Content = T("继续测试"),
             Style = (Style)FindResource("ModernBtn"),
             Padding = new Thickness(14, 7, 14, 7)
         };
@@ -442,7 +470,7 @@ public partial class MainWindow : Window
     {
         var dlg = new Microsoft.Win32.OpenFolderDialog
         {
-            Title = "选择报告导出文件夹（将保存 CSV 数据与合并图表 HTML 网页报告）",
+            Title = T("选择报告导出文件夹（将保存 CSV 数据与合并图表 HTML 网页报告）"),
             Multiselect = false
         };
         if (System.IO.Directory.Exists(_vm.LastExportDirectory))
