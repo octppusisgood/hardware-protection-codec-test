@@ -73,7 +73,7 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
         CellRunState.Supported => Model.SupportLabel,
         CellRunState.Unsupported => Model.SupportLabel,
         CellRunState.Skipped => "已跳过",
-        CellRunState.Error => "异常",
+        CellRunState.Error => Model.SupportLabel,
         _ => "—"
     };
 
@@ -985,7 +985,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public string CpuModelText => _cpuModelName;
     public bool IsFfmpegMissing => !_ffmpegLocator.HasCompatibleToolchain;
     public Visibility FfmpegMissingVisibility => IsFfmpegMissing ? Visibility.Visible : Visibility.Collapsed;
-    public string FfmpegDownloadLabel => $"⬇ 下载适配版 FFmpeg {_ffmpegLocator.RecommendedProfile.VersionTag}";
+    public string FfmpegDownloadLabel => _ffmpegLocator.HasRecommendedDownload
+        ? $"⬇ 下载适配版 FFmpeg {_ffmpegLocator.RecommendedProfile.VersionTag}"
+        : "无已知适配下载版本";
 
     public bool IsDarkTheme
     {
@@ -1120,7 +1122,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         string compatSuffix = "";
         if (!_ffmpegLocator.HasCompleteToolchain)
         {
-            compatSuffix = $" · ⚠ 推荐下载适配版 FFmpeg {_ffmpegLocator.RecommendedProfile.VersionTag}";
+            compatSuffix = _ffmpegLocator.HasRecommendedDownload
+                ? $" · ⚠ 推荐下载适配版 FFmpeg {_ffmpegLocator.RecommendedProfile.VersionTag}"
+                : $" · ⚠ {_ffmpegLocator.RecommendationReason}";
         }
         else if (!_ffmpegLocator.IsCompatibleWithTarget)
         {
@@ -1357,6 +1361,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         if (IsRunning) return false;
         var rec = FfmpegAutoDownloader.RecommendForTarget(SelectedGpu);
         var profile = profileOverride ?? rec.Profile;
+        if (profileOverride == null && profile.MaxCompatibleMajor > rec.MaxCompatibleMajor)
+        {
+            StatusText = rec.Reason;
+            MessageBox.Show(rec.Reason, "无已知适配下载版本", MessageBoxButton.OK, MessageBoxImage.Information);
+            return false;
+        }
         string verTag = profile.VersionTag;
         _runCts = new CancellationTokenSource();
         IsRunning = true;
@@ -1435,6 +1445,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         if (isFfmpegMode)
         {
+            if (!_ffmpegLocator.HasRecommendedDownload)
+            {
+                if (_ffmpegLocator.HasCompleteToolchain)
+                    return MessageBox.Show($"{_ffmpegLocator.RecommendationReason}\n\n当前版本 {_ffmpegLocator.ShortVersionLabel} 尚未确认兼容。是否继续进行实际硬件测试？",
+                        "兼容性待确认", MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes;
+                MessageBox.Show(_ffmpegLocator.RecommendationReason, "无已知适配下载版本", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
             if (_ffmpegLocator.HasCompleteToolchain && !_ffmpegLocator.IsCompatibleWithTarget)
             {
                 var choice = PromptFfmpegMismatch != null
@@ -1462,7 +1480,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         else
         {
             var ans = MessageBox.Show(
-                $"检测到本机未安装完整的 FFmpeg / ffprobe 组件。\n\nWindows 原生引擎的「解码测试」需要 FFmpeg 生成多规格测试片源，编码/解码的 PSNR 客观画质校验也依赖 FFmpeg。\n\n• 点击「是」：立即自动下载 FFmpeg {recVer} 便携版并继续完整测试（推荐）\n• 点击「否」：跳过下载，继续运行（解码项无素材时将标为异常，编码跳过 PSNR）\n• 点击「取消」：取消本次测试",
+                $"检测到本机未安装完整的 FFmpeg / ffprobe 组件。\n\nWindows 原生引擎的「解码测试」需要 FFmpeg 生成多规格测试片源，编码/解码的 PSNR 客观画质校验也依赖 FFmpeg。\n\n• 点击「是」：立即自动下载 FFmpeg {recVer} 便携版并继续完整测试（推荐）\n• 点击「否」：跳过下载，继续运行（解码项无素材时将标为缺少组件或素材失败，编码跳过 PSNR）\n• 点击「取消」：取消本次测试",
                 "推荐自动下载 FFmpeg 组件", MessageBoxButton.YesNoCancel, MessageBoxImage.Information);
             if (ans == MessageBoxResult.Cancel) return false;
             if (ans == MessageBoxResult.Yes) return await DownloadFfmpegAsync();

@@ -571,7 +571,7 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
         if (cell.IsRealtime) await GetOptionsAsync(ct);
         if (cell.Target.IsSoftware) return true;
 
-        if (!await CheckTinyDecodeAsync(cell, options, log, ct)) return false;
+        if (!await CheckTinyDecodeAsync(cell, options, log, ct, nativeCaps)) return false;
 
         // For >1080p hardware cells, prune unsupported resolutions (e.g. 8K H.264) using cached source or 2-frame ephemeral clip
         if (cell.Width > 1920 || cell.Height > 1088)
@@ -911,10 +911,9 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
             if (!probeOk)
             {
                 cell.Supported = false;
-                cell.State = IsDriverVersionMismatchError(probeErr) ||
-                    (cell.IsBasic && probeErr.Contains("Invalid argument", StringComparison.OrdinalIgnoreCase))
-                    ? CellRunState.Error : CellRunState.Unsupported;
-                cell.Note = ExtractErrorReason(probeErr, "编码探针失败");
+                var failure = EncodeFailure(probeErr, "编码探针失败");
+                cell.State = failure.State;
+                cell.Note = failure.Reason;
                 return;
             }
 
@@ -1063,8 +1062,9 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
         if (runRes.Frames <= 0)
         {
             cell.Supported = false;
-            cell.State = cell.IsRealtime || IsDriverVersionMismatchError(runRes.StdErr) ? CellRunState.Error : CellRunState.Unsupported;
-            cell.Note = ExtractErrorReason(runRes.StdErr, "编码测速失败");
+            var failure = EncodeFailure(runRes.StdErr, "编码测速失败");
+            cell.State = cell.IsRealtime ? CellRunState.Error : failure.State;
+            cell.Note = failure.Reason;
             return;
         }
 
@@ -1646,7 +1646,7 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
             return $"FFmpeg 版本过高：{apiPart}{drvPart}，请下载兼容版 FFmpeg 或切原生引擎";
         }
         string[] lines = stderr.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-        string? hit = lines.FirstOrDefault(l => Regex.IsMatch(l, @"\[mpeg2_qsv @[^\]]+\].*(unsupported|not supported|Error initializing|Error querying)", RegexOptions.IgnoreCase)) ?? lines.LastOrDefault(l =>
+        string? hit = lines.FirstOrDefault(l => Regex.IsMatch(l, @"\[[\w]+_(?:qsv|nvenc|amf) @[^\]]+\].*(unsupported|not supported|Error initializing|Error querying)", RegexOptions.IgnoreCase)) ?? lines.LastOrDefault(l =>
             !l.Trim().Equals("Conversion failed!", StringComparison.OrdinalIgnoreCase) &&
             !l.Contains("Nothing was written into output file", StringComparison.OrdinalIgnoreCase) &&
             Regex.IsMatch(l, @"(Error|Invalid|Unsupported|Failed|Cannot|No capable|not supported)", RegexOptions.IgnoreCase));

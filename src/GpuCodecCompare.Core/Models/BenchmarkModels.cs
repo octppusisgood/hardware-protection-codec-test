@@ -368,12 +368,48 @@ public sealed class BenchCellResult
         }
     }
 
+    // Preserve the original diagnostic in Note and expose the actionable outcome in every report.
+    private string FailureLabel
+    {
+        get
+        {
+            bool Matches(params string[] terms) => terms.Any(term => Note.Contains(term, StringComparison.OrdinalIgnoreCase));
+
+            if (Matches("版本不兼容", "版本过高", "driver version", "Driver does not support the required", "minimum required Nvidia"))
+                return "驱动不兼容";
+            if (Matches("空间不足", "余量不足", "内存不足", "显存不足", "out of memory", "cannot allocate memory"))
+                return "资源不足";
+            if (Matches("超时", "timed out", "timeout")) return "测试超时";
+            if (Matches("未确认完整", "未确认输出足够", "缺少可验证的硬件输出", "未确认硬件输出", "回退软解"))
+                return "输出校验失败";
+            if (Matches("PSNR", "画面严重失真")) return "画质校验失败";
+            if (Matches("缺少 FFmpeg", "缺少 JM", "未找到可用的 FFmpeg", "未包含", "未安装", "cannot load", "unknown decoder", "unknown encoder", "unrecognized option", "missing tool"))
+                return "缺少组件";
+            if (Matches("未提供", "未配置", "尚未接入")) return "通路不可用";
+            if (Matches("素材", "样本", "片源")) return "素材失败";
+            if (Matches("缺少")) return "缺少组件";
+            if (Matches("device creation failed", "device removed", "device lost", "no device available", "no such device",
+                        "Error initializing the MFX session", "设备初始化", "创建 D3D11", "匹配到目标物理显卡"))
+                return "设备不可用";
+            if (Matches("Low power mode is unsupported", "编码模式")) return "编码模式被拒绝";
+            if (Matches("invalid video parameters", "Invalid argument", "invalid video configuration", "参数不匹配",
+                        "encoding parameters are not supported by the QSV runtime"))
+                return "参数被拒绝";
+            if (Matches("未完成", "并发会话不足", "输出中断", "输出提前停止"))
+                return "测量未完成";
+            if (Matches("编码探针", "编码测速", "encoder")) return "编码失败";
+            if (Matches("解码预检", "微型预筛", "分辨率预检", "解码通路", "decoder", "decoding"))
+                return "解码失败";
+            return "测试失败";
+        }
+    }
+
     public string SupportLabel => State switch
     {
         CellRunState.Pending => "未测试",
         CellRunState.Skipped => "已跳过",
         CellRunState.Running => "测试中",
-        CellRunState.Error => "异常",
+        CellRunState.Error => FailureLabel,
         _ when BelowTarget => SingleRateLabel,
         _ when Supported => "支持",
         _ when FormatDowngraded => "格式降级",

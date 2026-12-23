@@ -216,7 +216,18 @@ if (args.Length >= 2 && (args[0].Equals("--run", StringComparison.OrdinalIgnoreC
         opts.Resolutions = ["1080p", "8K"];
         opts.Combos = ["420-8", "420-10", "444-8", "444-10"];
     }
+    bool verdictAudit = args[0] == "--sweep" && args.Contains("--verdict-audit");
+    if (verdictAudit)
+    {
+        opts.Codecs = ["av1", "hevc"];
+        opts.Combos = ["420-10", "420-12"];
+        opts.CodecScope = true;
+        opts.PipelineMode = BenchPipelineMode.Basic;
+    }
     var plan = br.BuildMatrixPlan(gpu, opts);
+    if (verdictAudit)
+        plan = plan.Where(c => c.CodecKey == "av1" && c.Direction == CodecDirection.Decode ||
+            c.CodecKey == "hevc" && c.Direction == CodecDirection.Encode && c.ComboKey == "420-12").ToList();
     if (capacityAudit) plan = plan.Where(c => c.Direction == CodecDirection.Decode ? c.CodecKey == "vp9" && c.ComboKey == "420-8" : c.CodecKey == "h264" || c.ComboKey == "422-8").ToList();
     if (audit)
         plan = plan.Where(c => c.ResolutionName == "1080p"
@@ -920,9 +931,38 @@ downgrade.OutputPixelFormat = "";
 Assert(!downgrade.FormatDowngraded && downgrade.SupportLabel == "格式不符", "Missing output format cannot prove a downgrade");
 downgrade.OutputPixelFormat = "yuv420p";
 downgrade.State = CellRunState.Error;
-Assert(!downgrade.FormatDowngraded && downgrade.SupportLabel == "异常", "Error has priority over stale probe metadata");
+Assert(!downgrade.FormatDowngraded && downgrade.SupportLabel == "测试失败", "Error has priority over stale probe metadata");
 var errCell = new BenchCellResult { State = CellRunState.Error, Supported = false };
-Assert(errCell.SupportLabel == "异常", "BenchCellResult.SupportLabel distinguishes Error (异常) from Unsupported (不支持)");
+Assert(errCell.SupportLabel == "测试失败" && !errCell.HasVerdict, "Unclassified failure remains outside confirmed support verdicts");
+foreach (var (diagnostic, label) in new[]
+{
+    ("Process timed out (20000 ms)", "测试超时"),
+    ("out of memory", "资源不足"),
+    ("当前 FFmpeg 未包含 av1_qsv", "缺少组件"),
+    ("素材生成失败 (av1)", "素材失败"),
+    ("PSNR 校验失败", "画质校验失败"),
+    ("缺少可验证的硬件输出格式", "输出校验失败"),
+    ("Error initializing the MFX video decoder: invalid video parameters (-15)", "参数被拒绝"),
+    ("编码探针失败", "编码失败"),
+    ("[hevc_qsv] Low power mode is unsupported", "编码模式被拒绝"),
+    ("FFmpeg 版本过高", "驱动不兼容")
+})
+{
+    errCell.Note = diagnostic;
+    Assert(errCell.SupportLabel == label && !errCell.HasVerdict, $"Detailed test failure: {label}");
+}
+const string qsvInvalid = "Error initializing the MFX video decoder: invalid video parameters (-15)";
+Assert(FfmpegCodecEngine.RepeatedQsvParameterRejection(new(CellRunState.Error, $"首次：{qsvInvalid}；复核：{qsvInvalid}")) &&
+    !FfmpegCodecEngine.RepeatedQsvParameterRejection(new(CellRunState.Error, qsvInvalid)),
+    "Cross-check requires repeated explicit QSV parameter rejection");
+Assert(FfmpegCodecEngine.ConfirmsMissingDecodeProfile(new() { DecodeDetail = "驱动未暴露 D3D11 解码 Profile (AV1_VLD_12BIT_PROFILE2_420)" }) &&
+    !FfmpegCodecEngine.ConfirmsMissingDecodeProfile(new() { DecodeDetail = "未能通过 LUID/DXGI 索引匹配到目标物理显卡" }) &&
+    !FfmpegCodecEngine.ConfirmsMissingDecodeProfile(null),
+    "A missing hardware profile confirms rejection but device failure does not");
+Assert(FfmpegCodecEngine.EncodeFailure("Error initializing the MFX video encoder: unsupported (-3)", "编码探针失败").State == CellRunState.Unsupported &&
+    FfmpegCodecEngine.EncodeFailure("Invalid argument", "编码探针失败").State == CellRunState.Error &&
+    FfmpegCodecEngine.EncodeFailure("out of memory", "编码探针失败").State == CellRunState.Error,
+    "Encoding uses explicit capability rejection and preserves environmental errors");
 Assert(PowerTelemetryService.IsWarmupReason("Intel 能量计数器采样预热中") &&
        PowerTelemetryService.IsWarmupReason("等待 Intel 能量计数器更新") &&
        PowerTelemetryService.IsWarmupReason("Windows Energy Meter 采样预热中") &&
@@ -939,7 +979,9 @@ Assert(new[] { "9.0", "9.0.1", "9.0.2", "9.1" }.All(tag =>
        FfmpegAutoDownloader.AllProfiles.Count(p => p.VersionTag == tag &&
            p.Sha256?.Length == 64 && p.DownloadUrls.Any(url => url.EndsWith($"ffmpeg-{tag}-full_build.zip"))) == 1),
        "FFmpeg 9.x choices have matching Windows build URLs and checksums");
-Assert(FfmpegAutoDownloader.GetDownloadUrls().Count >= 3, "FfmpegAutoDownloader exposes multi-mirror official FFmpeg 8.0 URLs");
+Assert(FfmpegAutoDownloader.GetDownloadUrls(FfmpegAutoDownloader.Profile80).Count >= 3 &&
+       FfmpegAutoDownloader.GetDownloadUrls().SequenceEqual(FfmpegAutoDownloader.LatestProfile.DownloadUrls),
+    "Default download uses the latest catalog release and FFmpeg 8.0 retains its mirrors");
 Assert(FfmpegAutoDownloader.ParseNvidiaDriverVersion("32.0.15.8278") == 582.78 &&
        FfmpegAutoDownloader.ParseNvidiaDriverVersion("551.86") == 551.86,
     "FfmpegAutoDownloader.ParseNvidiaDriverVersion parses both WDDM registry and standard NVIDIA formats");
@@ -948,6 +990,29 @@ Assert(FfmpegAutoDownloader.RecommendForTarget(new GpuTargetInfo { Vendor = GpuV
        FfmpegAutoDownloader.RecommendForTarget(new GpuTargetInfo { Vendor = GpuVendor.Nvidia, DriverVersion = "31.0.15.3623" }).Profile.VersionTag == "6.1.1" &&
        FfmpegAutoDownloader.RecommendForTarget(new GpuTargetInfo { Vendor = GpuVendor.Nvidia, DriverVersion = "30.0.14.7414" }).Profile.VersionTag == "5.1.2",
     "FfmpegAutoDownloader.RecommendForTarget maps NVIDIA driver versions to compatible FFmpeg profiles");
+foreach (var vendor in new[] { GpuVendor.Amd, GpuVendor.Intel, GpuVendor.Software, GpuVendor.Unknown })
+{
+    var recommendation = FfmpegAutoDownloader.RecommendForTarget(new GpuTargetInfo { Vendor = vendor, DriverVersion = "31.0.12000.1" });
+    Assert(recommendation.Profile == FfmpegAutoDownloader.LatestProfile && recommendation.MaxCompatibleMajor == 99,
+        $"Latest catalog release is recommended for {vendor} without an NVIDIA-specific driver ceiling");
+}
+foreach (var (driver, tag, ceiling) in new[]
+{
+    ("610.00", "9.1", 9), ("32.0.16.1000", "9.1", 9), ("609.99", "8.0", 8),
+    ("570.00", "8.0", 8), ("569.99", "7.1.1", 7), ("551.75", "6.1.1", 6),
+    ("531.60", "5.1.2", 5), ("471.40", "5.1.2", 4), ("", "8.0", 8)
+})
+{
+    var recommendation = FfmpegAutoDownloader.RecommendForTarget(new GpuTargetInfo { Vendor = GpuVendor.Nvidia, DriverVersion = driver });
+    Assert(recommendation.Profile.VersionTag == tag && recommendation.MaxCompatibleMajor == ceiling,
+        $"NVIDIA driver compatibility boundary {driver}: {tag}/{ceiling}");
+}
+Assert(FfmpegLocator.InstalledVersionRank("FFmpeg 9.1-full_build") > FfmpegLocator.InstalledVersionRank("FFmpeg 9.0.2") &&
+       FfmpegLocator.InstalledVersionRank("FFmpeg 9.10") > FfmpegLocator.InstalledVersionRank("FFmpeg 9.2") &&
+       FfmpegLocator.InstalledVersionRank("FFmpeg 8.0") > FfmpegLocator.InstalledVersionRank("FFmpeg N-123-gabcdef"),
+    "Installed FFmpeg releases are ranked numerically and identified stable releases take priority over unknown builds");
+Assert(FfmpegLocator.IsVersionCompatible(9, 99) && !FfmpegLocator.IsVersionCompatible(null, 8),
+    "Non-NVIDIA hardware accepts newer versions; unidentified NVIDIA builds require compatibility confirmation");
 Assert(!FfmpegLocator.IsVersionCompatible(9, 8) && FfmpegLocator.IsVersionCompatible(8, 8) &&
        FfmpegCodecEngine.IsDriverVersionMismatchError("Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0"),
     "FfmpegLocator & FfmpegCodecEngine detect FFmpeg 9.x vs NVIDIA 582.xx driver incompatibility");
@@ -1004,7 +1069,7 @@ Assert(embeddedImgCount == 1, $"HTML report embeds exactly 1 unified merged dash
     incomplete.Rows[^1].RunContext!.Dispose();
     var totals = SummaryCalculator.SummarizeDirection(incomplete.Rows);
     Assert(totals.Total == 2 && totals.Supported == 1 && totals.Valid == 1 &&
-        totals.CompactText.Contains("2 项未完成") && totals.CompactText.Contains("1 项异常"),
+        totals.CompactText.Contains("2 项未完成") && totals.CompactText.Contains("1 项测试失败"),
         "Only tested verdicts contribute to basic coverage");
     var noVerdict = SummaryCalculator.SummarizeDirection(incomplete.Rows.Take(3));
     Assert(noVerdict.Total == 0 && noVerdict.CompactText.Contains("暂无有效判定") &&
@@ -1019,7 +1084,7 @@ Assert(embeddedImgCount == 1, $"HTML report embeds exactly 1 unified merged dash
     var lines = File.ReadAllLines(partialCsv);
     var html = File.ReadAllText(partialHtml);
     Assert(lines.Length == 6 && lines.Skip(1).Select(l => l.Split(',')[10]).SequenceEqual(
-        new[] { "未测试", "已跳过", "异常", "不支持", "支持" }) && lines.Skip(1).Take(3).All(l => l.Split(',')[11] == ""),
+        new[] { "未测试", "已跳过", "测试失败", "不支持", "支持" }) && lines.Skip(1).Take(3).All(l => l.Split(',')[11] == ""),
         "Partial CSV differentiates pending, cancelled, error, unsupported and supported");
     Assert(lines[0].Contains("GPU完整型号,GPU Device ID,CPU型号,操作系统版本,程序版本,构建编号,供电状态,测试开始时间,测试结束时间") &&
         lines[5].Contains("GPU Test,0x007B,\"Test, CPU\",Test OS,") && lines[5].Contains(BenchmarkSessionReport.BuildId) &&
@@ -1194,7 +1259,9 @@ if (locator.IsAvailable && !args.Contains("--offline"))
             Assert(ffAv1.Supported && ffAv1.Fps is > 30 && ffAv1.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode AV1 720p 4:2:0 passed on {ffHwGpu.ShortName} ({ffAv1.Fps:F1} FPS, PSNR={ffAv1.PsnrDb:F1} dB)");
         else
             Assert(!ffAv1.Supported, $"Live FFmpeg HW Decode AV1 720p 4:2:0 properly rejected on {ffHwGpu.ShortName}");
-        Assert(!ffAv1_12.Supported && ffAv1_12.State == CellRunState.Unsupported, $"Live FFmpeg HW Decode AV1 720p 12-bit properly rejected on {ffHwGpu.ShortName} ({ffAv1_12.Note})");
+        Assert(ffAv1_12.Supported ? ffAv1_12.Fps > 0 && ffAv1_12.PsnrDb >= 99 :
+            ffAv1_12.State == CellRunState.Unsupported || ffAv1_12.State == CellRunState.Error && !string.IsNullOrEmpty(ffAv1_12.Note),
+            $"Live FFmpeg HW Decode AV1 720p 12-bit reports an evidenced verdict or reason on {ffHwGpu.ShortName} ({ffAv1_12.SupportLabel}: {ffAv1_12.Note})");
 
         if (ffToolchainCompat && FfCapEnc("hevc", "420-8"))
         {
@@ -1207,8 +1274,9 @@ if (locator.IsAvailable && !args.Contains("--offline"))
             };
             var ffEnc12Engine = new FfmpegCodecEngine(locator, srcMgr);
             await ffEnc12Engine.RunCellAsync(enc12ProbeCell, new BenchOptions { EngineMode = BenchEngineMode.Ffmpeg, PipelineMode = BenchPipelineMode.GpuOnly, SpeedTier = BenchSpeedTier.Standard, EnablePowerSampling = false }, null, _ => { }, CancellationToken.None);
-            Assert(!enc12ProbeCell.Supported && enc12ProbeCell.State == CellRunState.Unsupported,
-                $"Live FFmpeg HW Encode HEVC 720p 12-bit rejects silent 10-bit downgrade on {ffHwGpu.ShortName} ({enc12ProbeCell.Note})");
+            Assert(enc12ProbeCell.Supported ? CodecCatalog.Combos["420-12"].MatchesProbeFormat(enc12ProbeCell.OutputPixelFormat) :
+                enc12ProbeCell.State == CellRunState.Unsupported || enc12ProbeCell.State == CellRunState.Error && !string.IsNullOrEmpty(enc12ProbeCell.Note),
+                $"Live FFmpeg HW Encode HEVC 720p 12-bit requires actual 12-bit output on {ffHwGpu.ShortName} ({enc12ProbeCell.SupportLabel}: {enc12ProbeCell.Note})");
 
             // Fix 1 + Fix 3 + Fix 4 live check: FFmpeg Standard 1080p HEVC 8-bit 4:2:0 encode uses VRAM zero-copy, normalized PSNR >= 34 dB, and invokes scoped power callback
             int scopeOpens = 0;

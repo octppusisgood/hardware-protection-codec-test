@@ -13,8 +13,7 @@ public sealed partial class FfmpegCodecEngine
     {
         const RegexOptions flags = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
         string[] lines = stderr.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-        string? environment = lines.FirstOrDefault(line => Regex.IsMatch(line,
-            @"timed out|cannot load|driver version|driver does not support|device creation failed|failed to (?:initiali[sz]e|create) (?:a |the )?(?:device|hardware device|MFX session)|no device available|no such device|out of memory|cannot allocate memory|unknown decoder|unrecognized option|device (?:lost|removed)|access denied", flags));
+        string? environment = FindEnvironmentFailure(lines);
         if (environment != null) return new(CellRunState.Error, ShortReason(environment));
 
         // QSV can report Invalid argument downstream of an explicit IO-surface rejection.
@@ -26,6 +25,32 @@ public sealed partial class FfmpegCodecEngine
         return new(CellRunState.Error, cause != null ? ShortReason(cause) : ExtractErrorReason(stderr, "未能验证硬件解码通路"));
 
         static string ShortReason(string line) => line.Length <= 180 ? line.Trim() : line[..180] + "…";
+    }
+
+    private static string? FindEnvironmentFailure(IEnumerable<string> lines) =>
+        lines.FirstOrDefault(line => Regex.IsMatch(line,
+            @"timed out|cannot load|driver version|driver does not support|device creation failed|failed to (?:initiali[sz]e|create) (?:a |the )?(?:device|hardware device|MFX session)|no device available|no such device|out of memory|cannot allocate memory|unknown (?:decoder|encoder)|unrecognized option|device (?:lost|removed)|access denied",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
+
+    internal static (CellRunState State, string Reason) EncodeFailure(string stderr, string stage)
+    {
+        if (IsDriverVersionMismatchError(stderr))
+            return (CellRunState.Error, ExtractErrorReason(stderr, stage));
+        var lines = stderr.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        var environment = FindEnvironmentFailure(lines);
+        if (environment != null) return (CellRunState.Error, $"{stage} · {environment.Trim()}");
+
+        var limit = lines.FirstOrDefault(line => Regex.IsMatch(line,
+            @"(?:error querying (?:encoder params|IO surface)|error initializing (?:the )?MFX (?:video )?encoder):\s*unsupported \(-3\)|unsupported (?:codec )?profile|(?:codec|profile|bit depth|chroma format|resolution) .*not supported by (?:the )?(?:hardware|device)|hardware does not support (?:the |this )?(?:codec|profile|format|resolution|encoding)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
+        if (limit != null) return (CellRunState.Unsupported, $"{stage} · {limit.Trim()}");
+
+        string reason = ExtractErrorReason(stderr, "未取得有效编码输出");
+        var parameters = lines.FirstOrDefault(line => line.Contains("encoding parameters are not supported by the QSV runtime",
+            StringComparison.OrdinalIgnoreCase));
+        if (parameters != null && !reason.Contains(parameters.Trim(), StringComparison.OrdinalIgnoreCase))
+            reason += $"；{parameters.Trim()}";
+        return (CellRunState.Error, $"{stage} · {reason}");
     }
 
     internal static DecodeProbeResult EvaluateProbe(int code, string progress, string stderr, int expectedFrames)
@@ -179,18 +204,27 @@ public sealed partial class FfmpegCodecEngine
         finally { await Task.WhenAll(jobs); }
     }
 
+    internal static bool RepeatedQsvParameterRejection(DecodeProbeResult result) =>
+        result.State == CellRunState.Error &&
+        Regex.Matches(result.Reason, @"Error initializing the MFX video decoder:\s*invalid video parameters \(-15\)",
+            RegexOptions.IgnoreCase).Count >= 2;
+
+    internal static bool ConfirmsMissingDecodeProfile(NativeCapabilityEntry? capability) =>
+        capability is { ProbeSkipped: false, D3d11DecodeSupported: false } &&
+        capability.DecodeDetail.StartsWith("驱动未暴露 D3D11 解码 Profile (", StringComparison.Ordinal);
+
     private async Task<bool> CheckTinyDecodeAsync(BenchCellResult cell, BenchOptions options,
-        Action<string> log, CancellationToken ct)
+        Action<string> log, CancellationToken ct, IReadOnlyList<NativeCapabilityEntry>? nativeCaps = null)
     {
         string key = $"{cell.Target.Key}|{cell.Target.LuidString}|{options.SourceFps}|{cell.CodecKey}|{cell.ComboKey}";
         if (_tinyDecodeCache.Contains(key)) return true;
         var source = await _sourceManager.EnsureSourceAsync(cell.CodecKey, 640, 360,
             options.SourceFps, cell.ComboKey, 12, log, ct);
-        return await CheckDecodeProbeAsync(cell, source, true, key, log, ct);
+        return await CheckDecodeProbeAsync(cell, source, true, key, log, ct, nativeCaps);
     }
 
     private async Task<bool> CheckDecodeProbeAsync(BenchCellResult cell, string source, bool tiny,
-        string key, Action<string> log, CancellationToken ct)
+        string key, Action<string> log, CancellationToken ct, IReadOnlyList<NativeCapabilityEntry>? nativeCaps = null)
     {
         var passed = tiny ? _tinyDecodeCache : _resDecodeHwProbeCache;
         if (passed.Contains(key)) return true;
@@ -239,6 +273,32 @@ public sealed partial class FfmpegCodecEngine
             passed.Add(key);
             return true;
         }
+        // A QSV parameter rejection alone can be a driver or FFmpeg interoperability issue.
+        // Confirm that the requested profile is absent in the same adapter's D3D11 capabilities.
+        if (cell.Target.Vendor == GpuVendor.Intel && RepeatedQsvParameterRejection(result))
+        {
+            var native = nativeCaps?.FirstOrDefault(c => c.CodecKey == cell.CodecKey &&
+                c.ComboKey == cell.ComboKey && c.ResolutionName == cell.ResolutionName);
+            if (native == null)
+            {
+                try
+                {
+                    var engine = new NativeMfCodecEngine(_sourceManager, _locator);
+                    native = (await engine.ProbeCapabilitiesAsync(cell.Target, [cell.CodecKey],
+                        [cell.ResolutionName], [cell.ComboKey], ct)).FirstOrDefault();
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    log($"  D3D11 能力交叉复核失败：{ex.Message}");
+                }
+            }
+            if (ConfirmsMissingDecodeProfile(native))
+            {
+                log($"  D3D11 能力交叉复核：{native!.DecodeDetail}");
+                result = new(CellRunState.Unsupported, $"{result.Reason}；D3D11 交叉复核：{native.DecodeDetail}");
+            }
+        }
+
         cell.State = result.State;
         cell.Supported = false;
         if (mismatchedOutput != null)

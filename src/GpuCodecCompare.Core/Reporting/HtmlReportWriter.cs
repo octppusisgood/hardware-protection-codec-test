@@ -147,7 +147,7 @@ public static class HtmlReportWriter
             string supTag = !r.HasVerdict && r.State != CellRunState.Error ? E(r.SupportLabel)
                 : r.BelowTarget ? $"<span style=\"background:#ffda55;color:#332600;font-weight:700;padding:2px 5px\">{E(r.SingleRateLabel)}</span>"
                 : r.State == CellRunState.Error
-                ? "<span style=\"color:#f59e0b;font-weight:700\">异常</span>"
+                ? $"<span style=\"color:#f59e0b;font-weight:700\">{E(r.SupportLabel)}</span>"
                 : r.FormatDowngraded ? $"<span class=\"downgrade\">{E(r.SupportLabel)}</span>"
                 : (r.Supported ? "<span class=\"ok\">支持</span>" : $"<span class=\"no\">{E(r.SupportLabel)}</span>");
             string engTag = r.Combined ? r.Target.EngineCountLabel : r.Target.IsSoftware ? "CPU" : (r.HwEngineCount > 0 ? $"×{r.HwEngineCount}" : "未知");

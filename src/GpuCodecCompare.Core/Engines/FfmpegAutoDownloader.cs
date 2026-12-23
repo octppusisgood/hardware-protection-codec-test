@@ -22,16 +22,17 @@ public sealed record FfmpegVersionProfile(
 
 public static class FfmpegAutoDownloader
 {
-    public const string DefaultSha256 = "48ca5e824d2660a94f89fd55287b7c35129b55bbe680c4330efeed5269c4820f";
+    public const string DefaultSha256 = "f9a83be8f97b8989a223a15e4af234accd0842bacf7c126af5a3aae759785e48";
+    private const string Profile80Sha256 = "48ca5e824d2660a94f89fd55287b7c35129b55bbe680c4330efeed5269c4820f";
 
     private static FfmpegVersionProfile Release9(string version, long asset, string sha256) =>
-        new(version, 9, 610.00, "NVENC", [
+        new(version, 9, 610.00, "NVENC 13.1", [
             $"https://github.com/GyanD/codexffmpeg/releases/download/{version}/ffmpeg-{version}-full_build.zip",
             $"https://api.github.com/repos/GyanD/codexffmpeg/releases/assets/{asset}"
         ], sha256);
 
     public static readonly FfmpegVersionProfile Profile91 = Release9("9.1", 770807294,
-        "f9a83be8f97b8989a223a15e4af234accd0842bacf7c126af5a3aae759785e48");
+        DefaultSha256);
     public static readonly FfmpegVersionProfile Profile902 = Release9("9.0.2", 576200790,
         "759d0a9831c436a0eb331ad36f236c06cb04aaa0005da46571f0e9d3d9206f6b");
     public static readonly FfmpegVersionProfile Profile901 = Release9("9.0.1", 511432320,
@@ -50,7 +51,7 @@ public static class FfmpegAutoDownloader
             "https://api.github.com/repos/GyanD/codexffmpeg/releases/assets/285130352",
             "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.0-full_build.zip"
         ],
-        Sha256: DefaultSha256);
+        Sha256: Profile80Sha256);
 
     public static readonly FfmpegVersionProfile Profile71 = new(
         VersionTag: "7.1.1",
@@ -94,6 +95,8 @@ public static class FfmpegAutoDownloader
         Profile51
     ];
 
+    public static FfmpegVersionProfile LatestProfile => AllProfiles.MaxBy(p => Version.Parse(p.VersionTag))!;
+
     public static double? ParseNvidiaDriverVersion(string? rawDriverVersion)
     {
         if (string.IsNullOrWhiteSpace(rawDriverVersion)) return null;
@@ -121,22 +124,35 @@ public static class FfmpegAutoDownloader
     public static (FfmpegVersionProfile Profile, int MaxCompatibleMajor, double? NvidiaDriverVersion, string Reason) RecommendForTarget(GpuTargetInfo? target)
     {
         if (target == null || target.Vendor != GpuVendor.Nvidia)
-            return (Profile80, 99, null, "非 NVIDIA 显卡，推荐 FFmpeg 8.0 完整版");
+        {
+            // AMF and VPL depend on the installed vendor runtime. Neither has a universal
+            // FFmpeg major-version ceiling derived from the Windows display driver number.
+            string vendor = target?.Vendor switch
+            {
+                GpuVendor.Amd => "AMD AMF/D3D11",
+                GpuVendor.Intel => "Intel QSV/oneVPL",
+                GpuVendor.Software => "CPU 软件编解码",
+                _ => "通用"
+            };
+            string driver = string.IsNullOrWhiteSpace(target?.DriverVersion) ? "" : $" · 驱动 {target.DriverVersion}";
+            return (LatestProfile, 99, null,
+                $"{vendor}{driver}，推荐最新 FFmpeg {LatestProfile.VersionTag} 完整版，硬件通路由启动预检验证");
+        }
 
         double? nvVer = ParseNvidiaDriverVersion(target.DriverVersion);
         if (!nvVer.HasValue)
-            return (Profile80, 8, null, "未能识别 NVIDIA 驱动版本号，默认推荐 FFmpeg 8.0");
+            return (Profile80, Profile80.MaxCompatibleMajor, null,
+                "未能识别 NVIDIA 驱动版本号，暂按 FFmpeg 8.x 兼容范围推荐，硬件通路由启动预检验证");
 
         double v = nvVer.Value;
-        if (v >= 610.00)
-            return (Profile80, 9, v, $"NVIDIA 驱动 {v:F2} 支持 FFmpeg 9.x / 8.x（默认推荐 FFmpeg 8.0）");
-        if (v >= 570.00)
-            return (Profile80, 8, v, $"NVIDIA 驱动 {v:F2} 最高兼容 FFmpeg 8.x（NVENC 13.0），不兼容 FFmpeg 9.x");
-        if (v >= 551.76)
-            return (Profile71, 7, v, $"NVIDIA 驱动 {v:F2} 最高兼容 FFmpeg 7.1（NVENC 12.2）");
-        if (v >= 531.61)
-            return (Profile61, 6, v, $"NVIDIA 驱动 {v:F2} 最高兼容 FFmpeg 6.1（NVENC 12.1）");
-        return (Profile51, 5, v, $"老旧 NVIDIA 驱动 {v:F2} 最高兼容 FFmpeg 5.1（NVENC 11.1）");
+        // Each managed download carries the minimum driver for its NVENC SDK.
+        var profile = AllProfiles.Where(p => v >= p.MinNvidiaDriver).MaxBy(p => Version.Parse(p.VersionTag));
+        if (profile == null)
+            return (Profile51, 4, v,
+                $"NVIDIA 驱动 {v:F2} 低于已收录的最旧 FFmpeg {Profile51.VersionTag} 所需驱动 {Profile51.MinNvidiaDriver:F2}，需使用旧版工具或更新驱动");
+
+        return (profile, profile.MaxCompatibleMajor, v,
+            $"NVIDIA 驱动 {v:F2}，推荐最新兼容 FFmpeg {profile.VersionTag}（{profile.NvencApiLabel}）");
     }
 
     public static IReadOnlyList<string> GetDownloadUrls(FfmpegVersionProfile? profile = null)
@@ -148,7 +164,7 @@ public static class FfmpegAutoDownloader
             if (list.Length > 0) return list;
         }
 
-        return (profile ?? Profile80).DownloadUrls;
+        return (profile ?? LatestProfile).DownloadUrls;
     }
 
     public static Task<(bool Ok, string Message)> DownloadAndInstallAsync(
@@ -170,6 +186,9 @@ public static class FfmpegAutoDownloader
     {
         var rec = RecommendForTarget(target);
         var profile = profileOverride ?? rec.Profile;
+        if (profileOverride == null && profile.MaxCompatibleMajor > rec.MaxCompatibleMajor)
+            return (false, rec.Reason);
+
         bool hasCustomUrl = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AUTO_FFMPEG_URL"));
         bool verifyHash = !hasCustomUrl && !string.IsNullOrEmpty(profile.Sha256);
         var urls = GetDownloadUrls(profile);

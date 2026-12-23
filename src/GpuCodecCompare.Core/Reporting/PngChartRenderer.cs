@@ -306,7 +306,7 @@ public static class PngChartRenderer
                 else if (cell.State == CellRunState.Error)
                 {
                     dc.DrawRectangle(errBg, errBorderPen, cellRect);
-                    DrawTextInRect(dc, "异常", YaHeiBold, 12, errFg, cellRect, TextAlignment.Center);
+                    DrawTextInRect(dc, cell.SupportLabel, YaHeiBold, 12, errFg, cellRect, TextAlignment.Center);
                 }
                 else if (cell.BelowTarget)
                 {
@@ -369,7 +369,7 @@ public static class PngChartRenderer
         DrawTextInRect(dc, "不支持", YaHeiRegular, 11.5, textSecondary, new Rect(tx + 168, fy, 60, 22), TextAlignment.Left);
 
         dc.DrawRectangle(errBg, errBorderPen, new Rect(tx + 234, fy + 4, 12, 12));
-        DrawTextInRect(dc, "异常 / 缺素材", YaHeiRegular, 11.5, textSecondary, new Rect(tx + 252, fy, 110, 22), TextAlignment.Left);
+        DrawTextInRect(dc, "测试失败", YaHeiRegular, 11.5, textSecondary, new Rect(tx + 252, fy, 110, 22), TextAlignment.Left);
 
         int footerStart = 370;
         if (report.Rows.Any(r => r.FormatDowngraded))

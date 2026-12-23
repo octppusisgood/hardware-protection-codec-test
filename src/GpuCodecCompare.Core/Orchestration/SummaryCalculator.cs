@@ -121,7 +121,7 @@ public static class SummaryCalculator
             int errors = rows.Count(r => r.State == CellRunState.Error);
             int incomplete = rows.Count - total - errors;
             if (incomplete > 0) excluded += $" · {incomplete} 项未完成";
-            if (errors > 0) excluded += $" · {errors} 项异常";
+            if (errors > 0) excluded += $" · {errors} 项测试失败";
         }
         string compact = basic
             ? (total == 0 ? "暂无有效判定" : valid.Count > 0 ? $"支持 {supCount}/{total} · 稳态几何平均 {GeoMean(valid.Select(r => r.Fps)):0.0} FPS" : $"支持 {supCount}/{total}") + excluded
