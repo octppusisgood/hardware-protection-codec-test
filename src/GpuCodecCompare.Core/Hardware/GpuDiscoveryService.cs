@@ -12,7 +12,7 @@ public static class GpuDiscoveryService
         @"(Microsoft Basic Display|Remote Display|Virtual Display|Parsec|IddSample|Sunshine|DeskIn|ToDesk|AnyDesk|TeamViewer|Citrix|VMware|VirtualBox|Hyper-V|RdpIdd|Spacedesk|LuminonCore|Meta Virtual|Oculus Virtual|VDD)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    public static List<GpuTargetInfo> DiscoverTargets(bool includeSoftwareFallback = true)
+    public static List<GpuTargetInfo> DiscoverTargets(bool includeSoftwareFallback = true, bool queryEngineCounts = true)
     {
         var targets = new List<GpuTargetInfo>();
         var dxgiList = Reader.ListDxgiAdapters();
@@ -56,7 +56,7 @@ public static class GpuDiscoveryService
 
             string shortName = CodecCatalog.GetGpuShortName(d.Name);
             string arch = vendor == GpuVendor.Nvidia ? OfficialNvidiaMatrix.GetArchitecture(d.Name) : "";
-            var engCounts = Reader.GetCodecEngineCounts(d.LuidLow, d.LuidHigh, d.LuidString);
+            var engCounts = queryEngineCounts ? Reader.GetCodecEngineCounts(d.LuidLow, d.LuidHigh, d.LuidString) : new HardwareEngineCounts();
 
             targets.Add(new GpuTargetInfo
             {
@@ -79,7 +79,8 @@ public static class GpuDiscoveryService
                 OfficialArch = arch,
                 DecodeEngineCount = engCounts.DecodeEngines,
                 EncodeEngineCount = engCounts.EncodeEngines,
-                VideoProcessingEngineCount = engCounts.VideoProcessingEngines
+                VideoProcessingEngineCount = engCounts.VideoProcessingEngines,
+                EngineCountSource = engCounts.Source
             });
         }
 
@@ -99,6 +100,16 @@ public static class GpuDiscoveryService
         }
 
         return targets;
+    }
+
+    public static void DetectEngineCounts(GpuTargetInfo target)
+    {
+        if (target.IsSoftware) return;
+        var counts = Reader.GetCodecEngineCounts(target.LuidLow, target.LuidHigh, target.LuidString);
+        target.DecodeEngineCount = counts.DecodeEngines;
+        target.EncodeEngineCount = counts.EncodeEngines;
+        target.VideoProcessingEngineCount = counts.VideoProcessingEngines;
+        target.EngineCountSource = counts.Source;
     }
 
     public static string GetCpuModelName()

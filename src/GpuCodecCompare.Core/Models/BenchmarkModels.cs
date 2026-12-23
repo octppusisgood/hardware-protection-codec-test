@@ -130,9 +130,14 @@ public sealed class GpuTargetInfo
     public string LuidString { get; init; } = "";
     public string DriverVersion { get; init; } = "";
     public string OfficialArch { get; init; } = "";
-    public int DecodeEngineCount { get; init; } = 1;
-    public int EncodeEngineCount { get; init; } = 1;
-    public int VideoProcessingEngineCount { get; init; }
+    public int DecodeEngineCount { get; set; }
+    public int EncodeEngineCount { get; set; }
+    public int VideoProcessingEngineCount { get; set; }
+    public string EngineCountSource { get; set; } = "";
+    public string StartupFfmpegVersion { get; set; } = "";
+    public List<StartupCodecCapability> StartupCapabilities { get; } = [];
+    public List<NativeCapabilityEntry> StartupNativeCapabilities { get; } = [];
+    public string EngineCountTooltip => IsSoftware ? "CPU 软件编解码" : $"驱动可见的编解码节点数量 · {EngineCountSource}\n≥1 表示实际硬件通路已验证，但节点数量尚未确认。";
 
     public string VideoMemoryLabel => IsSoftware
         ? "CPU 内存"
@@ -140,10 +145,17 @@ public sealed class GpuTargetInfo
             ? $"{VideoMemoryBytes / (1024.0 * 1024 * 1024):0.#} GB"
             : "—";
 
-    public string EngineCountLabel => IsSoftware ? "CPU" : $"{DecodeEngineCount} 解 / {EncodeEngineCount} 编";
+    public string DecodeEngineCountLabel => DecodeEngineCount > 0 ? DecodeEngineCount.ToString() :
+        StartupCapabilities.Any(c => c.FfmpegDecodeSupported) ? "≥1" : "?";
+    public string EncodeEngineCountLabel => EncodeEngineCount > 0 ? EncodeEngineCount.ToString() :
+        StartupCapabilities.Any(c => c.FfmpegEncodeSupported) ? "≥1" : "?";
+    public string EngineCountLabel => IsSoftware ? "CPU" : $"{DecodeEngineCountLabel} 解 / {EncodeEngineCountLabel} 编";
+
+    public int GetDetectedEngineCount(CodecDirection direction) =>
+        IsSoftware ? 0 : (direction == CodecDirection.Decode ? DecodeEngineCount : EncodeEngineCount);
 
     public int GetEngineCount(CodecDirection direction) =>
-        IsSoftware ? 0 : (direction == CodecDirection.Decode ? Math.Max(1, DecodeEngineCount) : Math.Max(1, EncodeEngineCount));
+        IsSoftware ? 0 : Math.Max(1, GetDetectedEngineCount(direction));
 
     public bool IsLikelyIntegrated
     {
@@ -173,7 +185,7 @@ public sealed class GpuTargetInfo
             }
             if (DecodeEngineCount > 1 || EncodeEngineCount > 1)
             {
-                parts.Add($"{DecodeEngineCount}解/{EncodeEngineCount}编");
+                parts.Add(EngineCountLabel.Replace(" ", ""));
             }
             if (VideoMemoryBytes > 0)
             {
@@ -206,7 +218,7 @@ public sealed class BenchOptions
         set => _sourceFps = value;
     }
     public int TargetStreamFps { get; set; } = 30;
-    public List<string> Codecs { get; set; } = ["h264", "hevc", "vp9", "av1"];
+    public List<string> Codecs { get; set; } = [.. CodecCatalog.DefaultSoloCodecs];
     public List<string> Resolutions { get; set; } = ["720p", "1080p", "4K", "8K"];
     public List<string> Combos { get; set; } = ["420-8", "420-10", "420-12", "422-8", "422-10", "422-12", "444-8", "444-10", "444-12"];
     public bool IncludeDecode { get; set; } = true;
@@ -306,6 +318,16 @@ public sealed record FullLoadMetrics(
 
 public sealed class BenchCellResult
 {
+    internal bool RejectUnavailableTestFormat()
+    {
+        string? reason = CodecCatalog.GetUnavailableTestReason(CodecKey, ComboKey, Width, Height);
+        if (reason == null) return false;
+        Supported = false;
+        State = CellRunState.Skipped;
+        Note = reason;
+        return true;
+    }
+
     public string Id { get; init; } = "";
     public GpuTargetInfo Target { get; init; } = new();
     public BenchEngineMode EngineMode { get; init; }
@@ -337,7 +359,7 @@ public sealed class BenchCellResult
     {
         get
         {
-            if (!IsBasic || !FormatMismatch || Supported || State != CellRunState.Unsupported ||
+            if (!FormatMismatch || Supported || State != CellRunState.Unsupported ||
                 !CodecCatalog.Combos.TryGetValue(ComboKey, out var requested)) return false;
             var actual = CodecCatalog.Combos.Values.FirstOrDefault(c => c.MatchesProbeFormat(OutputPixelFormat));
             // The catalog orders chroma as 420 < 422 < 444. Unknown output is not evidence of a downgrade.
@@ -355,7 +377,7 @@ public sealed class BenchCellResult
         _ when BelowTarget => SingleRateLabel,
         _ when Supported => "支持",
         _ when FormatDowngraded => "格式降级",
-        _ when IsBasic && FormatMismatch => "格式不符",
+        _ when FormatMismatch => "格式不符",
         _ => "不支持"
     };
     public string InferredBy { get; set; } = "";
@@ -403,13 +425,15 @@ public sealed class BenchCellResult
 
     internal SteadyMeasurement Measurement { get; set; } = new(false, false);
     public double? EngineUsage { get; set; }
+    public string EngineUsageSource { get; set; } = "";
+    public bool EngineUsageVerified { get; set; }
     public double? SlowestFps { get; set; }
     public List<LoadPoint> CapacityPoints { get; } = [];
     public List<LoadPoint> LoadPoints { get; } = [];
     public IEnumerable<LoadPoint> AllPoints => CapacityPoints.Concat(LoadPoints);
     public bool IsRealtime => PipelineMode == BenchPipelineMode.RealtimeCapacity;
     public bool IsBasic => PipelineMode == BenchPipelineMode.Basic && !StressTest;
-    public bool LoadVerified => FullLoad?.Verified ?? EngineUsage >= 95;
+    public bool LoadVerified => FullLoad?.Verified ?? (EngineUsageVerified && EngineUsage >= 95);
     public string LoadMarker => Unconfirmed ? "†" : StressTest ? (FullLoad is { Verified: false } ? "*" : "") : !IsBasic && LoadPoints.Count > 0 && !LoadVerified ? "*" : "";
     public bool AddCapacityStep(LoadPoint step)
     {
@@ -427,7 +451,7 @@ public sealed class BenchCellResult
     public string StreamLabel => BelowTarget ? SingleRateLabel : Combined && FullLoad != null ? FullLoad.Streams : StressTest && Fps.HasValue ? $"{ConcurrentStreams} 路" : SmoothStreamCount is not int count ? "—"
         : $"{(CapacityPoints.Count == 0 ? "估" : IsStreamLowerBound ? "≥" : "")}{count} 路";
     public string LoadDescription => EngineUsage is double usage
-        ? $"同类引擎最低占用均值 {usage:0.#}%（含其他进程）" : "同类引擎读数不全";
+        ? $"媒体引擎最低占用均值 {usage:0.#}% · {EngineUsageSource}" : "媒体引擎占用率未确认";
     public string PowerLabel => PowerAvgW is > 0
         ? $"{(Target.IsSoftware ? "CPU " : HasSharedPackageWall ? "共享 " : "")}{PowerAvgW:0.##} W"
         : PowerIssue == "未开启" ? "功耗未开启" : "功耗 —";
@@ -458,6 +482,8 @@ public sealed class BenchCellResult
         Fps = round.Fps;
         SlowestFps = round.SlowestFps;
         EngineUsage = round.EngineUsage;
+        EngineUsageSource = round.EngineUsageSource;
+        EngineUsageVerified = round.EngineUsageVerified;
         EncodeUsage = round.EncodeUsage;
         DecodeUsage = round.DecodeUsage;
         FullLoad = round.FullLoad;
@@ -521,10 +547,13 @@ public sealed class BenchCellResult
             if (Supported) return;
         }
         if (HwEngineCount <= 0 && !Target.IsSoftware)
-            HwEngineCount = Target.GetEngineCount(Direction);
+            HwEngineCount = Target.GetDetectedEngineCount(Direction);
 
         if (!Supported)
         {
+            EngineUsage = EncodeUsage = DecodeUsage = null;
+            EngineUsageSource = "";
+            EngineUsageVerified = false;
             Frames = 0;
             ElapsedSeconds = 0;
             Fps = null;
@@ -603,6 +632,10 @@ public sealed class BenchCellResult
     }
 }
 
+public sealed record StartupCodecCapability(string CodecKey, string ComboKey, bool FfmpegDecodeSupported,
+    bool FfmpegEncodeSupported, bool NativeDecodeSupported, bool NativeEncodeSupported, string DecodeDetail, string EncodeDetail,
+    string NativeDetail);
+
 public sealed class NativeCapabilityEntry
 {
     public string CodecKey { get; init; } = "";
@@ -610,6 +643,9 @@ public sealed class NativeCapabilityEntry
     public string ResolutionName { get; init; } = "";
     public string ComboKey { get; init; } = "";
     public string ComboDisplay { get; init; } = "";
+    public bool ProbeSkipped { get; init; }
+    public string DecodeStatus => ProbeSkipped ? "未检测" : D3d11DecodeSupported ? "支持" : "不支持";
+    public string EncodeStatus => ProbeSkipped ? "未检测" : MfHwEncodeSupported ? "支持" : "不支持";
     public bool D3d11DecodeSupported { get; init; }
     public string D3d11ProfileName { get; init; } = "";
     public bool MfHwEncodeSupported { get; init; }

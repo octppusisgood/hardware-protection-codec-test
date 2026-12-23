@@ -68,6 +68,117 @@ public sealed partial class FfmpegCodecEngine
         return second with { Reason = $"首次：{first.Reason}；复核：{second.Reason}" };
     }
 
+    // Startup checks use real compressed frames and explicitly bound hardware devices.
+    // They only establish a usable route for the sampled format; the benchmark verifies each full specification separately.
+    public async Task<(bool Decode, bool Encode, string DecodeDetail, string EncodeDetail)> ProbeStartupFormatAsync(
+        GpuTargetInfo target, string codecKey, string comboKey, CancellationToken ct)
+    {
+        if (target.IsSoftware || !_locator.HasCompatibleToolchain)
+            return (false, false, "FFmpeg 硬件通路未检测（缺少兼容工具链）", "FFmpeg 硬件通路未检测（缺少兼容工具链）");
+
+        const int width = 640, height = 360, frames = 8;
+        var combo = CodecCatalog.Combos[comboKey];
+        var options = new BenchOptions { SourceFps = 30 };
+        bool decode = false, encode = false;
+        string decodeDetail = "当前 FFmpeg 未提供硬件解码路径";
+        string encodeDetail = "当前 FFmpeg 未提供硬件编码路径";
+
+        var decCell = new BenchCellResult { Target = target, CodecKey = codecKey, ComboKey = comboKey,
+            Width = width, Height = height, Direction = CodecDirection.Decode };
+        if (!string.IsNullOrEmpty(GetDecoderDisplayName(target, codecKey)))
+        {
+            try
+            {
+                if (await CheckComponentAsync(decCell, ct))
+                {
+                    string source = await _sourceManager.EnsureSourceAsync(codecKey, width, height, 30, comboKey, 12, null, ct);
+                    var args = BuildDecodeArgs(target, codecKey, source, true, frames);
+                    args.InsertRange(0, ["-progress", "pipe:1"]);
+                    var (exit, progress, error) = await SourceMediaManager.RunProcessAsync(_locator.FfmpegPath!, args, 10_000, ct);
+                    var result = EvaluateProbe(exit, progress, error, frames);
+                    decode = result.State == CellRunState.Supported;
+                    decodeDetail = decode ? "已输出硬件解码帧" : result.Reason;
+                }
+                else decodeDetail = decCell.Note;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { decodeDetail = ex.Message; }
+        }
+
+        var encCell = new BenchCellResult { Target = target, CodecKey = codecKey, ComboKey = comboKey,
+            Width = width, Height = height, Direction = CodecDirection.Encode };
+        if (!string.IsNullOrEmpty(GetEncoderName(target, codecKey, comboKey)))
+        {
+            string output = Path.Combine(_sourceManager.RunDir, $"startup_{Guid.NewGuid():N}.mkv");
+            try
+            {
+                if (await CheckComponentAsync(encCell, ct))
+                {
+                    var args = new List<string> { "-hide_banner", "-y", "-nostdin", "-nostats" };
+                    args.AddRange(BuildEncodeHwDeviceArgs(target));
+                    args.AddRange(["-f", "lavfi", "-i", $"testsrc2=s={width}x{height}:r=30,format={combo.FfmpegPixFmt}", "-frames:v", frames.ToString()]);
+                    var uploadPix = GetHwUploadPixFmt(target.Vendor, comboKey);
+                    if (target.Vendor == GpuVendor.Amd && uploadPix != null)
+                        args.AddRange(["-vf", BuildVramUploadFilter(target.Vendor, uploadPix)]);
+                    else args.AddRange(["-pix_fmt", GetNonZeroCopyInputPixFmt(target.Vendor, combo)]);
+                    args.AddRange(BuildEncoderCodecArgs(target, codecKey, comboKey, width, height, options));
+                    args.AddRange(["-f", "matroska", output]);
+                    var (exit, _, error) = await SourceMediaManager.RunProcessAsync(_locator.FfmpegPath!, args, 10_000, ct);
+                    var info = exit == 0 ? await _sourceManager.ProbeVideoInfoAsync(output, ct, true) : null;
+                    encode = info != null && SourceMediaManager.ValidClip(info, codecKey, combo, width, height, 30, frames);
+                    encodeDetail = encode ? "已验证硬件编码码流" : exit == 0 ? $"未验证请求输出格式（实测 {info?.PixFmt ?? "未知"}）" : ExtractErrorReason(error, "硬件编码探针失败");
+                }
+                else encodeDetail = encCell.Note;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { encodeDetail = ex.Message; }
+            finally { try { File.Delete(output); } catch { } }
+        }
+        return (decode, encode, decodeDetail, encodeDetail);
+    }
+
+    public async Task SampleActiveEnginesAsync(GpuTargetInfo target, Action sample, CancellationToken ct)
+    {
+        if (target.IsSoftware || !_locator.HasCompatibleToolchain) return;
+        var jobs = new List<Task<(int ExitCode, string StdOut, string StdErr)>>();
+        var options = new BenchOptions { SourceFps = 30 };
+        // Activate two sessions in an unresolved direction before reading performance-counter nodes.
+        var decode = target.StartupCapabilities.FirstOrDefault(c => c.FfmpegDecodeSupported);
+        var encode = target.StartupCapabilities.FirstOrDefault(c => c.FfmpegEncodeSupported);
+        if (target.DecodeEngineCount <= 1 && decode != null)
+        {
+            string source = await _sourceManager.EnsureSourceAsync(decode.CodecKey, 640, 360, 30, decode.ComboKey, 12, null, ct);
+            for (int i = 0; i < 2; i++)
+            {
+                var args = BuildDecodeArgs(target, decode.CodecKey, source, true, 90);
+                args.InsertRange(args.IndexOf("-i"), ["-re", "-stream_loop", "-1"]);
+                jobs.Add(SourceMediaManager.RunProcessAsync(_locator.FfmpegPath!, args, 8_000, ct));
+            }
+        }
+        if (target.EncodeEngineCount <= 1 && encode != null)
+        {
+            var combo = CodecCatalog.Combos[encode.ComboKey];
+            for (int i = 0; i < 2; i++)
+            {
+                var args = new List<string> { "-hide_banner", "-nostdin", "-nostats" };
+                args.AddRange(BuildEncodeHwDeviceArgs(target));
+                args.AddRange(["-re", "-f", "lavfi", "-i", $"testsrc2=s=640x360:r=30,format={combo.FfmpegPixFmt}", "-frames:v", "90"]);
+                var uploadPix = GetHwUploadPixFmt(target.Vendor, encode.ComboKey);
+                if (target.Vendor == GpuVendor.Amd && uploadPix != null)
+                    args.AddRange(["-vf", BuildVramUploadFilter(target.Vendor, uploadPix)]);
+                else args.AddRange(["-pix_fmt", GetNonZeroCopyInputPixFmt(target.Vendor, combo)]);
+                args.AddRange(BuildEncoderCodecArgs(target, encode.CodecKey, encode.ComboKey, 640, 360, options));
+                args.AddRange(["-f", "null", "-"]);
+                jobs.Add(SourceMediaManager.RunProcessAsync(_locator.FfmpegPath!, args, 8_000, ct));
+            }
+        }
+        if (jobs.Count == 0) return;
+        try
+        {
+            await Task.Delay(750, ct);
+            sample();
+        }
+        finally { await Task.WhenAll(jobs); }
+    }
+
     private async Task<bool> CheckTinyDecodeAsync(BenchCellResult cell, BenchOptions options,
         Action<string> log, CancellationToken ct)
     {
@@ -87,6 +198,7 @@ public sealed partial class FfmpegCodecEngine
         int frames = tiny ? 8 : 2;
         var args = BuildDecodeArgs(cell.Target, cell.CodecKey, source, zeroCopy: true, maxFrames: frames);
         args.InsertRange(0, ["-progress", "pipe:1"]);
+        string? mismatchedOutput = null;
         var result = await VerifyProbeAsync(async () =>
         {
             var (exit, progress, stderr) = await SourceMediaManager.RunProcessAsync(
@@ -98,8 +210,26 @@ public sealed partial class FfmpegCodecEngine
             string decoder = CodecCatalog.Codecs[cell.CodecKey].SwDecoder;
             var pix = GetHwDecodeDownloadPixFmt(cell.Target.Vendor, cell.ComboKey);
             double? psnr = await MeasureDecodePairPsnrAsync(_locator.FfmpegPath!, source, hw,
-                ["-c:v", decoder], 6, 20_000, ct, pix, requireHwDownload: true);
-            if (psnr == null || double.IsNaN(psnr.Value)) return new(CellRunState.Error, "PSNR 校验异常或超时");
+                ["-c:v", decoder], 6, 20_000, ct, pix, requireHwDownload: true, jpegFullRange: cell.CodecKey == "mjpeg");
+            if (psnr == null || double.IsNaN(psnr.Value))
+            {
+                // A JPEG hardware decoder may accept a 422/444 bitstream but expose only a 420 surface.
+                // Confirm actual hardware download before recording a format downgrade.
+                if (cell.CodecKey == "mjpeg" && CodecCatalog.Combos[cell.ComboKey].ChromaKey != "420")
+                {
+                    var formatProbe = new List<string> { "-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:1" };
+                    formatProbe.AddRange(hw);
+                    formatProbe.AddRange(["-i", source, "-vf", "hwdownload,format=nv12", "-frames:v", "6", "-an", "-f", "null", "-"]);
+                    var (formatExit, formatProgress, _) = await SourceMediaManager.RunProcessAsync(_locator.FfmpegPath!, formatProbe, 20_000, ct);
+                    var counts = Regex.Matches(formatProgress, @"(?m)^frame=\s*(\d+)");
+                    if (formatExit == 0 && counts.Count > 0 && int.TryParse(counts[^1].Groups[1].Value, out int outputFrames) && outputFrames >= 6)
+                    {
+                        mismatchedOutput = "nv12";
+                        return new(CellRunState.Unsupported, "硬件解码实际输出 NV12 (4:2:0 8-bit)，与请求色度不匹配");
+                    }
+                }
+                return new(CellRunState.Error, "PSNR 校验异常或超时");
+            }
             if (psnr < 32) return new(CellRunState.Error, $"硬解输出画面严重失真（PSNR {psnr:F1} dB）");
             return probe;
         }, log, ct);
@@ -111,6 +241,11 @@ public sealed partial class FfmpegCodecEngine
         }
         cell.State = result.State;
         cell.Supported = false;
+        if (mismatchedOutput != null)
+        {
+            cell.FormatMismatch = true;
+            cell.OutputPixelFormat = mismatchedOutput;
+        }
         string stage = tiny ? "微型预筛（640×360）" : $"{cell.ResolutionName} 分辨率预检";
         cell.Note = $"{stage}未通过。{result.Reason}";
         return false;

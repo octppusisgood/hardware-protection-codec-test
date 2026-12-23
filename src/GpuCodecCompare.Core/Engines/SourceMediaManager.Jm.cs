@@ -36,6 +36,8 @@ public sealed partial class SourceMediaManager
     {
         if (path == null || !IsExpanded(path)) return;
         TryDelete(Path.ChangeExtension(path, ".mp4"));
+        TryDelete(Path.ChangeExtension(path, ".avi"));
+        TryDelete(Path.ChangeExtension(path, ".ts"));
         TryDelete(path);
     }
 

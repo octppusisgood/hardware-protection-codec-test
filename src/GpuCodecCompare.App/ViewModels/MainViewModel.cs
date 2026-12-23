@@ -18,6 +18,12 @@ public sealed class ToggleOptionItem : INotifyPropertyChanged
     private bool _isChecked;
     public string Key { get; init; } = "";
     public string Label { get; init; } = "";
+    private string _supportHint = "";
+    public string SupportHint
+    {
+        get => _supportHint;
+        set { if (_supportHint != value) { _supportHint = value; OnPropertyChanged(); } }
+    }
     public bool IsChecked
     {
         get => _isChecked;
@@ -71,7 +77,7 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
         _ => "—"
     };
 
-    public string EngineCountText => Model.Combined ? Model.Target.EngineCountLabel : Model.Target.IsSoftware ? "CPU" : (Model.HwEngineCount > 0 ? $"×{Model.HwEngineCount}" : "×1");
+    public string EngineCountText => Model.Combined ? Model.Target.EngineCountLabel : Model.Target.IsSoftware ? "CPU" : (Model.HwEngineCount > 0 ? $"×{Model.HwEngineCount}" : "未知");
     public string SlowestText => Model.SlowestFps?.ToString("F2") ?? "—";
     public string SmoothStreamsText => Model.SmoothStreamCount.HasValue ? $"{Model.StreamLabel} @{Model.TargetStreamFps}" : "—";
     public string PackagePowerText => Model.PackagePowerAvgW.HasValue ? $"{Model.PackagePowerAvgW:F1}" : "—";
@@ -102,7 +108,7 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
             bool showRouteInfo = HasMeasurement;
             string engLine = Model.Combined ? Model.Target.EngineCountLabel : Model.Target.IsSoftware
                 ? "执行单元: CPU 多线程软件编解码"
-                : $"硬件单元: {Math.Max(1, Model.HwEngineCount)} 组硬件{(Model.Direction == CodecDirection.Decode ? "解码器" : "编码器")}{(showRouteInfo && Model.ConcurrentStreams > 1 ? $" · {Model.ConcurrentStreams} 路{workloadLabel}" : "")}";
+                : $"驱动节点: {(Model.HwEngineCount > 0 ? Model.HwEngineCount.ToString() : "未知")} {(Model.Direction == CodecDirection.Decode ? "解码" : "编码")}{(showRouteInfo && Model.ConcurrentStreams > 1 ? $" · {Model.ConcurrentStreams} 路{workloadLabel}" : "")}";
 
             if (Model.State == CellRunState.Pending)
                 return $"{head}\n{engLine}\n状态: 未测\n点击此格可单独测试这一项";
@@ -219,7 +225,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private bool _isRunning;
     private bool _isDarkTheme = true;
     private double _progressPercent;
-    private string _statusText = "就绪 — 可直接点击【开始跑分】或点击矩阵任意格子单独测试";
+    private string _statusText = "正在初始化硬件检测...";
+    private bool _initializingHardware = true;
+    private bool _startupStarted;
+    private readonly CancellationTokenSource _startupCts = new();
+    private string _startupHardwareSummary = "正在检测硬件编解码格式与引擎数量...";
     private string _engineStatusBadge = "";
     private string _livePowerText = "--";
     private double _livePowerPercent;
@@ -724,15 +734,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             BitDepthItems.Add(item);
         }
 
-        LoadGpus();
-        RefreshEngineBadge();
-        OnOptionsChanged();
-
         _liveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
         _liveTimer.Tick += (_, _) => PollLiveTelemetry();
-        _liveTimer.Start();
-
-        _ = CheckUpdateSilentlyOnStartupAsync();
     }
 
     public GpuTargetInfo? SelectedGpu
@@ -747,9 +750,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 OnPropertyChanged();
                 _powerService.SetLiveTarget(value, _enablePower);
                 _ffmpegLocator.LocateForTarget(value);
+                NativeCaps.Clear();
+                if (value != null)
+                    foreach (var cap in value.StartupNativeCapabilities) NativeCaps.Add(cap);
                 if (value?.IsSoftware == true && IsNativeEngine)
                     IsNativeEngine = false;
                 RefreshEngineBadge();
+                RefreshStartupSupport();
                 OnOptionsChanged();
             }
         }
@@ -766,6 +773,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(IsFfmpegEngine));
                 RefreshEngineBadge();
+                RefreshStartupSupport();
                 OnOptionsChanged();
             }
         }
@@ -970,7 +978,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         private set { if (_isRunning != value) { _isRunning = value; OnPropertyChanged(); OnPropertyChanged(nameof(CanEditOptions)); OnPropertyChanged(nameof(CanChooseTarget)); OnPropertyChanged(nameof(CanExport)); } }
     }
 
-    public bool CanEditOptions => !_isRunning;
+    public bool CanEditOptions => !_isRunning && !_initializingHardware;
+    public string StartupHardwareSummary { get => _startupHardwareSummary; private set { _startupHardwareSummary = value; OnPropertyChanged(); } }
     public bool CanExport => !_isRunning && (_lastReport != null || MatrixRows.Any(r => r.Model.State != CellRunState.Pending));
     public string LastExportDirectory => _lastExportDirectory;
     public string CpuModelText => _cpuModelName;
@@ -1031,12 +1040,77 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         };
     }
 
-    private void LoadGpus()
+    public async Task InitializeHardwareAsync()
     {
-        Gpus.Clear();
-        foreach (var g in GpuDiscoveryService.DiscoverTargets(includeSoftwareFallback: true))
-            Gpus.Add(g);
+        if (_startupStarted) return;
+        _startupStarted = true;
+        var ct = _startupCts.Token;
+        List<GpuTargetInfo> targets;
+        bool scanFailed = false;
+        try
+        {
+            var progress = new Progress<string>(message =>
+            {
+                if (_initializingHardware && !ct.IsCancellationRequested)
+                {
+                    StatusText = message;
+                    StartupHardwareSummary = message;
+                }
+            });
+            targets = await StartupHardwareScanner.ScanAsync(_ffmpegLocator, _sourceManager, progress, ct);
+        }
+        catch (OperationCanceledException) { return; }
+        catch (Exception ex)
+        {
+            scanFailed = true;
+            AppendLog($"启动硬件预检未完成：{ex.Message}");
+            try { targets = await Task.Run(() => GpuDiscoveryService.DiscoverTargets(), ct); }
+            catch (OperationCanceledException) { return; }
+            catch { targets = []; }
+        }
+        if (ct.IsCancellationRequested) return;
+
+        foreach (var target in targets)
+        {
+            Gpus.Add(target);
+            if (target.IsSoftware) continue;
+            foreach (var cap in target.StartupCapabilities)
+                AppendLog($"{target.ShortName} · {CodecCatalog.Codecs[cap.CodecKey].DisplayName} {cap.ComboKey} · FFmpeg 解：{cap.DecodeDetail} · 编：{cap.EncodeDetail} · 原生：{cap.NativeDetail}");
+            AppendLog($"{target.ShortName} · 驱动可见节点 {target.EngineCountLabel} · {target.EngineCountSource}");
+        }
         SelectedGpu = Gpus.FirstOrDefault(g => !g.IsSoftware) ?? Gpus.FirstOrDefault();
+        RefreshEngineBadge();
+        RefreshStartupSupport();
+        _initializingHardware = false;
+        OnPropertyChanged(nameof(CanEditOptions));
+        OnPropertyChanged(nameof(CanChooseTarget));
+        StatusText = scanFailed ? "硬件预检未完整完成，可选择项目实测" : "硬件预检完成，可选择测试项目";
+        _liveTimer.Start();
+        _ = CheckUpdateSilentlyOnStartupAsync();
+    }
+
+    private void RefreshStartupSupport()
+    {
+        var gpu = SelectedGpu;
+        if (gpu == null || gpu.IsSoftware)
+        {
+            StartupHardwareSummary = gpu == null ? "未检测到可用设备" : "CPU 软件编解码";
+            foreach (var item in CodecItems) item.SupportHint = "";
+            return;
+        }
+        var caps = gpu.StartupCapabilities;
+        string Names(IEnumerable<StartupCodecCapability> entries) =>
+            string.Join("、", entries.Select(c => CodecCatalog.Codecs[c.CodecKey].DisplayName).DefaultIfEmpty("未确认"));
+        string dec = Names(caps.Where(c => IsNativeEngine ? c.NativeDecodeSupported : c.FfmpegDecodeSupported));
+        string enc = Names(caps.Where(c => IsNativeEngine ? c.NativeEncodeSupported : c.FfmpegEncodeSupported));
+        string route = IsNativeEngine ? "原生驱动预检" : $"FFmpeg 启动预检 ({gpu.StartupFfmpegVersion})";
+        StartupHardwareSummary = $"{route} · 解码：{dec} · 编码：{enc} · 引擎节点：{gpu.EngineCountLabel}";
+        foreach (var item in CodecItems)
+        {
+            var cap = caps.FirstOrDefault(c => c.CodecKey == item.Key);
+            item.SupportHint = cap == null ? "启动时未确认，选择后可实测" :
+                $"{cap.ComboKey} 启动预检\nFFmpeg 解码：{cap.DecodeDetail}\nFFmpeg 编码：{cap.EncodeDetail}\n原生驱动：{cap.NativeDetail}";
+        }
     }
 
     private void RefreshEngineBadge()
@@ -1118,7 +1192,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var vmById = new Dictionary<string, BenchCellRowViewModel>(plan.Count);
         var rowMap = new Dictionary<string, MatrixRowViewModel>(StringComparer.OrdinalIgnoreCase);
 
-        // Preserve exact row order: Decode rows (H.264/HEVC/VP9/AV1) then Encode rows
+        // Preserve exact row order: Decode rows then Encode rows in catalog order
         var dirs = new List<CodecDirection>();
         if (opts.IncludeDecode) dirs.Add(CodecDirection.Decode);
         if (opts.IncludeEncode) dirs.Add(CodecDirection.Encode);
@@ -1690,7 +1764,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
 
         string pNote = snap.PowerAvailable ? snap.PowerSource : snap.PowerReason;
-        LiveNote = $"功耗来源: {pNote}  |  LUID: {(string.IsNullOrEmpty(snap.AdapterLuid) ? SelectedGpu.LuidString : snap.AdapterLuid)}";
+        LiveNote = $"功耗来源: {pNote}  |  LUID: {(string.IsNullOrEmpty(snap.AdapterLuid) ? SelectedGpu.LuidString : snap.AdapterLuid)}" +
+            (IsRunning && snap.EncodeAvailable && !string.IsNullOrWhiteSpace(snap.EncodeReason) ? $"  |  编码占用: {snap.EncodeReason}" : "");
     }
 
     public void AppendLog(string message)
@@ -1701,6 +1776,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public void Dispose()
     {
+        _startupCts.Cancel();
         _liveTimer.Stop();
         StopOsdMonitoring();
         _runCts?.Cancel();

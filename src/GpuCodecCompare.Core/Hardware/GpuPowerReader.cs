@@ -114,8 +114,8 @@ namespace GpuCodecCompare.Power
 
     public sealed class HardwareEngineCounts
     {
-        public int DecodeEngines { get; init; } = 1;
-        public int EncodeEngines { get; init; } = 1;
+        public int DecodeEngines { get; init; }
+        public int EncodeEngines { get; init; }
         public int VideoProcessingEngines { get; init; }
         public string Source { get; init; } = "";
     }
@@ -1193,6 +1193,7 @@ namespace GpuCodecCompare.Power
 
         internal static HardwareEngineCounts QueryCodecEngineCounts(uint luidLow, int luidHigh, string luidString)
         {
+            HardwareEngineCounts wddm = null;
             if (luidLow != 0 || luidHigh != 0)
             {
                 var opened = new OpenAdapter { Luid = new Luid { Low = luidLow, High = luidHigh } };
@@ -1243,10 +1244,10 @@ namespace GpuCodecCompare.Power
                             int dec = Math.Max(typedDecode > 0 ? typedDecode : namedDecode, typedCodec > 0 ? typedCodec : namedCodec);
                             int enc = Math.Max(typedEncode > 0 ? typedEncode : namedEncode, typedCodec > 0 ? typedCodec : namedCodec);
                             int vp = typedVp > 0 ? typedVp : namedVp;
-                            return new HardwareEngineCounts
+                            wddm = new HardwareEngineCounts
                             {
-                                DecodeEngines = Math.Max(1, dec),
-                                EncodeEngines = Math.Max(1, enc),
+                                DecodeEngines = dec,
+                                EncodeEngines = enc,
                                 VideoProcessingEngines = vp,
                                 Source = "WDDM D3DKMT"
                             };
@@ -1289,17 +1290,18 @@ namespace GpuCodecCompare.Power
                     {
                         return new HardwareEngineCounts
                         {
-                            DecodeEngines = Math.Max(1, Math.Max(decEngines.Count, codecEngines.Count)),
-                            EncodeEngines = Math.Max(1, Math.Max(encEngines.Count, codecEngines.Count)),
-                            VideoProcessingEngines = vpEngines.Count,
-                            Source = "Windows GPU Engine"
+                            DecodeEngines = Math.Max(wddm?.DecodeEngines ?? 0, Math.Max(decEngines.Count, codecEngines.Count)),
+                            EncodeEngines = Math.Max(wddm?.EncodeEngines ?? 0, Math.Max(encEngines.Count, codecEngines.Count)),
+                            VideoProcessingEngines = Math.Max(wddm?.VideoProcessingEngines ?? 0, vpEngines.Count),
+                            Source = wddm == null ? "Windows GPU Engine" :
+                                $"WDDM {wddm.DecodeEngines}解/{wddm.EncodeEngines}编；GPU Engine {Math.Max(decEngines.Count, codecEngines.Count)}解/{Math.Max(encEngines.Count, codecEngines.Count)}编"
                         };
                     }
                 }
                 catch { }
             }
 
-            return new HardwareEngineCounts { DecodeEngines = 1, EncodeEngines = 1, Source = "Default" };
+            return wddm ?? new HardwareEngineCounts { Source = "未检测到可识别的驱动节点" };
         }
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int Enumerate(IntPtr factory, uint index, out IntPtr adapter);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int Describe(IntPtr adapter, out Description description);
@@ -1372,8 +1374,19 @@ namespace GpuCodecCompare.Power
     {
         internal string Name; internal double Percent; internal bool Ready;
     }
+    internal enum MediaEngineKind { Decode, Encode, Shared }
+
+    internal sealed class MediaEngineNode
+    {
+        internal string Id = "";
+        internal MediaEngineKind Kind;
+        internal double TotalPercent;
+        internal Dictionary<int, double> ByPid = new();
+    }
+
     internal sealed class EngineTotals
     {
+        internal List<MediaEngineNode> MediaNodes = new();
         internal bool DecodeAvailable, EncodeAvailable, SharedAvailable, Render3DAvailable;
         internal double Decode, Encode, Shared, Render3D;
             internal double[] DecodeLoads = [], EncodeLoads = [];
@@ -1403,6 +1416,7 @@ namespace GpuCodecCompare.Power
             var decodeByPid = new Dictionary<int, double>(); var encodeByPid = new Dictionary<int, double>();
             var render3dByPid = new Dictionary<int, double>();
             var totals = new EngineTotals();
+            var mediaNodes = new Dictionary<string, MediaEngineNode>();
             foreach (var point in points)
             {
                 if (point.Name.IndexOf("_" + luid + "_", StringComparison.OrdinalIgnoreCase) < 0) continue;
@@ -1421,6 +1435,20 @@ namespace GpuCodecCompare.Power
                 {
                     var values = common ? shared : dec ? decode : encode;
                     double sum; values.TryGetValue(engine, out sum); values[engine] = sum + point.Percent;
+                    var kind = common ? MediaEngineKind.Shared : dec ? MediaEngineKind.Decode : MediaEngineKind.Encode;
+                    string nodeKey = kind + ":" + engine;
+                    if (!mediaNodes.TryGetValue(nodeKey, out var node))
+                    {
+                        node = new MediaEngineNode { Id = engine, Kind = kind };
+                        mediaNodes.Add(nodeKey, node);
+                    }
+                    node.TotalPercent += point.Percent;
+                    var owner = Regex.Match(point.Name, @"^pid_(\d+)_", RegexOptions.IgnoreCase);
+                    if (owner.Success && int.TryParse(owner.Groups[1].Value, out int pid) && pid > 0)
+                    {
+                        node.ByPid.TryGetValue(pid, out double own);
+                        node.ByPid[pid] = own + point.Percent;
+                    }
                 }
                 else if (is3d)
                 {
@@ -1437,6 +1465,25 @@ namespace GpuCodecCompare.Power
                         if (is3d) { render3dByPid.TryGetValue(pid, out double rp); render3dByPid[pid] = rp + point.Percent; }
                     }
                 }
+            }
+            foreach (var group in mediaNodes.Values.GroupBy(n => n.Id))
+            {
+                var node = group.First();
+                if (group.Count() > 1)
+                {
+                    // Conflicting labels for a single physical engine indicate a shared node.
+                    // Avoid counting that engine twice in a simultaneous-direction workload.
+                    node = new MediaEngineNode
+                    {
+                        Id = group.Key,
+                        Kind = MediaEngineKind.Shared,
+                        TotalPercent = group.Max(n => n.TotalPercent),
+                        ByPid = group.SelectMany(n => n.ByPid).GroupBy(p => p.Key)
+                            .ToDictionary(g => g.Key, g => g.Max(p => p.Value))
+                    };
+                }
+                node.TotalPercent = Math.Min(100, node.TotalPercent);
+                totals.MediaNodes.Add(node);
             }
             totals.DecodeLoads = decode.Values.Select(v => Math.Min(100, v)).ToArray();
             totals.EncodeLoads = encode.Values.Select(v => Math.Min(100, v)).ToArray();
@@ -1528,6 +1575,7 @@ namespace GpuCodecCompare.Power
     public sealed class MultiGpuEngineSnapshot
     {
         internal double[] DecodeLoads = [], EncodeLoads = [];
+        internal List<MediaEngineNode> MediaNodes = new();
         public string AdapterLuid { get; internal set; } = "";
         public bool DecodeAvailable { get; internal set; }
         public double DecodePercent { get; internal set; }
@@ -1564,6 +1612,7 @@ namespace GpuCodecCompare.Power
                         AdapterLuid = kv.Key,
                         DecodeAvailable = kv.Value.DecodeAvailable,
                         DecodeLoads = kv.Value.DecodeLoads, EncodeLoads = kv.Value.EncodeLoads,
+                        MediaNodes = kv.Value.MediaNodes,
                         DecodePercent = kv.Value.Decode,
                         EncodeAvailable = kv.Value.EncodeAvailable,
                         EncodePercent = kv.Value.Encode,

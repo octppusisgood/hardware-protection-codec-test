@@ -16,7 +16,7 @@ public sealed partial class BenchmarkRunner
         if (low == hint) return low + 1;
         // Skip the two-stream probe on a wider search. If four fails, bisect back to two.
         if (low == 1 && limit >= 8) return 4;
-        return Math.Min(limit, low * 2);
+        return Math.Min(limit, low >= 32 ? low + Math.Max(1, low / 2) : low * 2);
     }
 
     private readonly FfmpegLocator _locator;
@@ -80,7 +80,7 @@ public sealed partial class BenchmarkRunner
                             BitLabel = combo.BitLabel,
                             ToolName = dir == CodecDirection.Combined ? "编码 + 解码" : string.IsNullOrEmpty(toolPreview) ? "(无)" : toolPreview,
                             OfficialStatus = dir == CodecDirection.Combined ? "" : OfficialNvidiaMatrix.Lookup(target, dir, codecKey, comboKey, res.Width, res.Height),
-                            HwEngineCount = target.GetEngineCount(dir),
+                            HwEngineCount = target.GetDetectedEngineCount(dir),
                             ConcurrentStreams = options.ResolveConcurrentStreams(target, dir, res.Width, res.Height),
                             TargetStreamFps = options.TargetStreamFps,
                             State = CellRunState.Pending
@@ -111,41 +111,107 @@ public sealed partial class BenchmarkRunner
     [System.Runtime.InteropServices.DllImport("kernel32.dll")]
     private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
 
+    private const ulong MiB = 1024 * 1024;
+    internal readonly record struct StreamBudget(int Limit, string Reason);
+
+    private static ulong? AvailableHostMemory()
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        var status = new MemoryStatus { Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf<MemoryStatus>() };
+        if (!GlobalMemoryStatusEx(ref status)) return null;
+        return Math.Min(status.AvailablePhysical, status.AvailableCommit);
+    }
+
+    internal static bool IsCriticalMemoryPressure() =>
+        AvailableHostMemory() is ulong available && available < 512 * MiB;
+
+    private static ulong? DedicatedUsage(GpuTargetInfo target)
+    {
+        if (target.IsLikelyIntegrated || target.IsSoftware || target.VideoMemoryBytes <= 0 || string.IsNullOrEmpty(target.LuidString))
+            return null;
+        try
+        {
+            var category = new System.Diagnostics.PerformanceCounterCategory("GPU Adapter Memory");
+            var counter = category.ReadCategory()["Dedicated Usage"];
+            if (counter == null) return null;
+            ulong usage = 0;
+            bool found = false;
+            foreach (string instance in counter.Keys)
+            {
+                if (!instance.StartsWith(target.LuidString + "_phys_", StringComparison.OrdinalIgnoreCase)) continue;
+                long bytes = counter[instance].RawValue;
+                if (bytes < 0) continue;
+                usage += (ulong)bytes;
+                found = true;
+            }
+            return found ? usage : null;
+        }
+        catch { return null; }
+    }
+
+    // Native worker arrays impose real API ceilings. FFmpeg can expand farther, subject
+    // to a bounded worker count and current RAM/commit and GPU memory budgets.
+    internal static StreamBudget CalculateStreamBudget(BenchCellResult cell, ulong? hostAvailable, ulong? dedicatedUsed)
+    {
+        bool decode = cell.Direction == CodecDirection.Decode;
+        int processLimit = cell.EngineMode == BenchEngineMode.NativeD3d11Mf
+            ? cell.Combined ? 48 : decode ? 32 : 16
+            : cell.Target.IsSoftware ? Math.Clamp(Environment.ProcessorCount * 2, 8, 64)
+            : cell.Combined || decode ? 128 : 64;
+        int limit = processLimit;
+        string reason = cell.EngineMode == BenchEngineMode.NativeD3d11Mf ? "原生引擎会话上限" : "进程会话保护上限";
+        var combo = CodecCatalog.Combos[cell.ComboKey];
+        ulong frameBytes = (ulong)Math.Ceiling(Math.Max(1, cell.Width) * (double)Math.Max(1, cell.Height) * combo.RawBytesPerPixel);
+        bool sharedMemory = cell.Target.IsSoftware || cell.Target.IsLikelyIntegrated || cell.Target.VideoMemoryBytes <= 0;
+        // Account for per-session process/driver memory and frame and hardware surface pools.
+        ulong baseBytes = (cell.EngineMode == BenchEngineMode.Ffmpeg ? 64UL : 16UL) * MiB;
+        ulong surfaces = (decode ? 12UL : 16UL) * frameBytes;
+        ulong hostPerStream = baseBytes + (sharedMemory ? surfaces : 3 * frameBytes);
+        if (hostAvailable is ulong host)
+        {
+            ulong reserve = Math.Max(1024 * MiB, host / 5);
+            int count = (int)Math.Min((ulong)processLimit, (host > reserve ? host - reserve : 0) / hostPerStream);
+            if (count < limit)
+            {
+                limit = count;
+                reason = $"主机内存或提交预算（可用 {host / MiB} MiB，保留 {reserve / MiB} MiB）";
+            }
+        }
+        else
+        {
+            int fallback = cell.Height >= 4320 ? (decode ? 4 : 2) :
+                cell.Height >= 2160 ? (decode ? 8 : 4) : (decode ? 32 : 16);
+            if (fallback < limit) { limit = fallback; reason = "未取得系统内存余量，使用保守会话预算"; }
+        }
+        if (!sharedMemory)
+        {
+            ulong total = (ulong)cell.Target.VideoMemoryBytes;
+            ulong free = dedicatedUsed.HasValue ? total - Math.Min(total, dedicatedUsed.Value) : total * 7 / 10;
+            ulong reserve = Math.Max(256 * MiB, total / 10);
+            ulong perStream = 16 * MiB + surfaces;
+            int count = (int)Math.Min((ulong)processLimit, (free > reserve ? free - reserve : 0) / perStream);
+            if (count < limit)
+            {
+                limit = count;
+                reason = $"独立显存预算（{(dedicatedUsed.HasValue ? "实测余量" : "保守估计")} {free / MiB} MiB）";
+            }
+        }
+        return new(Math.Max(1, limit), reason);
+    }
+
+    private static StreamBudget GetStreamBudget(BenchCellResult cell) =>
+        CalculateStreamBudget(cell, AvailableHostMemory(), DedicatedUsage(cell.Target));
+
+    private static int StreamLimit(BenchCellResult cell) => GetStreamBudget(cell).Limit;
+
     private static bool HasRoomForRound(BenchCellResult cell, int count, out string issue)
     {
         issue = "";
-        if (count <= 1 || !OperatingSystem.IsWindows()) return true;
-        var status = new MemoryStatus { Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf<MemoryStatus>() };
-        if (!GlobalMemoryStatusEx(ref status)) return true;
-        // Conservative host-memory reserve. Resource skips are lower bounds, never measured failures.
-        const ulong mib = 1024 * 1024;
-        ulong frameBytes = (ulong)Math.Ceiling(cell.Width * (double)cell.Height * CodecCatalog.Combos[cell.ComboKey].RawBytesPerPixel);
-        ulong session = (cell.EngineMode == BenchEngineMode.Ffmpeg ? 32UL : 8UL) * mib;
-        if (cell.Target.IsLikelyIntegrated || cell.Target.IsSoftware) session += 6 * frameBytes;
-        ulong available = Math.Min(status.AvailablePhysical, status.AvailableCommit);
-        if (available >= 512 * mib + (ulong)count * session) return true;
-        issue = $"可用内存或提交余量 {available / mib} MiB，未启动 {count} 路";
+        if (count <= 1) return true;
+        var budget = GetStreamBudget(cell);
+        if (count <= budget.Limit) return true;
+        issue = $"{budget.Reason}，当前最多计划 {budget.Limit} 路，未启动 {count} 路";
         return false;
-    }
-
-    // Respect the native worker arrays, driver session limits and high-resolution surface costs.
-    private static int StreamLimit(BenchCellResult cell)
-    {
-        bool decode = cell.Direction == CodecDirection.Decode;
-        bool smallCard = !cell.Target.IsLikelyIntegrated && cell.Target.VideoMemoryBytes is > 0 and <= 4_600_000_000L;
-        if (cell.Height >= 4320) return smallCard ? (decode ? 2 : 1) : (decode ? 4 : 2);
-        if (cell.Height >= 2160)
-        {
-            if (smallCard) return decode ? 4 : 2;
-            bool ampleMemory = cell.Target.IsLikelyIntegrated
-                ? GC.GetGCMemoryInfo().TotalAvailableMemoryBytes >= 28L * 1024 * 1024 * 1024
-                : cell.Target.VideoMemoryBytes >= 8L * 1024 * 1024 * 1024;
-            if (ampleMemory && cell.ComboKey.StartsWith("420")) return decode ? 16 : 8;
-            return decode ? 8 : 4;
-        }
-        bool lowMemory = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes < 14L * 1024 * 1024 * 1024;
-        if (smallCard || lowMemory || cell.ComboKey.StartsWith("444")) return decode ? 16 : 8;
-        return decode ? 32 : 16;
     }
 
     private async Task MeasureAsync(ICodecBenchEngine engine, BenchCellResult cell,
@@ -158,7 +224,9 @@ public sealed partial class BenchmarkRunner
             return;
         }
         bool multiStream = options.IsMultiStreamPipeline;
-        int limit = cell.IsRealtime || (multiStream && !cell.Target.IsSoftware) ? StreamLimit(cell) : 1;
+        var initialBudget = cell.IsRealtime || (multiStream && !cell.Target.IsSoftware) ? GetStreamBudget(cell) : new StreamBudget(1, "单路模式");
+        int limit = initialBudget.Limit;
+        string limitReason = initialBudget.Reason;
         bool precise = options.SpeedTier == BenchSpeedTier.Precision;
         int target = options.TargetStreamFps;
         async Task<BenchCellResult> Run(int n)
@@ -215,7 +283,8 @@ public sealed partial class BenchmarkRunner
             // Every candidate runs at the requested rate. Never extrapolate from total FPS.
             int low = 0, high = limit + 1;
             string hintKey = $"{cell.Target.Key}|{cell.Target.LuidString}|{options.EngineMode}|{options.CodecScope}|{options.SpeedTier}|{target}|{cell.Direction}|{cell.CodecKey}|{cell.Width}x{cell.Height}|{cell.ComboKey}";
-            _routeHints.TryGetValue(hintKey, out int hint);
+            string groupHintKey = $"{cell.Target.Key}|{cell.Target.LuidString}|{options.EngineMode}|{options.CodecScope}|{options.SpeedTier}|{target}|{cell.Direction}|{cell.CodecKey}|{cell.Width}x{cell.Height}|group";
+            if (!_routeHints.TryGetValue(hintKey, out int hint)) _routeHints.TryGetValue(groupHintKey, out hint);
             BenchCellResult? selected = null;
             string issue = "";
             async Task<bool> MeasureCount(int count)
@@ -229,7 +298,7 @@ public sealed partial class BenchmarkRunner
                 var result = await Run(count);
                 if (!result.Supported || result.SlowestFps is not double slowest)
                 {
-                    issue = $"{count} 路未完成 · {result.Note}";
+                    issue = $"{count} 路未完成（未取得所有会话的有效计时结果） · {result.Note}";
                     log?.Invoke(issue);
                     if (count == 1)
                     {
@@ -262,6 +331,16 @@ public sealed partial class BenchmarkRunner
             {
                 if (await MeasureCount(next)) low = next;
                 else high = next;
+                if (low + 1 >= high && low == limit)
+                {
+                    var refreshed = GetStreamBudget(cell);
+                    if (refreshed.Limit > limit)
+                    {
+                        limit = refreshed.Limit;
+                        limitReason = refreshed.Reason;
+                        high = limit + 1;
+                    }
+                }
                 if (low + 1 >= high) break;
                 next = NextRealtimeCount(low, high, limit, hint);
             }
@@ -278,6 +357,7 @@ public sealed partial class BenchmarkRunner
             {
                 cell.TakeRound(selected);
                 _routeHints[hintKey] = low;
+                _routeHints[groupHintKey] = low;
             }
             else _routeHints.Remove(hintKey);
             cell.RecalculateSmoothStreams(target);
@@ -291,7 +371,7 @@ public sealed partial class BenchmarkRunner
             {
                 cell.Note = low == 0 ? $"单路实测 {cell.SingleRateLabel} · 目标 {target} FPS" :
                     $"实时输入 {target} FPS · {cell.StreamLabel} · 最慢 {cell.SlowestFps:F2} FPS";
-                if (low == limit && low > 0) cell.Note += " · 已达安全测试上限";
+                if (low == limit && low > 0) cell.Note += $" · 已达{limitReason}，仅确认下限";
                 else if (cell.IsStreamLowerBound && issue.Length > 0) cell.Note += $" · {issue}";
             }
             return;
@@ -325,6 +405,7 @@ public sealed partial class BenchmarkRunner
         await BenchmarkWorkers.CleanAsync(_sourceManager.WorkDir, onLog, ct);
         var engine = GetEngine(options.EngineMode);
         engine.RequestStop(false);
+        _ffmpegEngine.ClearProbeCaches();
         PowerTelemetryService.SetSystemBusy(true);
         _powerService.SetLivePaused(true);
 
@@ -335,12 +416,14 @@ public sealed partial class BenchmarkRunner
             cell.LoadPoints.Clear();
             cell.CapacityPoints.Clear();
             cell.ProgressText = "";
-            cell.EngineUsage = cell.SlowestFps = cell.PowerIdleW = null;
+            cell.EngineUsage = cell.EncodeUsage = cell.DecodeUsage = cell.SlowestFps = cell.PowerIdleW = null;
+            cell.EngineUsageVerified = false;
+            cell.EngineUsageSource = "";
             cell.PowerIssue = cell.PowerSource = "";
             cell.State = CellRunState.Running;
             cell.PipelineMode = options.PipelineMode;
             cell.StressTest = options.StressTest;
-            cell.HwEngineCount = target.GetEngineCount(cell.Direction);
+            cell.HwEngineCount = target.GetDetectedEngineCount(cell.Direction);
             cell.ConcurrentStreams = options.ResolveConcurrentStreams(target, cell.Direction, cell.Width, cell.Height);
             cell.TargetStreamFps = options.TargetStreamFps;
             cell.Supported = false;
@@ -427,7 +510,7 @@ public sealed partial class BenchmarkRunner
             string engineLogVer = options.EngineMode == BenchEngineMode.Ffmpeg
                 ? $"{engine.DisplayName} ({_locator.VersionSummary})"
                 : engine.DisplayName;
-            string engCntInfo = target.IsSoftware ? "CPU多线程" : $"硬解引擎×{target.DecodeEngineCount} / 硬编引擎×{target.EncodeEngineCount}";
+            string engCntInfo = target.IsSoftware ? "CPU多线程" : $"{target.EngineCountLabel} · {target.EngineCountSource}";
             onLog?.Invoke($"=== 开始测试: {target.FullName} ({engCntInfo}) | 引擎: {engineLogVer} | 模式: {options.PipelineModeLabel} ===");
             if (options.EngineMode == BenchEngineMode.Ffmpeg && !string.IsNullOrEmpty(_locator.FfmpegPath))
                 onLog?.Invoke($"FFmpeg 路径: {_locator.FfmpegPath}");
@@ -476,11 +559,14 @@ public sealed partial class BenchmarkRunner
                 cell.ElapsedSeconds = 0;
                 cell.Note = "";
                 cell.FullLoad = null;
+                cell.EngineUsage = cell.EncodeUsage = cell.DecodeUsage = null;
+                cell.EngineUsageVerified = false;
+                cell.EngineUsageSource = "";
                 cell.LoadPoints.Clear();
                 cell.CapacityPoints.Clear();
                 cell.PipelineMode = options.PipelineMode;
             cell.StressTest = options.StressTest;
-                cell.HwEngineCount = target.GetEngineCount(cell.Direction);
+                cell.HwEngineCount = target.GetDetectedEngineCount(cell.Direction);
                 cell.ConcurrentStreams = options.ResolveConcurrentStreams(target, cell.Direction, cell.Width, cell.Height);
                 cell.TargetStreamFps = options.TargetStreamFps;
                 cell.State = CellRunState.Running;

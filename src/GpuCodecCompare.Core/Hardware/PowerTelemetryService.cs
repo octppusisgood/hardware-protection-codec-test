@@ -113,11 +113,68 @@ public sealed class PowerTelemetryService : IDisposable
         }
     }
 
+    internal sealed record UsageSample(double Percent, string Source, bool Verified);
+
+    // Only a single-direction workload may attribute shared or differently named media
+    // nodes. An unrelated process using the decoder is never evidence of encoder activity.
+    internal static UsageSample? SelectMediaUsage(IReadOnlyList<MediaEngineNode> nodes, CodecDirection direction,
+        int expected, IReadOnlySet<int> workerPids, bool isolated)
+    {
+        var directKind = direction == CodecDirection.Encode ? MediaEngineKind.Encode : MediaEngineKind.Decode;
+        string directionName = direction == CodecDirection.Encode ? "编码" : "解码";
+        bool Owned(MediaEngineNode node) => node.ByPid.Any(p => workerPids.Contains(p.Key) && p.Value >= 0.5);
+        bool Associated(MediaEngineNode node) => node.ByPid.Keys.Any(workerPids.Contains);
+        var direct = nodes.Where(n => n.Kind == directKind).ToArray();
+        if (direct.Length > 0 && (!isolated || workerPids.Count == 0 || direct.Any(Owned)))
+        {
+            bool allKnown = expected > 0 && direct.Length >= expected;
+            return new(direct.Min(n => n.TotalPercent), allKnown
+                ? $"独立{directionName}节点（含其他进程）"
+                : $"已读取{directionName}节点，数量未完全确认", allKnown);
+        }
+        if (!isolated || workerPids.Count == 0) return null;
+        var linked = nodes.Where(n => n.Kind == MediaEngineKind.Shared && Associated(n)).ToArray();
+        string source = directionName + "进程关联的共享媒体节点（含其他进程）";
+        if (!linked.Any(Owned))
+        {
+            linked = nodes.Where(n => n.Kind != directKind && n.Kind != MediaEngineKind.Shared && Associated(n)).ToArray();
+            source = directionName + "进程关联的" + (directKind == MediaEngineKind.Encode ? "VideoDecode" : "VideoEncode") + "节点（驱动分类，含其他进程）";
+        }
+        return linked.Any(Owned) ? new(linked.Min(n => n.TotalPercent), source, false) : null;
+    }
+
+    private sealed class UsageAccumulator
+    {
+        private readonly List<double> _samples = [];
+        public string Source { get; private set; } = "占用率未确认";
+        public bool Verified { get; private set; }
+        public double? Observe(UsageSample? sample)
+        {
+            if (sample == null)
+            {
+                _samples.Clear();
+                Source = "占用率未确认";
+                Verified = false;
+                return null;
+            }
+            if (Source != sample.Source)
+            {
+                _samples.Clear();
+                Source = sample.Source;
+            }
+            _samples.Add(sample.Percent);
+            Verified = sample.Verified && _samples.Count >= 4;
+            return _samples.Count >= 4 ? Math.Round(_samples.Skip(1).Average(), 1) : null;
+        }
+    }
+
     public IDisposable StartScopedCellPowerSampling(BenchCellResult round, bool readWatts)
     {
         round.PowerSamples.Clear();
         round.PackagePowerSamples.Clear();
-        round.EngineUsage = null;
+        round.EngineUsage = round.EncodeUsage = round.DecodeUsage = null;
+        round.EngineUsageSource = "";
+        round.EngineUsageVerified = false;
         if (round.Measurement.PowerUnavailable) readWatts = false;
         var cts = new CancellationTokenSource();
         var token = cts.Token;
@@ -126,10 +183,8 @@ public sealed class PowerTelemetryService : IDisposable
             try
             {
                 var monitor = new MultiGpuEngineMonitor();
-                var encUsage = new List<double>();
-                var decUsage = new List<double>();
-                int usageCount = 0;
-                double usageSum = 0;
+                var encUsage = new UsageAccumulator();
+                var decUsage = new UsageAccumulator();
                 var luid = round.Target.LuidString;
                 if (readWatts) ResetReader();
                 string reason = "";
@@ -144,41 +199,43 @@ public sealed class PowerTelemetryService : IDisposable
                         live.DecodePercent = snap.DecodePercent;
                         live.EncodeAvailable = snap.EncodeAvailable;
                         live.EncodePercent = snap.EncodePercent;
-                        if (round.StressTest)
+                        if (!round.IsBasic)
                         {
-                            static double? AverageMinimum(IEnumerable<double> loads, int expected, List<double> samples)
-                            {
-                                var values = loads.ToArray();
-                                if (values.Length < expected || values.Any(v => !double.IsFinite(v) || v < 0))
-                                {
-                                    samples.Clear();
-                                    return null;
-                                }
-                                samples.Add(values.Min());
-                                return samples.Count >= 4 ? Math.Round(samples.Skip(1).Average(), 1) : null;
-                            }
+                            bool isolated = !round.Combined;
+                            var pids = round.Measurement.WorkerPids.Keys.ToHashSet();
                             if (round.Direction != CodecDirection.Decode)
-                                round.EncodeUsage = AverageMinimum(snap.EncodeLoads.Select(x => (double)x), Math.Max(1, round.Target.EncodeEngineCount), encUsage);
+                            {
+                                var sample = SelectMediaUsage(snap.MediaNodes, CodecDirection.Encode,
+                                    round.Target.EncodeEngineCount, pids, isolated);
+                                round.EncodeUsage = encUsage.Observe(sample);
+                                if (sample != null)
+                                {
+                                    live.EncodeAvailable = true;
+                                    live.EncodePercent = sample.Percent;
+                                    live.EncodeReason = sample.Source;
+                                }
+                            }
                             if (round.Direction != CodecDirection.Encode)
-                                round.DecodeUsage = AverageMinimum(snap.DecodeLoads.Select(x => (double)x), Math.Max(1, round.Target.DecodeEngineCount), decUsage);
+                            {
+                                var sample = SelectMediaUsage(snap.MediaNodes, CodecDirection.Decode,
+                                    round.Target.DecodeEngineCount, pids, isolated);
+                                round.DecodeUsage = decUsage.Observe(sample);
+                                if (sample != null)
+                                {
+                                    live.DecodeAvailable = true;
+                                    live.DecodePercent = sample.Percent;
+                                    live.DecodeReason = sample.Source;
+                                }
+                            }
                             round.EngineUsage = round.Combined
                                 ? round.EncodeUsage is double e && round.DecodeUsage is double d ? Math.Min(e, d) : null
                                 : round.EncodeUsage ?? round.DecodeUsage;
-                        }
-                        else if (!round.IsBasic)
-                        {
-                            var loads = round.Direction == CodecDirection.Decode ? snap.DecodeLoads : snap.EncodeLoads;
-                            if (loads.Length < Math.Max(1, round.HwEngineCount))
-                            {
-                                usageSum = 0;
-                                usageCount = 0;
-                                round.EngineUsage = null;
-                            }
-                            else if (++usageCount > 1)
-                            {
-                                usageSum += loads.Min();
-                                if (usageCount >= 4) round.EngineUsage = Math.Round(usageSum / (usageCount - 1), 1);
-                            }
+                            round.EngineUsageSource = round.Combined
+                                ? $"编码 {encUsage.Source}；解码 {decUsage.Source}"
+                                : round.Direction == CodecDirection.Encode ? encUsage.Source : decUsage.Source;
+                            round.EngineUsageVerified = round.Combined
+                                ? encUsage.Verified && decUsage.Verified
+                                : round.Direction == CodecDirection.Encode ? encUsage.Verified : decUsage.Verified;
                         }
                     }
                     if (!readWatts)

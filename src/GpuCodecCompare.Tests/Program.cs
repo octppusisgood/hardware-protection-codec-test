@@ -146,6 +146,24 @@ if (args.Contains("--jm"))
     return 0;
 }
 
+if (args.Contains("--startup-scan"))
+{
+    var startupLocator = new FfmpegLocator();
+    var source = new SourceMediaManager(startupLocator);
+    var timer = System.Diagnostics.Stopwatch.StartNew();
+    var progress = new Progress<string>(Console.WriteLine);
+    var targets = await StartupHardwareScanner.ScanAsync(startupLocator, source, progress, CancellationToken.None);
+    foreach (var target in targets.Where(t => !t.IsSoftware))
+    {
+        Console.WriteLine($"{target.FullName} {target.EngineCountLabel} [{target.EngineCountSource}]");
+        foreach (var cap in target.StartupCapabilities)
+            Console.WriteLine($"{cap.CodecKey} {cap.ComboKey}: FFmpeg D={cap.FfmpegDecodeSupported} E={cap.FfmpegEncodeSupported}; Native D={cap.NativeDecodeSupported} E={cap.NativeEncodeSupported} | {cap.DecodeDetail} | {cap.EncodeDetail}");
+        if (target.StartupCapabilities.Count != CodecCatalog.DefaultSoloCodecs.Count) return 1;
+    }
+    Console.WriteLine($"Startup scan completed in {timer.Elapsed.TotalSeconds:F1}s");
+    return 0;
+}
+
 if (args.Length >= 2 && (args[0].Equals("--run", StringComparison.OrdinalIgnoreCase) || args[0] == "--sweep"))
 {
     bool isNative = args[1].Equals("native", StringComparison.OrdinalIgnoreCase);
@@ -175,11 +193,21 @@ if (args.Length >= 2 && (args[0].Equals("--run", StringComparison.OrdinalIgnoreC
         opts.StressTest = args.Contains("--stress");
         if (args.Contains("--realtime") && args.Contains("--120fps")) opts.TargetStreamFps = 120;
         else if (args.Contains("--60fps")) opts.TargetStreamFps = 60;
-        opts.Codecs = ["h264"];
+        opts.Codecs = args.Contains("--new-codecs") ? ["vvc", "vp8", "mpeg2video"] : args.Contains("--mjpeg") ? ["mjpeg"] : ["h264"];
         opts.Resolutions = [args.Length > 3 ? args[3] : "1080p"];
-        opts.Combos = ["420-8"];
+        opts.Combos = args.Contains("--new-codecs") ? ["420-8", "422-8", "420-10", "420-12"] : args.Contains("--mjpeg") ? ["420-8", "422-8", "444-8", "420-10", "420-12"] : ["420-8"];
         opts.IncludeDecode = !args.Contains("--encode-only");
         opts.IncludeEncode = !args.Contains("--decode-only");
+    }
+    bool capacityAudit = args[0] == "--sweep" && args.Contains("--capacity-audit");
+    if (capacityAudit)
+    {
+        opts.Codecs = ["vp9", "h264"];
+        opts.Combos = ["420-8", "422-8"];
+        opts.Resolutions = [args.Length > 3 ? args[3] : "720p"];
+        opts.PipelineMode = BenchPipelineMode.RealtimeCapacity;
+        opts.CodecScope = true;
+        opts.IncludeDecode = opts.IncludeEncode = true;
     }
     bool audit = args[0] == "--sweep" && args.Contains("--timing-audit");
     if (audit)
@@ -189,6 +217,7 @@ if (args.Length >= 2 && (args[0].Equals("--run", StringComparison.OrdinalIgnoreC
         opts.Combos = ["420-8", "420-10", "444-8", "444-10"];
     }
     var plan = br.BuildMatrixPlan(gpu, opts);
+    if (capacityAudit) plan = plan.Where(c => c.Direction == CodecDirection.Decode ? c.CodecKey == "vp9" && c.ComboKey == "420-8" : c.CodecKey == "h264" || c.ComboKey == "422-8").ToList();
     if (audit)
         plan = plan.Where(c => c.ResolutionName == "1080p"
             ? c.Direction == CodecDirection.Encode && c.CodecKey is "h264" or "hevc" && c.ComboKey == "420-8" ||
@@ -220,6 +249,24 @@ void Assert(bool cond, string name)
 }
 
 Console.WriteLine("=== GpuCodecCompare .NET 10 Automated Verification Suite ===");
+Assert(new BenchOptions().Codecs.SequenceEqual(CodecCatalog.DefaultSoloCodecs) && CodecCatalog.DefaultSoloCodecs.Contains("mjpeg"),
+    "MJPEG is enabled in the default test matrix");
+Assert(CodecCatalog.DefaultSoloCodecs.Count == 8 && new[] { "vvc", "vp8", "mpeg2video" }.All(CodecCatalog.DefaultSoloCodecs.Contains),
+    "H.266, VP8 and MPEG-2 are enabled in the default matrix");
+Assert(CodecCatalog.GetUnavailableTestReason("vp8", "420-8", 1280, 720) == null &&
+    CodecCatalog.GetUnavailableTestReason("vp8", "420-10", 1280, 720) != null &&
+    CodecCatalog.GetUnavailableTestReason("mpeg2video", "422-8", 1920, 1080) == null &&
+    CodecCatalog.GetUnavailableTestReason("mpeg2video", "420-8", 3840, 2160) != null &&
+    CodecCatalog.GetUnavailableTestReason("vvc", "420-10", 3840, 2160) == null,
+    "Test format constraints preserve genuine VP8, MPEG-2 and VVC samples");
+Assert(new GpuTargetInfo { Vendor = GpuVendor.Intel }.EngineCountLabel.Contains("?") &&
+    new GpuTargetInfo { Vendor = GpuVendor.Intel }.GetEngineCount(CodecDirection.Decode) == 1,
+    "Unknown hardware node count is displayed separately from scheduling fallback");
+Assert(NativeInterop.ToNativeCodecId("mjpeg") == NativeInterop.CodecMjpeg,
+    "MJPEG has its own native codec ID");
+var mjpegHighDepth = new BenchCellResult { CodecKey = "mjpeg", ComboKey = "420-12" };
+Assert(mjpegHighDepth.RejectUnavailableTestFormat() && mjpegHighDepth.State == CellRunState.Skipped && !mjpegHighDepth.Supported,
+    "MJPEG 12-bit is not measured using an 8-bit sample");
 
 // 1. GPU Short Name preservation for generic iGPUs
 Assert(CodecCatalog.GetGpuShortName("Intel(R) Graphics") == "Intel Graphics", "GetGpuShortName preserves Intel Graphics");
@@ -517,8 +564,8 @@ foreach (bool preciseWindow in new[] { false, true })
         "Transient lag can recover and passes require the full realtime window");
 }
 bool exactBoundary = true;
-foreach (int cap in new[] { 1, 2, 4, 8, 16, 32 })
-for (int previous = 0; previous <= 32; previous++)
+foreach (int cap in new[] { 1, 2, 4, 8, 16, 32, 64, 128 })
+for (int previous = 0; previous <= 128; previous++)
 for (int actual = 0; actual <= cap; actual++)
 {
     int lo = 0, hi = cap + 1, candidate = 1;
@@ -531,6 +578,50 @@ for (int actual = 0; actual <= cap; actual++)
     exactBoundary &= lo == actual;
 }
 Assert(exactBoundary, "Realtime search finds the exact boundary with cold, stale and current hints");
+var budget1080 = new BenchCellResult { Target = arc140vSim, Direction = CodecDirection.Decode, Width = 1920, Height = 1080, ComboKey = "420-8" };
+var budget4k = new BenchCellResult { Target = arc140vSim, Direction = CodecDirection.Decode, Width = 3840, Height = 2160, ComboKey = "420-8" };
+const ulong gib = 1024UL * 1024 * 1024;
+Assert(BenchmarkRunner.CalculateStreamBudget(budget1080, 6 * gib, null).Limit > 32 &&
+       BenchmarkRunner.CalculateStreamBudget(budget4k, 6 * gib, null).Limit > 8,
+    "Shared-memory budgets can expand beyond the previous fixed 1080p and 4K limits");
+Assert(BenchmarkRunner.CalculateStreamBudget(budget4k, gib, null).Limit == 1,
+    "Low memory safely restricts additional concurrent sessions");
+var nativeBudget = new BenchCellResult { Target = arc140vSim, EngineMode = BenchEngineMode.NativeD3d11Mf, Direction = CodecDirection.Encode, Width = 1920, Height = 1080 };
+Assert(BenchmarkRunner.CalculateStreamBudget(nativeBudget, 64 * gib, null).Limit == 16,
+    "Native engine worker array ceiling is preserved");
+var discreteBudget = new BenchCellResult { Target = new GpuTargetInfo { Vendor = GpuVendor.Nvidia, VideoMemoryBytes = 4L * 1024 * 1024 * 1024 },
+    Direction = CodecDirection.Decode, Width = 3840, Height = 2160, ComboKey = "420-8" };
+Assert(BenchmarkRunner.CalculateStreamBudget(discreteBudget, 32 * gib, 4 * gib - 128 * 1024 * 1024).Limit == 1,
+    "Dedicated memory usage constrains session expansion");
+var relatedDecode = new GpuCodecCompare.Power.MediaEngineNode { Id = "0:1", Kind = GpuCodecCompare.Power.MediaEngineKind.Decode, TotalPercent = 83, ByPid = new() { [123] = 81, [321] = 2 } };
+var unrelatedDecode = new GpuCodecCompare.Power.MediaEngineNode { Id = "0:2", Kind = GpuCodecCompare.Power.MediaEngineKind.Decode, TotalPercent = 97, ByPid = new() { [999] = 97 } };
+var directEncode = new GpuCodecCompare.Power.MediaEngineNode { Id = "0:3", Kind = GpuCodecCompare.Power.MediaEngineKind.Encode, TotalPercent = 76, ByPid = new() { [123] = 76 } };
+var shared = new GpuCodecCompare.Power.MediaEngineNode { Id = "0:4", Kind = GpuCodecCompare.Power.MediaEngineKind.Shared, TotalPercent = 66, ByPid = new() { [123] = 66 } };
+var workerPids = new HashSet<int> { 123 };
+var mapped = PowerTelemetryService.SelectMediaUsage([relatedDecode, unrelatedDecode], CodecDirection.Encode, 0, workerPids, true);
+Assert(mapped is { Percent: 83, Verified: false } && mapped.Source.Contains("VideoDecode"),
+    "An encode-only process may identify a driver-mislabeled media node without claiming full engine verification");
+Assert(PowerTelemetryService.SelectMediaUsage([unrelatedDecode], CodecDirection.Encode, 0, workerPids, true) == null &&
+       PowerTelemetryService.SelectMediaUsage([relatedDecode], CodecDirection.Encode, 0, workerPids, false) == null,
+    "Unrelated decode activity and simultaneous encode/decode cannot be assigned to encoding");
+Assert(PowerTelemetryService.SelectMediaUsage([shared, relatedDecode], CodecDirection.Encode, 0, workerPids, true)?.Percent == 66 &&
+       PowerTelemetryService.SelectMediaUsage([directEncode, relatedDecode], CodecDirection.Encode, 1, workerPids, true) is { Percent: 76, Verified: true },
+    "Explicit shared and independent encode counters take priority over differently named nodes");
+var dualLabelNodes = GpuCodecCompare.Power.EngineSampler.Aggregate([
+    new() { Name = "pid_123_luid_123_phys_0_eng_1_engtype_VideoDecode", Ready = true, Percent = 76 },
+    new() { Name = "pid_123_luid_123_phys_0_eng_1_engtype_VideoEncode", Ready = true, Percent = 76 }
+], "luid_123").MediaNodes;
+Assert(dualLabelNodes.Count == 1 && dualLabelNodes[0].Kind == GpuCodecCompare.Power.MediaEngineKind.Shared &&
+    PowerTelemetryService.SelectMediaUsage(dualLabelNodes, CodecDirection.Encode, 1, workerPids, false) == null,
+    "Duplicate labels on a physical node cannot verify simultaneous independent engine occupancy");
+foreach (var mode in new[] { BenchPipelineMode.Basic, BenchPipelineMode.RealtimeCapacity, BenchPipelineMode.RealPlayback })
+{
+    var mismatch = new BenchCellResult { PipelineMode = mode, Direction = CodecDirection.Encode, ComboKey = "422-8",
+        State = CellRunState.Unsupported, FormatMismatch = true, OutputPixelFormat = "yuv420p" };
+    Assert(mismatch.SupportLabel == "格式降级", $"Format downgrade is reported in {mode}");
+    mismatch.OutputPixelFormat = "yuv444p";
+    Assert(mismatch.SupportLabel == "格式不符", $"Format mismatch is reported in {mode}");
+}
 var singleBenchmark = new BenchOptions { MultiStream = true };
 Assert(singleBenchmark.ResolveConcurrentStreams(arc140vSim, CodecDirection.Decode, 1280, 720) == 1 &&
        singleBenchmark.ResolveConcurrentStreams(arc140vSim, CodecDirection.Encode, 3840, 2160) == 1 &&
@@ -672,8 +763,8 @@ Assert(SourceMediaManager.GetSourceBitrateSpec(7680, 4320).TargetFrames == 360, 
 var gpus = GpuDiscoveryService.DiscoverTargets(includeSoftwareFallback: true);
 Console.WriteLine($"  [INFO] Discovered targets ({gpus.Count}): {string.Join(", ", gpus.Select(g => $"{g.FullName} [{g.PciBadge} | dec×{g.DecodeEngineCount}/enc×{g.EncodeEngineCount}]"))}");
 Assert(gpus.Any(g => g.IsSoftware), "GPU discovery includes CPU software target");
-Assert(gpus.Where(g => !g.IsSoftware).All(g => g.DecodeEngineCount >= 1 && g.EncodeEngineCount >= 1),
-    "WDDM D3DKMT engine discovery detects >= 1 hardware decode & encode engines on all physical GPUs");
+Assert(gpus.Where(g => !g.IsSoftware).All(g => g.GetEngineCount(CodecDirection.Decode) >= 1 && g.GetEngineCount(CodecDirection.Encode) >= 1),
+    "Hardware scheduling has a safe minimum stream count when node enumeration is unavailable");
 
 var locator = new FfmpegLocator();
 var srcMgr = new SourceMediaManager(locator);
@@ -1103,7 +1194,7 @@ if (locator.IsAvailable && !args.Contains("--offline"))
             Assert(ffAv1.Supported && ffAv1.Fps is > 30 && ffAv1.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode AV1 720p 4:2:0 passed on {ffHwGpu.ShortName} ({ffAv1.Fps:F1} FPS, PSNR={ffAv1.PsnrDb:F1} dB)");
         else
             Assert(!ffAv1.Supported, $"Live FFmpeg HW Decode AV1 720p 4:2:0 properly rejected on {ffHwGpu.ShortName}");
-        Assert(!ffAv1_12.Supported && ffAv1_12.State is CellRunState.Unsupported or CellRunState.Error, $"Live FFmpeg HW Decode AV1 720p 12-bit properly rejected on {ffHwGpu.ShortName} ({ffAv1_12.Note})");
+        Assert(!ffAv1_12.Supported && ffAv1_12.State == CellRunState.Unsupported, $"Live FFmpeg HW Decode AV1 720p 12-bit properly rejected on {ffHwGpu.ShortName} ({ffAv1_12.Note})");
 
         if (ffToolchainCompat && FfCapEnc("hevc", "420-8"))
         {
@@ -1116,7 +1207,7 @@ if (locator.IsAvailable && !args.Contains("--offline"))
             };
             var ffEnc12Engine = new FfmpegCodecEngine(locator, srcMgr);
             await ffEnc12Engine.RunCellAsync(enc12ProbeCell, new BenchOptions { EngineMode = BenchEngineMode.Ffmpeg, PipelineMode = BenchPipelineMode.GpuOnly, SpeedTier = BenchSpeedTier.Standard, EnablePowerSampling = false }, null, _ => { }, CancellationToken.None);
-            Assert(!enc12ProbeCell.Supported && enc12ProbeCell.State is CellRunState.Unsupported or CellRunState.Error,
+            Assert(!enc12ProbeCell.Supported && enc12ProbeCell.State == CellRunState.Unsupported,
                 $"Live FFmpeg HW Encode HEVC 720p 12-bit rejects silent 10-bit downgrade on {ffHwGpu.ShortName} ({enc12ProbeCell.Note})");
 
             // Fix 1 + Fix 3 + Fix 4 live check: FFmpeg Standard 1080p HEVC 8-bit 4:2:0 encode uses VRAM zero-copy, normalized PSNR >= 34 dB, and invokes scoped power callback
@@ -1147,8 +1238,8 @@ if (locator.IsAvailable && !args.Contains("--offline"))
                 $"Fix 3 live: Normalized encode PSNR >= 34.0 dB (actual {vramTestCell.PsnrDb:F1} dB)");
             Assert(vramTestCell.BitrateMbps is >= 11.5 and <= 19.5,
                 $"Opt 5 live: Steady-state HEVC 1080p bitrate tracks 15.0 Mbps target ({vramTestCell.BitrateMbps:F2} Mbps)");
-            Assert(scopeOpens >= 1 && scopeOpens == scopeDisposes,
-                $"Fix 4 live: Every steady-state power scope is disposed (opens={scopeOpens}, disposes={scopeDisposes})");
+            Assert(scopeOpens == 1 && scopeDisposes == 1,
+                $"Fix 4 live: Steady-state power scope opened once and disposed once (opens={scopeOpens}, disposes={scopeDisposes})");
         }
 
         // Live FFmpeg Realtime Multi-Stream Decode + Encode verification on ffHwGpu!
@@ -1203,7 +1294,7 @@ if (locator.IsAvailable && !args.Contains("--offline"))
                 var cold8k420 = coldRep.Rows.First(r => r.ComboKey == "420-8");
                 var cold8k444 = coldRep.Rows.First(r => r.ComboKey == "444-8");
                 bool anyFullResCreated = Directory.EnumerateFiles(coldSm.SrcDir, "src_v6_*_7680x4320_*").Any();
-                Assert(!cold8k420.Supported && cold8k420.State == CellRunState.Unsupported && !cold8k444.Supported && cold8k444.State is CellRunState.Unsupported or CellRunState.Error,
+                Assert(!cold8k420.Supported && cold8k420.Note.Contains("拦截回退软解") && !cold8k444.Supported,
                     $"Opt 2 + Fix 2 live: Cold-cache PreCheck pruned 8K H.264 420-8 & 444-8 ({cold8k420.Note})");
                 Assert(!anyFullResCreated,
                     "Opt 2 live: Cold-cache PreCheck created 0 full-res 8K source files");

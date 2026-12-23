@@ -12,7 +12,11 @@ enum NativeCodecId : int32_t {
     CODEC_H264 = 1,
     CODEC_HEVC = 2,
     CODEC_VP9  = 3,
-    CODEC_AV1  = 4
+    CODEC_AV1  = 4,
+    CODEC_MJPEG = 5,
+    CODEC_VP8 = 6,
+    CODEC_MPEG2 = 7,
+    CODEC_VVC = 8
 };
 
 // Chroma IDs

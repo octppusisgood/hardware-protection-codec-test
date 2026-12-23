@@ -241,6 +241,16 @@ NATIVE_API void NativeRequestStop(int32_t stop) {
 NATIVE_API int32_t NativeProbeCapability(const NativeCapQuery* req, NativeCapResult* res) {
     if (!req || !res) return E_INVALIDARG;
     memset(res, 0, sizeof(*res));
+    if (req->codecId == CODEC_VVC) {
+        CopyUtf8(res->decodeDetail, sizeof(res->decodeDetail), "当前 D3D11/MF 路径尚未接入 H.266；请使用 FFmpeg/QSV");
+        CopyUtf8(res->encodeDetail, sizeof(res->encodeDetail), "当前 D3D11/MF 路径尚未接入 H.266");
+        return S_OK;
+    }
+    if (req->codecId == CODEC_MJPEG && req->bitDepth != 8) {
+        CopyUtf8(res->decodeDetail, sizeof(res->decodeDetail), "当前 MJPEG 测试路径仅支持 8-bit");
+        CopyUtf8(res->encodeDetail, sizeof(res->encodeDetail), "当前 MJPEG 测试路径仅支持 8-bit");
+        return S_OK;
+    }
     ScopedComMf comMf;
 
     ComPtr<IDXGIAdapter1> adapter;
@@ -306,7 +316,7 @@ NATIVE_API int32_t NativeProbeCapability(const NativeCapQuery* req, NativeCapRes
             if (mftActivate) mftActivate->ShutdownObject();
 
             if (typeOk) {
-                if (req->chroma != CHROMA_420 || req->bitDepth > 8) {
+                if (req->codecId == CODEC_MJPEG || req->codecId == CODEC_VP8 || req->codecId == CODEC_MPEG2 || req->chroma != CHROMA_420 || req->bitDepth > 8) {
                     auto fmtCheck = VerifyMfEncoderOutputFormatCached(
                         vendorId, adapterLuid, dxgiMgr.Get(),
                         req->codecId, req->chroma, req->bitDepth, mftName);

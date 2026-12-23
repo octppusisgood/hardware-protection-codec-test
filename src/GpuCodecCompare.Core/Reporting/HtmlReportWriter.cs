@@ -75,6 +75,7 @@ public static class HtmlReportWriter
             AppendCard(sb, "程序版本", $"v{BenchmarkSessionReport.ProgramVersion} · 构建 {BenchmarkSessionReport.BuildId}");
         }
         else AppendCard(sb, "处理器与功耗基线", $"{report.CpuModel} · {(report.IdleWatts.HasValue ? $"待机 {report.IdleWatts:F1}W ({report.PowerSourceName})" : "功耗 N/A")}");
+        if (!report.Target.IsSoftware) AppendCard(sb, "编解码节点", $"{report.Target.EngineCountLabel} · {report.Target.EngineCountSource}");
         AppendCard(sb, "解码综合摘要", decSum.CompactText);
         AppendCard(sb, "编码综合摘要", encSum.CompactText);
         sb.AppendLine("</div>");
@@ -114,14 +115,14 @@ public static class HtmlReportWriter
             sb.AppendLine("<table><thead><tr><th>格式</th><th>分辨率</th><th>规格</th><th>D3D11 原生硬解</th><th>D3D11 Profile</th><th>MF 硬件编码</th><th>MF 硬件编码器</th></tr></thead><tbody>");
             foreach (var cap in report.NativeCapabilities)
             {
-                string dTag = cap.D3d11DecodeSupported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>";
-                string eTag = cap.MfHwEncodeSupported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>";
+                string dTag = cap.ProbeSkipped ? "未检测" : cap.D3d11DecodeSupported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>";
+                string eTag = cap.ProbeSkipped ? "未检测" : cap.MfHwEncodeSupported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>";
                 sb.AppendLine($"<tr><td>{E(cap.CodecTitle)}</td><td>{E(cap.ResolutionName)}</td><td>{E(cap.ComboDisplay)}</td><td>{dTag}</td><td>{E(cap.D3d11ProfileName)}</td><td>{eTag}</td><td>{E(cap.MfEncoderName)}</td></tr>");
             }
             sb.AppendLine("</tbody></table>");
         }
 
-
+        
         if (report.Options.StressTest)
             sb.AppendLine("<div class=\"legend\">满载测试 · 联合成绩按编码 / 解码排列。* 满载未确认。平均功耗和峰值来自同一计时窗口。</div>");
         else if (report.Options.PipelineMode == BenchPipelineMode.RealtimeCapacity)
@@ -137,6 +138,7 @@ public static class HtmlReportWriter
             sb.AppendLine("<th class=\"num\">能效(FPS/W)</th>");
         }
         if (report.Options.StressTest) sb.Append("<th>待机 W</th><th>峰值 W</th><th>编码占用 %</th><th>解码占用 %</th>");
+        if (!basic) sb.Append("<th>媒体节点占用 %</th><th>占用率来源</th><th>实际输出格式</th>");
         if (basic) sb.Append("<th>供电状态</th><th>测试开始时间</th><th>测试结束时间</th>");
         sb.AppendLine("<th>备注</th></tr></thead><tbody>");
 
@@ -148,7 +150,7 @@ public static class HtmlReportWriter
                 ? "<span style=\"color:#f59e0b;font-weight:700\">异常</span>"
                 : r.FormatDowngraded ? $"<span class=\"downgrade\">{E(r.SupportLabel)}</span>"
                 : (r.Supported ? "<span class=\"ok\">支持</span>" : $"<span class=\"no\">{E(r.SupportLabel)}</span>");
-            string engTag = r.Combined ? r.Target.EngineCountLabel : r.Target.IsSoftware ? "CPU" : $"×{Math.Max(1, r.HwEngineCount)}";
+            string engTag = r.Combined ? r.Target.EngineCountLabel : r.Target.IsSoftware ? "CPU" : (r.HwEngineCount > 0 ? $"×{r.HwEngineCount}" : "未知");
             string streamTag = r.StressTest ? r.StreamLabel : r.SmoothStreamCount.HasValue ? $"{r.StreamLabel} @{r.TargetStreamFps}" : "—";
             sb.Append($"<tr><td>{E(r.DirectionLabel)}</td><td>{E(r.CodecTitle)}</td><td>{E(r.ResolutionName)}</td><td>{E(r.BitLabel)}</td><td>{E(r.ChromaLabel)}</td><td>{E(r.ToolName)}</td><td class=\"num\">{E(engTag)}</td><td>{supTag}</td><td>{E(string.IsNullOrEmpty(r.OfficialStatus) ? "—" : r.OfficialStatus)}</td>");
             if (!basic) sb.Append($"<td class=\"num\">{E(streamTag)}</td>");
@@ -162,6 +164,7 @@ public static class HtmlReportWriter
                 sb.Append($"<td class=\"num\">{Fmt(r.EfficiencyFpsPerW, "0.00")}</td>");
             }
             if (report.Options.StressTest) sb.Append($"<td>{Fmt(r.PowerIdleW)}</td><td>{Fmt(r.PowerMaxW)}</td><td>{Fmt(r.EncodeUsage)}</td><td>{Fmt(r.DecodeUsage)}</td>");
+            if (!basic) sb.Append($"<td>{Fmt(r.EngineUsage)}</td><td>{E(r.EngineUsageSource)}</td><td>{E(r.OutputPixelFormat)}</td>");
             string telemetry = basic ? "" : r.PowerAvgW.HasValue
                 ? $" · {r.PowerSource}（{r.PowerSamples.Count} 次）" : r.PowerIssue.Length > 0 ? $" · 功耗 {r.PowerIssue}" : "";
             string rounds = !r.AllPoints.Any() ? "" :

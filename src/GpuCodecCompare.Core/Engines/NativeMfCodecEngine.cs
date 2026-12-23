@@ -53,6 +53,16 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                         ct.ThrowIfCancellationRequested();
                         if (!CodecCatalog.Combos.TryGetValue(comboKey, out var combo)) continue;
 
+                        string? unavailable = CodecCatalog.GetUnavailableTestReason(codecKey, comboKey, resSpec.Width, resSpec.Height);
+                        if (unavailable == null && codecKey == "vvc") unavailable = "当前原生 D3D11/MF 路径尚未接入 H.266";
+                        if (unavailable != null)
+                        {
+                            results.Add(new NativeCapabilityEntry { CodecKey = codecKey, CodecTitle = codecTitle,
+                                ResolutionName = resName, ComboKey = comboKey, ComboDisplay = combo.DisplayName,
+                                ProbeSkipped = true, DecodeDetail = unavailable, EncodeDetail = unavailable });
+                            continue;
+                        }
+
                         var query = new NativeInterop.NativeCapQuery
                         {
                             LuidLow = target.LuidLow,
@@ -113,6 +123,15 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             return false;
         }
 
+        if (cell.RejectUnavailableTestFormat()) return false;
+        if (cell.CodecKey == "vvc")
+        {
+            cell.State = CellRunState.Error;
+            cell.Supported = false;
+            cell.Note = "当前 D3D11/MF 路径尚未接入 H.266；请使用 FFmpeg/QSV";
+            return false;
+        }
+
         if (NativeInterop.ToNativeCodecId(cell.CodecKey) == 0)
         {
             cell.Supported = false;
@@ -167,6 +186,15 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             return;
         }
 
+        if (cell.RejectUnavailableTestFormat()) return;
+        if (cell.CodecKey == "vvc")
+        {
+            cell.State = CellRunState.Error;
+            cell.Supported = false;
+            cell.Note = "当前 D3D11/MF 路径尚未接入 H.266；请使用 FFmpeg/QSV";
+            return;
+        }
+
         int codecId = NativeInterop.ToNativeCodecId(cell.CodecKey);
         if (codecId == 0)
         {
@@ -195,6 +223,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             IDisposable? sampler = null;
             long? minFrames = null;
             var clock = System.Diagnostics.Stopwatch.StartNew();
+            bool memoryAborted = false;
+            double lastMemoryCheck = 0;
             NativeInterop.MeasurementObserver observer = (phase, frames, seconds) =>
             {
                 // Never let a telemetry exception unwind through native worker code.
@@ -202,6 +232,16 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 {
                     if (phase == 3)
                     {
+                        double now = clock.Elapsed.TotalSeconds;
+                        if (cell.ConcurrentStreams > 1 && now - lastMemoryCheck >= 0.5)
+                        {
+                            lastMemoryCheck = now;
+                            if (GpuCodecCompare.Core.Orchestration.BenchmarkRunner.IsCriticalMemoryPressure())
+                            {
+                                memoryAborted = true;
+                                return 1;
+                            }
+                        }
                         if (ct.IsCancellationRequested || cell.Measurement.Observe(seconds, frames, realtimeMinimum: minFrames)) return 1;
                         return cell.Measurement.RestartRequested ? 2 : 0;
                     }
@@ -226,6 +266,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 }
                 return 0;
             };
+            cell.Measurement.WorkerPids.TryAdd(Environment.ProcessId, 0);
             NativeInterop.NativeSetMeasurementObserver(observer);
             try
             {
@@ -233,6 +274,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 using var registration = ct.Register(() => NativeInterop.NativeRequestStop(1));
                 var result = nativeCall();
                 ct.ThrowIfCancellationRequested();
+                if (memoryAborted) throw new InvalidOperationException("测量期间系统内存或提交余量不足，已停止此轮");
                 if (minFrames.HasValue && result.ElapsedSec > 0)
                     cell.SlowestFps = cell.Measurement.MinimumRate(minFrames.Value, result.ElapsedSec);
                 if (cell.IsRealtime && cell.Measurement.Complete && result.ActiveStreams > 0)
@@ -269,13 +311,13 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             return;
         }
 
-        // Media Foundation SourceReader works best with MP4 container; zero-reencode remux cached copy
+        // Remux without re-encoding to a Media Foundation-compatible container.
         string mp4Source = await _sourceManager.EnsureMp4ForNativeDecodeAsync(sourceFile, cell.CodecKey, ct);
         if (string.IsNullOrEmpty(mp4Source) || !File.Exists(mp4Source))
         {
             cell.Supported = false;
             cell.State = CellRunState.Unsupported;
-            cell.Note = "无法封装为 MF 原生可读的 MP4 码流";
+            cell.Note = "无法封装为 MF 原生可读的码流容器";
             return;
         }
 
@@ -338,6 +380,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             bool missingOsExtension = decErr.Contains("0xC00D5212", StringComparison.OrdinalIgnoreCase)
                                    || decErr.Contains("未安装 Windows", StringComparison.OrdinalIgnoreCase);
             cell.State = missingOsExtension ? CellRunState.Error : CellRunState.Unsupported;
+            cell.FormatMismatch = !missingOsExtension && decErr.Contains("输出格式与请求位深/色度不匹配", StringComparison.Ordinal);
             cell.Note = string.IsNullOrEmpty(decErr) ? "原生 D3D11/MF 解码不支持" : decErr;
             return;
         }
@@ -447,6 +490,16 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             cell.Supported = false;
             cell.State = CellRunState.Unsupported;
             cell.Note = string.IsNullOrEmpty(err) ? "原生 MF 硬件编码不支持" : err;
+            var mismatch = System.Text.RegularExpressions.Regex.Match(err, @"实测码流\s+4:([024]):([024])\s+(8|10|12)-bit");
+            if (mismatch.Success)
+            {
+                string actual = $"4{mismatch.Groups[1].Value}{mismatch.Groups[2].Value}-{mismatch.Groups[3].Value}";
+                if (CodecCatalog.Combos.TryGetValue(actual, out var actualCombo) && actual != cell.ComboKey)
+                {
+                    cell.FormatMismatch = true;
+                    cell.OutputPixelFormat = actualCombo.FfmpegPixFmt;
+                }
+            }
             return;
         }
 

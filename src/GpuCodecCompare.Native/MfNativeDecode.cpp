@@ -347,6 +347,8 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
         const char* extName = (req->codecId == CODEC_HEVC) ? "HEVC 视频扩展"
                             : (req->codecId == CODEC_AV1)  ? "AV1 视频扩展"
                             : (req->codecId == CODEC_VP9)  ? "VP9 视频扩展"
+                            : (req->codecId == CODEC_VP8)  ? "Web 媒体扩展"
+                            : (req->codecId == CODEC_MPEG2) ? "MPEG-2 视频扩展"
                             : "对应视频解码扩展";
         return "硬件驱动支持 " + profileName + "，但系统未安装 Windows「" + std::string(extName) + "」(" + FormatHr(errHr) + ")；请到 Microsoft Store 安装或改用 FFmpeg 引擎";
     };

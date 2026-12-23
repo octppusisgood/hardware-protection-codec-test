@@ -11,6 +11,10 @@ internal static class NativeInterop
     internal const int CodecHevc = 2;
     internal const int CodecVp9  = 3;
     internal const int CodecAv1  = 4;
+    internal const int CodecMjpeg = 5;
+    internal const int CodecVp8 = 6;
+    internal const int CodecMpeg2 = 7;
+    internal const int CodecVvc = 8;
 
     internal const int PipeGpuOnly      = 0;
     internal const int PipePlatform     = 1;
@@ -139,6 +143,10 @@ internal static class NativeInterop
         "hevc" => CodecHevc,
         "vp9"  => CodecVp9,
         "av1"  => CodecAv1,
+        "mjpeg" => CodecMjpeg,
+        "vp8" => CodecVp8,
+        "mpeg2video" => CodecMpeg2,
+        "vvc" => CodecVvc,
         _ => 0
     };
 

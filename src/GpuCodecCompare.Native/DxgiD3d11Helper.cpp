@@ -26,6 +26,15 @@ static const GUID kDxvaHevcMain        = { 0x5b11d51b, 0x2f4c, 0x4452, { 0xbc, 0
 static const GUID kDxvaHevcMain10      = { 0x107af0e0, 0xef1a, 0x4d19, { 0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13 } };
 static const GUID kDxvaH264NoFgt       = { 0x1b81be68, 0xa0c7, 0x11d3, { 0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5 } };
 
+static const GUID kDxvaVp8 = { 0x90b899ea, 0x3a62, 0x4705, { 0x88, 0xb3, 0x8d, 0xf0, 0x4b, 0x27, 0x44, 0xe7 } };
+static const GUID kDxvaMpeg2 = { 0xee27417f, 0x5e28, 0x4e65, { 0xbe, 0xea, 0x1d, 0x26, 0xb5, 0x08, 0xad, 0xc9 } };
+static const GUID kDxvaMpeg1And2 = { 0x86695f12, 0x340e, 0x4f04, { 0x9f, 0xd3, 0x92, 0x53, 0xdd, 0x32, 0x74, 0x60 } };
+
+// Windows SDK D3D11_DECODER_PROFILE_MJPEG_VLD_* GUIDs, for SDK/linker compatibility.
+static const GUID kDxvaMjpeg420 = { 0x725cb506, 0x0c29, 0x43c4, { 0x94, 0x40, 0x8e, 0x93, 0x97, 0x90, 0x3a, 0x04 } };
+static const GUID kDxvaMjpeg422 = { 0x5b77b9cd, 0x1a35, 0x4c30, { 0x9f, 0xd8, 0xef, 0x4b, 0x60, 0xc0, 0x35, 0xdd } };
+static const GUID kDxvaMjpeg444 = { 0xd95161f9, 0x0d44, 0x47e6, { 0xbc, 0xf5, 0x1b, 0xfb, 0xfb, 0x26, 0x8f, 0x97 } };
+
 // MFVideoFormat_AV1 / VP9 / P016 / Y210 / Y216 / Y410 / Y416 (defined explicitly for SDK compatibility)
 static const GUID kMfSubAv1  = { 0x31305641, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'AV01'
 static const GUID kMfSubVp9  = { 0x30395056, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }; // 'VP90'
@@ -97,6 +106,9 @@ GUID GetMfVideoSubtypeForCodec(int32_t codecId) {
         case CODEC_HEVC: return MFVideoFormat_HEVC;
         case CODEC_VP9:  return kMfSubVp9;
         case CODEC_AV1:  return kMfSubAv1;
+        case CODEC_MJPEG: return MFVideoFormat_MJPG;
+        case CODEC_VP8: return MFVideoFormat_VP80;
+        case CODEC_MPEG2: return MFVideoFormat_MPEG2;
         default:         return GUID_NULL;
     }
 }
@@ -107,6 +119,10 @@ const char* GetCodecShortName(int32_t codecId) {
         case CODEC_HEVC: return "HEVC";
         case CODEC_VP9:  return "VP9";
         case CODEC_AV1:  return "AV1";
+        case CODEC_MJPEG: return "MJPEG";
+        case CODEC_VP8: return "VP8";
+        case CODEC_MPEG2: return "MPEG-2";
+        case CODEC_VVC: return "H.266";
         default:         return "Unknown";
     }
 }
@@ -242,6 +258,34 @@ bool QueryD3d11DecodeSupport(
         else if (chroma == CHROMA_444 && bitDepth == 10) { wantedProfile = kDxvaHevcMain10_444; wantedName = "HEVC_VLD_MAIN10_444"; }
         else if (chroma == CHROMA_444 && bitDepth == 12) { wantedProfile = kDxvaHevcMain12_444; wantedName = "HEVC_VLD_MAIN12_444"; }
         else { outDetail = "不支持的 HEVC 色度/位深组合"; return false; }
+    } else if (codecId == CODEC_VP8) {
+        if (chroma != CHROMA_420 || bitDepth != 8) {
+            outDetail = "VP8 仅支持 4:2:0 8-bit";
+            return false;
+        }
+        wantedProfile = kDxvaVp8;
+        wantedName = "VP8_VLD";
+    } else if (codecId == CODEC_MPEG2) {
+        if ((chroma != CHROMA_420 && chroma != CHROMA_422) || bitDepth != 8) {
+            outDetail = "MPEG-2 测试路径仅支持 4:2:0/4:2:2 8-bit";
+            return false;
+        }
+        wantedProfile = kDxvaMpeg2;
+        wantedName = "MPEG2_VLD";
+        altProfile = kDxvaMpeg1And2;
+        altName = "MPEG2and1_VLD";
+    } else if (codecId == CODEC_VVC) {
+        outDetail = "本程序的 D3D11/MF 路径尚未提供 H.266 原生接口；请使用 FFmpeg/QSV";
+        return false;
+    } else if (codecId == CODEC_MJPEG) {
+        if (bitDepth != 8) {
+            outDetail = "当前 MJPEG 测试路径仅支持 8-bit";
+            return false;
+        }
+        if (chroma == CHROMA_420) { wantedProfile = kDxvaMjpeg420; wantedName = "MJPEG_VLD_420"; }
+        else if (chroma == CHROMA_422) { wantedProfile = kDxvaMjpeg422; wantedName = "MJPEG_VLD_422"; }
+        else if (chroma == CHROMA_444) { wantedProfile = kDxvaMjpeg444; wantedName = "MJPEG_VLD_444"; }
+        else { outDetail = "不支持的 MJPEG 色度组合"; return false; }
     } else if (codecId == CODEC_VP9) {
         if (chroma == CHROMA_420 && bitDepth == 8)       { wantedProfile = kDxvaVp9Profile0;    wantedName = "VP9_VLD_PROFILE0"; }
         else if (chroma == CHROMA_420 && bitDepth == 10) { wantedProfile = kDxvaVp9Profile2_10; wantedName = "VP9_VLD_10BIT_PROFILE2"; }
@@ -1068,6 +1112,67 @@ bool ParseVp9UncompressedHeader(const uint8_t* data, size_t size, int32_t& outCh
     return true;
 }
 
+bool ParseVp8FrameHeader(const uint8_t* data, size_t size, int32_t& chroma, int32_t& bitDepth)
+{
+    if (size < 10 || (data[0] & 1) != 0 ||
+        data[3] != 0x9d || data[4] != 0x01 || data[5] != 0x2a) return false;
+    chroma = CHROMA_420;
+    bitDepth = 8;
+    return true;
+}
+
+bool ParseMpeg2SequenceHeader(const uint8_t* data, size_t size, int32_t& chroma, int32_t& bitDepth)
+{
+    bool sequenceHeader = false;
+    for (size_t i = 0; i + 5 < size; ++i) {
+        if (data[i] != 0 || data[i + 1] != 0 || data[i + 2] != 1) continue;
+        if (data[i + 3] == 0xb3) sequenceHeader = true;
+        if (sequenceHeader && data[i + 3] == 0xb5 && (data[i + 4] >> 4) == 1) {
+            int sampling = (data[i + 5] >> 1) & 3;
+            if (sampling == 1) chroma = CHROMA_420;
+            else if (sampling == 2) chroma = CHROMA_422;
+            else if (sampling == 3) chroma = CHROMA_444;
+            else return false;
+            bitDepth = 8;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ParseMjpegFrameHeader(const uint8_t* data, size_t size, int32_t& chroma, int32_t& bitDepth)
+{
+    if (size < 4 || data[0] != 0xff || data[1] != 0xd8) return false;
+    size_t pos = 2;
+    while (pos < size) {
+        if (data[pos++] != 0xff) return false;
+        while (pos < size && data[pos] == 0xff) ++pos;
+        if (pos >= size) return false;
+        uint8_t marker = data[pos++];
+        if (marker == 0xda || marker == 0xd9) return false;
+        if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+        if (size - pos < 2) return false;
+        size_t length = (size_t(data[pos]) << 8) | data[pos + 1];
+        if (length < 2 || length > size - pos) return false;
+        if (marker == 0xc0 || marker == 0xc1 || marker == 0xc2) {
+            if (length < 17 || data[pos + 7] != 3) return false;
+            // Require Y, Cb and Cr component identifiers; RGB JPEG does not verify YUV 4:4:4.
+            if (data[pos + 8] != 1 || data[pos + 11] != 2 || data[pos + 14] != 3) return false;
+            bitDepth = data[pos + 2];
+            uint8_t y = data[pos + 9], cb = data[pos + 12], cr = data[pos + 15];
+            if (cb != cr || (cb >> 4) == 0 || (cb & 15) == 0) return false;
+            int yh = y >> 4, yv = y & 15, ch = cb >> 4, cv = cb & 15;
+            if (yh == ch && yv == cv) chroma = CHROMA_444;
+            else if (yh == 2 * ch && yv == cv) chroma = CHROMA_422;
+            else if (yh == 2 * ch && yv == 2 * cv) chroma = CHROMA_420;
+            else return false;
+            return true;
+        }
+        pos += length;
+    }
+    return false;
+}
+
 } // namespace
 
 bool VerifyEncodedBitstreamFormat(
@@ -1094,6 +1199,12 @@ bool VerifyEncodedBitstreamFormat(
         parsed = ParseVp9UncompressedHeader(data, size, outActualChroma, outActualBitDepth);
     } else if (codecId == CODEC_AV1) {
         parsed = ParseAv1SeqHeader(data, size, outActualChroma, outActualBitDepth);
+    } else if (codecId == CODEC_MJPEG) {
+        parsed = ParseMjpegFrameHeader(data, size, outActualChroma, outActualBitDepth);
+    } else if (codecId == CODEC_VP8) {
+        parsed = ParseVp8FrameHeader(data, size, outActualChroma, outActualBitDepth);
+    } else if (codecId == CODEC_MPEG2) {
+        parsed = ParseMpeg2SequenceHeader(data, size, outActualChroma, outActualBitDepth);
     } else {
         return true;
     }

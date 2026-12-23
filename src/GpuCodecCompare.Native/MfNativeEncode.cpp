@@ -695,6 +695,10 @@ static int32_t RunSingleStreamMfEncodeCore(
     if (bitstreamFormatMismatch) {
         return S_OK;
     }
+    if ((req->codecId == CODEC_MJPEG || req->codecId == CODEC_VP8 || req->codecId == CODEC_MPEG2) && !bitstreamFormatVerified) {
+        CopyUtf8(res->errorMessage, sizeof(res->errorMessage), "未能验证实际码流色度及位深");
+        return S_OK;
+    }
 
     if (outputTotal == 0) {
         if (res->errorMessage[0] == '\0')

@@ -90,3 +90,4 @@ internal sealed class FullLoadWindow(bool encode, bool decode, bool probe, bool 
 
     public void Dispose() => Interlocked.Exchange(ref _sampler, null)?.Dispose();
 }
+

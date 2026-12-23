@@ -90,7 +90,7 @@ public sealed partial class SourceMediaManager
         int totalFrames = (customFrames > 0 || spec.TargetFrames <= seedFrames)
             ? seedFrames
             : (int)(Math.Ceiling(spec.TargetFrames / (double)seedFrames) * seedFrames);
-        string fileName = $"src_v6_{codecKey}_{w}x{h}_{fps}_{totalFrames}_{comboKey}.{codec.ContainerExt}";
+        string fileName = $"src_v{(codecKey == "mjpeg" ? 7 : 6)}_{codecKey}_{w}x{h}_{fps}_{totalFrames}_{comboKey}.{codec.ContainerExt}";
 
         if (Directory.Exists(SharedSamplesDir))
         {
@@ -135,7 +135,7 @@ public sealed partial class SourceMediaManager
                 "-hide_banner", "-y", "-nostdin", "-nostats",
                 "-f", "lavfi", "-i", lavfi,
                 "-frames:v", "2",
-                "-pix_fmt", combo.FfmpegPixFmt,
+                "-pix_fmt", codecKey == "mjpeg" ? $"yuvj{combo.ChromaKey}p" : codecKey == "vvc" ? "yuv420p10le" : combo.FfmpegPixFmt,
                 "-g", "2",
                 "-c:v", enc
             };
@@ -144,7 +144,11 @@ public sealed partial class SourceMediaManager
 
             await RunProcessAsync(_locator.FfmpegPath!, args, timeoutMs: 45_000, ct);
             if (File.Exists(probePath) && new FileInfo(probePath).Length > 512)
-                return probePath;
+            {
+                if (codecKey is not ("vvc" or "vp8" or "mpeg2video") ||
+                    ValidClip(await ProbeVideoInfoAsync(probePath, ct, true), codecKey, combo, w, h, fps, 2))
+                    return probePath;
+            }
 
             TryDelete(probePath);
             if (attempt == 0 && !string.IsNullOrEmpty(altEnc) && altEnc != enc)
@@ -221,7 +225,7 @@ public sealed partial class SourceMediaManager
             : (int)(Math.Ceiling(spec.TargetFrames / (double)seedFrames) * seedFrames);
         int loopCount = Math.Max(0, (totalFrames / Math.Max(1, seedFrames)) - 1);
 
-        string fileName = $"src_v6_{codecKey}_{w}x{h}_{fps}_{totalFrames}_{comboKey}.{codec.ContainerExt}";
+        string fileName = $"src_v{(codecKey == "mjpeg" ? 7 : 6)}_{codecKey}_{w}x{h}_{fps}_{totalFrames}_{comboKey}.{codec.ContainerExt}";
 
         // Check shared samples folder first
         if (Directory.Exists(SharedSamplesDir))
@@ -263,7 +267,7 @@ public sealed partial class SourceMediaManager
         var (enc, extra, altEnc, altExtra) = GetSourceEncPlan(codecKey, comboKey, reqMbps);
         string seedFile = file;
         string lavfi = $"testsrc2=s={w}x{h}:r={fps},format={combo.FfmpegPixFmt},noise=alls=6:allf=t:all_seed=42,trim=end_frame={seedFrames}";
-        bool doCalib = seedFrames >= 30 && codecKey is "h264" or "hevc" or "vp9" or "av1" && spec.TargetMbps > 0;
+        bool doCalib = seedFrames >= 30 && codecKey is "h264" or "hevc" or "vp9" or "av1" or "mjpeg" or "vp8" or "mpeg2video" or "vvc" && spec.TargetMbps > 0;
         double seedDurSec = seedFrames / (double)Math.Max(1, fps);
 
         string lastErr = "";
@@ -276,7 +280,7 @@ public sealed partial class SourceMediaManager
                 "-hide_banner", "-y", "-nostdin", "-nostats",
                 "-f", "lavfi", "-i", lavfi,
                 "-frames:v", seedFrames.ToString(),
-                "-pix_fmt", combo.FfmpegPixFmt,
+                "-pix_fmt", codecKey == "mjpeg" ? $"yuvj{combo.ChromaKey}p" : codecKey == "vvc" ? "yuv420p10le" : combo.FfmpegPixFmt,
                 "-g", seedFrames.ToString(),
                 "-c:v", enc
             };
@@ -309,7 +313,7 @@ public sealed partial class SourceMediaManager
                             "-hide_banner", "-y", "-nostdin", "-nostats",
                             "-f", "lavfi", "-i", lavfi,
                             "-frames:v", seedFrames.ToString(),
-                            "-pix_fmt", combo.FfmpegPixFmt,
+                            "-pix_fmt", codecKey == "mjpeg" ? $"yuvj{combo.ChromaKey}p" : codecKey == "vvc" ? "yuv420p10le" : combo.FfmpegPixFmt,
                             "-g", seedFrames.ToString(),
                             "-c:v", enc
                         };
@@ -355,10 +359,12 @@ public sealed partial class SourceMediaManager
 
     public async Task<string> EnsureMp4ForNativeDecodeAsync(string sourcePath, string codecKey, CancellationToken ct)
     {
-        if (sourcePath.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase))
+        // AVI preserves the standard MJPG subtype for Media Foundation.
+        string extension = codecKey switch { "mjpeg" => ".avi", "vp8" => ".webm", "mpeg2video" => ".ts", _ => ".mp4" };
+        if (sourcePath.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
             return sourcePath;
 
-        string mp4Name = Path.GetFileNameWithoutExtension(sourcePath) + ".mp4";
+        string mp4Name = Path.GetFileNameWithoutExtension(sourcePath) + extension;
         string mp4Path = Path.Combine(IsExpanded(sourcePath) ? RunDir : NativeSrcDir, mp4Name);
         if (File.Exists(mp4Path) && new FileInfo(mp4Path).Length > 4096)
             return mp4Path;
@@ -366,7 +372,7 @@ public sealed partial class SourceMediaManager
         if (!_locator.IsAvailable)
             return "";
 
-        string tmpMp4 = $"{mp4Path}.tmp.{Environment.ProcessId}.mp4";
+        string tmpMp4 = $"{mp4Path}.tmp.{Environment.ProcessId}{extension}";
         TryDelete(tmpMp4);
 
         var args = new List<string>
@@ -376,7 +382,10 @@ public sealed partial class SourceMediaManager
         };
         if (codecKey.Equals("hevc", StringComparison.OrdinalIgnoreCase))
             args.AddRange(["-tag:v", "hvc1"]);
-        args.AddRange(["-movflags", "+faststart", "-f", "mp4", tmpMp4]);
+        if (codecKey == "mjpeg") args.AddRange(["-tag:v", "MJPG", "-f", "avi", tmpMp4]);
+        else if (codecKey == "mpeg2video") args.AddRange(["-f", "mpegts", tmpMp4]);
+        else if (codecKey == "vp8") args.AddRange(["-f", "webm", tmpMp4]);
+        else args.AddRange(["-movflags", "+faststart", "-f", "mp4", tmpMp4]);
 
         await RunProcessAsync(_locator.FfmpegPath!, args, timeoutMs: 45_000, ct);
         if (File.Exists(tmpMp4) && new FileInfo(tmpMp4).Length > 4096)
@@ -417,6 +426,10 @@ public sealed partial class SourceMediaManager
                 ? ("libsvtav1", ["-preset", "12", "-rc", "1", "-b:v", $"{brK}k", "-svtav1-params", "tile-columns=1:tile-rows=1"],
                    "libaom-av1", ["-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-tiles", "2x2", "-b:v", $"{brK}k", "-maxrate", $"{aomMxK}k", "-bufsize", $"{bfK}k"])
                 : ("libaom-av1", ["-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-tiles", "2x2", "-b:v", $"{brK}k", "-maxrate", $"{aomMxK}k", "-bufsize", $"{bfK}k"], "", []),
+            "mjpeg" => ("mjpeg", ["-b:v", $"{brK}k", "-g", "1"], "", []),
+            "vp8" => ("libvpx", ["-deadline", "realtime", "-cpu-used", "8", "-b:v", $"{brK}k", "-maxrate", $"{mxK}k", "-bufsize", $"{bfK}k"], "", []),
+            "mpeg2video" => ("mpeg2video", ["-b:v", $"{brK}k", "-maxrate", $"{mxK}k", "-bufsize", $"{bfK}k", "-profile:v", comboKey == "422-8" ? "0" : "4"], "", []),
+            "vvc" => ("libvvenc", ["-preset", "faster", "-b:v", $"{brK}k", "-g", "0", "-vvenc-params", $"internalbitdepth={(comboKey == "420-8" ? 8 : 10)}:poc0idr=1"], "", []),
             _ => ("libx264", ["-preset", "superfast", "-crf", "22"], "", [])
         };
     }

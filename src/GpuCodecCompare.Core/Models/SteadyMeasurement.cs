@@ -15,6 +15,7 @@ public sealed class SteadyMeasurement(bool precise, bool watchPower, bool watchF
     private bool _powerUnavailable;
     // In the capacity phase only the per-stream target matters.
     internal Action<double>? FullLoadPower { get; init; }
+    internal System.Collections.Concurrent.ConcurrentDictionary<int, byte> WorkerPids { get; init; } = new();
     internal Func<long, bool>? FullLoadObserver { get; init; }
     public int? RealtimeFps { get; init; }
     internal bool StopOnBacklog { get; init; }

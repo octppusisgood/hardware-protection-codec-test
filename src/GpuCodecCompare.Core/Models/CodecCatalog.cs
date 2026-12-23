@@ -16,10 +16,10 @@ public static class CodecCatalog
         ["mpeg1video"] = new("mpeg1video", "MPEG-1", "mpeg1video", "mpeg1_cuvid", "", "mpeg1video", "mpeg1video", "", "", "", "mpeg1video", "qv", "mkv"),
         ["mjpeg"]      = new("mjpeg", "MJPEG", "mjpeg_cuvid", "mjpeg_cuvid", "mjpeg_qsv", "mjpeg", "mjpeg", "", "mjpeg_qsv", "", "mjpeg", "qv", "mkv"),
         ["vc1"]        = new("vc1", "VC-1", "vc1", "vc1_cuvid", "vc1_qsv", "vc1", "vc1", "", "", "", "", "qv", "wmv"),
-        ["vvc"]        = new("vvc", "H.266/VVC", "", "", "vvc_qsv", "vvc", "vvc", "", "", "", "libvvenc", "qp", "mkv")
+        ["vvc"]        = new("vvc", "H.266", "", "", "vvc_qsv", "vvc", "vvc", "", "", "", "libvvenc", "qp", "mkv")
     };
 
-    public static readonly IReadOnlyList<string> DefaultSoloCodecs = ["h264", "hevc", "vp9", "av1"];
+    public static readonly IReadOnlyList<string> DefaultSoloCodecs = ["h264", "hevc", "vp9", "av1", "mjpeg", "vvc", "vp8", "mpeg2video"];
 
     public static readonly IReadOnlyDictionary<string, PixelCombo> Combos = new Dictionary<string, PixelCombo>(StringComparer.OrdinalIgnoreCase)
     {
@@ -68,6 +68,20 @@ public static class CodecCatalog
     {
         ["p1"] = "8", ["p2"] = "7", ["p3"] = "6", ["p4"] = "5", ["p5"] = "4", ["p6"] = "3", ["p7"] = "2"
     };
+
+    public static string? GetUnavailableTestReason(string codecKey, string comboKey, int width, int height)
+    {
+        var combo = Combos[comboKey];
+        return codecKey switch
+        {
+            "mjpeg" when combo.BitDepth != 8 => "当前 MJPEG 测试素材及编码路径仅支持 8-bit，未判定硬件能力",
+            "vp8" when comboKey != "420-8" => "VP8 格式仅定义 4:2:0 8-bit",
+            "mpeg2video" when comboKey is not ("420-8" or "422-8") => "当前 MPEG-2 测试路径仅支持 4:2:0/4:2:2 8-bit",
+            "mpeg2video" when width > 1920 || height > 1080 => "超出本工具采用的 MPEG-2 高清标准档次",
+            "vvc" when comboKey is not ("420-8" or "420-10") => "当前 VVC 素材编码器支持 4:2:0 8/10-bit，未判定硬件能力",
+            _ => null
+        };
+    }
 
     public static int GetResolutionRank(string? name) => name switch
     {

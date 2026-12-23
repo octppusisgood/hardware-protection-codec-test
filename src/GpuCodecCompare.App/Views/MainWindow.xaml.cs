@@ -48,6 +48,7 @@ public partial class MainWindow : Window
         Matrix2DGrid.LayoutUpdated += (_, _) => UpdateMatrixGroupWidths();
         _vm.MatrixStructureChanged += RebuildMatrix2DColumns;
         RebuildMatrix2DColumns();
+        Loaded += async (_, _) => await _vm.InitializeHardwareAsync();
         Closed += (_, _) =>
         {
             try { _osdWindow?.Close(); } catch { }
