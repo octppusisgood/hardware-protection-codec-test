@@ -41,7 +41,7 @@ public sealed partial class FfmpegCodecEngine
         if (environment != null) return (CellRunState.Error, $"{stage} · {environment.Trim()}");
 
         var limit = lines.FirstOrDefault(line => Regex.IsMatch(line,
-            @"(?:error querying (?:encoder params|IO surface)|error initializing (?:the )?MFX (?:video )?encoder):\s*unsupported \(-3\)|unsupported (?:codec )?profile|(?:codec|profile|bit depth|chroma format|resolution) .*not supported by (?:the )?(?:hardware|device)|hardware does not support (?:the |this )?(?:codec|profile|format|resolution|encoding)",
+            @"unsupported (?:codec )?profile|(?:codec|profile|bit depth|chroma format|resolution) .*not supported by (?:the )?(?:hardware|device)|hardware does not support (?:the |this )?(?:codec|profile|format|resolution|encoding)",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
         if (limit != null) return (CellRunState.Unsupported, $"{stage} · {limit.Trim()}");
 
@@ -275,7 +275,9 @@ public sealed partial class FfmpegCodecEngine
         }
         // A QSV parameter rejection alone can be a driver or FFmpeg interoperability issue.
         // Confirm that the requested profile is absent in the same adapter's D3D11 capabilities.
-        if (cell.Target.Vendor == GpuVendor.Intel && RepeatedQsvParameterRejection(result))
+        bool qsvCapabilityRejection = result.State == CellRunState.Unsupported &&
+            result.Reason.Contains("unsupported (-3)", StringComparison.OrdinalIgnoreCase);
+        if (cell.Target.Vendor == GpuVendor.Intel && (RepeatedQsvParameterRejection(result) || qsvCapabilityRejection))
         {
             var native = nativeCaps?.FirstOrDefault(c => c.CodecKey == cell.CodecKey &&
                 c.ComboKey == cell.ComboKey && c.ResolutionName == cell.ResolutionName);
@@ -292,10 +294,17 @@ public sealed partial class FfmpegCodecEngine
                     log($"  D3D11 能力交叉复核失败：{ex.Message}");
                 }
             }
-            if (ConfirmsMissingDecodeProfile(native))
+            if (ConfirmsMissingDecodeProfile(native) ||
+                qsvCapabilityRejection && NativeMfCodecEngine.IsExplicitDecodeCapabilityRejection(native))
             {
                 log($"  D3D11 能力交叉复核：{native!.DecodeDetail}");
                 result = new(CellRunState.Unsupported, $"{result.Reason}；D3D11 交叉复核：{native.DecodeDetail}");
+            }
+            else if (qsvCapabilityRejection)
+            {
+                // The generic QSV status can also describe a failed surface negotiation.
+                // Preserve the driver response without making an unsupported hardware verdict.
+                result = new(CellRunState.Error, $"{result.Reason}；D3D11 交叉复核未确认硬件规格拒绝：{native?.DecodeDetail ?? "无有效能力记录"}");
             }
         }
 

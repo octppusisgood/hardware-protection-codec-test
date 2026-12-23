@@ -12,8 +12,8 @@
     <SolidColorBrush x:Key="SuccessBgBrush" Color="#DCFCE7"/>
     <SolidColorBrush x:Key="DangerBrush" Color="#B91C1C"/>
     <SolidColorBrush x:Key="DangerBgBrush" Color="#FEE2E2"/>
-    <SolidColorBrush x:Key="DowngradeBgBrush" Color="#FED7AA"/>
-    <SolidColorBrush x:Key="DowngradeBrush" Color="#7C2D12"/>
+    <SolidColorBrush x:Key="DowngradeBgBrush" Color="#FACC15"/>
+    <SolidColorBrush x:Key="DowngradeBrush" Color="#332600"/>
     <SolidColorBrush x:Key="WarningBrush" Color="#D97706"/>
     <SolidColorBrush x:Key="RunningBgBrush" Color="#DBEAFE"/>
     <SolidColorBrush x:Key="GridHeaderBgBrush" Color="#E2E8F0"/>

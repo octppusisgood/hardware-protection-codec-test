@@ -97,6 +97,65 @@ if (args.Contains("--basic-smoke"))
     return 0;
 }
 
+if (args.Contains("--dependency-preflight"))
+{
+    var preflightLocator = new FfmpegLocator();
+    var sources = new SourceMediaManager(preflightLocator);
+    using var power = new PowerTelemetryService();
+    var runner = new BenchmarkRunner(preflightLocator, sources, power);
+    var target = GpuDiscoveryService.DiscoverTargets(includeSoftwareFallback: false).First();
+    preflightLocator.LocateForTarget(target);
+    var opts = new BenchOptions { Resolutions = ["720p"], EngineMode = BenchEngineMode.Ffmpeg };
+    var plan = runner.BuildMatrixPlan(target, opts);
+    var issues = await runner.CheckDependenciesAsync(opts, plan, default, Console.WriteLine);
+    bool expectMissingJm = args.Contains("--expect-missing-jm");
+    if (expectMissingJm)
+    {
+        if (!issues.Any(issue => issue.Kind == BenchmarkDependencyKind.Jm))
+            throw new Exception("Missing JM was not detected.");
+        var row = plan.First(cell => cell.Direction == CodecDirection.Decode && cell.CodecKey == "h264" && cell.ComboKey == "420-12");
+        row.State = CellRunState.Supported;
+        row.Fps = 123;
+        try
+        {
+            await runner.RunSingleCellAsync(target, opts, row, _ => throw new Exception("Unexpected measurement callback"), null, default);
+            throw new Exception("Single-cell benchmark started without JM.");
+        }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("JM"))
+        {
+            if (row.State != CellRunState.Supported || row.Fps != 123)
+                throw new Exception("Existing measurement changed during dependency failure.");
+        }
+        try
+        {
+            await runner.RunSuiteAsync(target, opts, [row], _ => throw new Exception("Unexpected measurement callback"), null, null, default);
+            throw new Exception("Suite started without JM.");
+        }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("JM"))
+        {
+            if (row.State != CellRunState.Supported || row.Fps != 123)
+                throw new Exception("Existing result changed during dependency failure.");
+        }
+        opts.IncludeDecode = false;
+        var encodePlan = runner.BuildMatrixPlan(target, opts);
+        if ((await runner.CheckDependenciesAsync(opts, encodePlan, default)).Any(issue => issue.Kind == BenchmarkDependencyKind.Jm))
+            throw new Exception("JM must not be required for encode-only benchmarks.");
+    }
+    else if (issues.Count != 0) throw new Exception("Full selection preflight did not pass.");
+
+    opts.EngineMode = BenchEngineMode.NativeD3d11Mf;
+    opts.IncludeDecode = false;
+    opts.IncludeEncode = true;
+    var nativeEncode = runner.BuildMatrixPlan(target, opts);
+    if (BenchmarkRunner.RequiresFfmpeg(opts, nativeEncode))
+        throw new Exception("Native encode-only should not require FFmpeg.");
+    opts.IncludeDecode = true;
+    if (!BenchmarkRunner.RequiresFfmpeg(opts, runner.BuildMatrixPlan(target, opts)))
+        throw new Exception("Native decode should require FFmpeg.");
+    Console.WriteLine("Dependency preflight passed.");
+    return 0;
+}
+
 if (args.Contains("--jm"))
 {
     var jmLocator = new FfmpegLocator();
@@ -219,14 +278,35 @@ if (args.Length >= 2 && (args[0].Equals("--run", StringComparison.OrdinalIgnoreC
     bool verdictAudit = args[0] == "--sweep" && args.Contains("--verdict-audit");
     if (verdictAudit)
     {
-        opts.Codecs = ["av1", "hevc"];
-        opts.Combos = ["420-10", "420-12"];
+        opts.Codecs = ["av1", "hevc", "h264", "vp9"];
+        opts.Combos = ["420-10", "420-12", "422-8"];
         opts.CodecScope = true;
         opts.PipelineMode = BenchPipelineMode.Basic;
     }
+    bool crossAudit = args[0] == "--sweep" && args.Contains("--crosscheck-audit");
+    if (crossAudit)
+    {
+        opts.Codecs = ["h264", "av1", "vp9", "hevc"];
+        opts.Combos = ["420-10", "420-12", "422-8", "422-10", "444-10", "444-8"];
+        opts.Resolutions = [args.Length > 3 ? args[3] : "720p"];
+        opts.IncludeEncode = opts.IncludeDecode = true;
+    }
     var plan = br.BuildMatrixPlan(gpu, opts);
+    if (crossAudit)
+        plan = plan.Where(c =>
+            c.CodecKey == "h264" && (c.ComboKey is "420-10" or "444-10" || c.Direction == CodecDirection.Decode && c.ComboKey == "420-12") ||
+            c.CodecKey == "vp9" && (c.ComboKey == "422-8" || c.Direction == CodecDirection.Encode && c.ComboKey == "444-10") ||
+            c.CodecKey == "av1" && c.Direction == CodecDirection.Encode && c.ComboKey is "444-8" or "420-12" ||
+            c.CodecKey == "hevc" && (c.Direction == CodecDirection.Decode && c.ComboKey == "420-10" || c.Direction == CodecDirection.Encode && c.ComboKey == "422-10")).ToList();
+    if (crossAudit && isNative)
+        plan = br.BuildMatrixPlan(gpu, opts).Where(c => c.Direction == CodecDirection.Decode &&
+            (c.CodecKey == "vp9" && c.ComboKey == "444-10" ||
+             c.CodecKey == "h264" && c.ComboKey == "420-10")).ToList();
     if (verdictAudit)
-        plan = plan.Where(c => c.CodecKey == "av1" && c.Direction == CodecDirection.Decode ||
+        plan = plan.Where(c => c.Direction == CodecDirection.Decode &&
+                (c.CodecKey == "av1" && c.ComboKey is "420-10" or "420-12" ||
+                 c.CodecKey == "h264" && c.ComboKey == "420-12" ||
+                 c.CodecKey == "vp9" && c.ComboKey == "422-8") ||
             c.CodecKey == "hevc" && c.Direction == CodecDirection.Encode && c.ComboKey == "420-12").ToList();
     if (capacityAudit) plan = plan.Where(c => c.Direction == CodecDirection.Decode ? c.CodecKey == "vp9" && c.ComboKey == "420-8" : c.CodecKey == "h264" || c.ComboKey == "422-8").ToList();
     if (audit)
@@ -235,6 +315,15 @@ if (args.Length >= 2 && (args[0].Equals("--run", StringComparison.OrdinalIgnoreC
               c.Direction == CodecDirection.Decode && c.CodecKey == "hevc" && c.ComboKey == "444-8"
             : c.CodecKey == "vp9" && (c.Direction == CodecDirection.Decode || c.ComboKey == "420-8")).ToList();
     Console.WriteLine($"=== {plan.Count}-CELL BENCHMARK: {gpu.FullName} | Engine={opts.EngineMode} ===");
+    if (crossAudit && args.Contains("--single"))
+    {
+        foreach (var cell in plan)
+        {
+            await br.RunSingleCellAsync(gpu, opts, cell, null, Console.WriteLine, CancellationToken.None);
+            Console.WriteLine($"SINGLE CROSS CHECK: {cell.CodecTitle} {cell.ComboKey} {cell.CapabilityLabel} / {cell.TestResultLabel} / {cell.CrossCheckDetail}");
+        }
+        return 0;
+    }
     var rep = await br.RunSuiteAsync(gpu, opts, plan, null, null, msg => Console.WriteLine(msg), CancellationToken.None);
     var exp = ReportExportService.ExportAll(outDir, rep);
     Console.WriteLine($"EXPORTED_CSV={exp.CsvPath}");
@@ -260,6 +349,38 @@ void Assert(bool cond, string name)
 }
 
 Console.WriteLine("=== GpuCodecCompare .NET 10 Automated Verification Suite ===");
+var crossFailure = new BenchCellResult
+{
+    Target = new GpuTargetInfo { Vendor = GpuVendor.Intel }, State = CellRunState.Unsupported,
+    CodecKey = "h264", ComboKey = "420-10", FormatMismatch = true, OutputPixelFormat = "yuv420p"
+};
+Assert(BenchmarkRunner.NeedsCrossCheck(crossFailure) && !crossFailure.HasVerdict,
+    "Mismatched output requires an independent capability check");
+BenchmarkRunner.ApplyCrossCheck(crossFailure, CapabilityCrossCheck.HardwareRejected, "Driver profile absent and real route rejected");
+Assert(crossFailure.HardwareUnsupported && !crossFailure.FormatDowngraded && crossFailure.FormatMismatch &&
+    crossFailure.MatrixStatusLabel == "不支持" && !crossFailure.Supported && crossFailure.Fps == null,
+    "Confirmed hardware rejection is red while preserving originally mismatched output");
+var crossSupported = new BenchCellResult { State = CellRunState.Error, CodecKey = "vp9", FormatMismatch = true };
+BenchmarkRunner.ApplyCrossCheck(crossSupported, CapabilityCrossCheck.AlternateVerified, "Independent hardware output verified");
+Assert(crossSupported.HardwareSupported && !crossSupported.HardwareUnsupported && !crossSupported.Supported &&
+    crossSupported.Fps == null && crossSupported.MatrixStatusLabel.Contains("测试通路失败"),
+    "Alternative hardware verification confirms support without inventing benchmark performance");
+var crossSoftware = new BenchCellResult { State = CellRunState.Error, CodecKey = "av1" };
+BenchmarkRunner.ApplyCrossCheck(crossSoftware, CapabilityCrossCheck.SoftwarePathIssue, "Software input format absent");
+Assert(!crossSoftware.HasVerdict && crossSoftware.SupportLabel == "软件通路受限",
+    "Software path limitation keeps hardware capability indeterminate");
+var crossCpu = new BenchCellResult { Target = new GpuTargetInfo { Vendor = GpuVendor.Software }, State = CellRunState.Error };
+Assert(!BenchmarkRunner.NeedsCrossCheck(crossCpu), "CPU failures do not become GPU capability verdicts");
+Assert(!BenchmarkRunner.CanConfirmHardwareRejection(false, true, 2, false, false, BenchEngineMode.Ffmpeg) &&
+    !BenchmarkRunner.CanConfirmHardwareRejection(true, false, 2, false, false, BenchEngineMode.Ffmpeg) &&
+    !BenchmarkRunner.CanConfirmHardwareRejection(true, true, 0, false, false, BenchEngineMode.Ffmpeg) &&
+    !BenchmarkRunner.CanConfirmHardwareRejection(true, true, 2, true, false, BenchEngineMode.Ffmpeg) &&
+    BenchmarkRunner.CanConfirmHardwareRejection(true, true, 2, false, false, BenchEngineMode.Ffmpeg),
+    "Driver rejection requires validated reference, actual rejection and independent capability agreement");
+Assert(BenchmarkRunner.CanConfirmHardwareRejection(true, true, 0, false, true, BenchEngineMode.Ffmpeg) &&
+    !BenchmarkRunner.CanConfirmHardwareRejection(true, true, 1, false, true, BenchEngineMode.Ffmpeg) &&
+    !BenchmarkRunner.CanConfirmHardwareRejection(true, true, 0, false, true, BenchEngineMode.NativeD3d11Mf),
+    "Cross-vendor D3D11 explicit rejection requires independent primary route and no conflicting vendor record");
 Assert(new BenchOptions().Codecs.SequenceEqual(CodecCatalog.DefaultSoloCodecs) && CodecCatalog.DefaultSoloCodecs.Contains("mjpeg"),
     "MJPEG is enabled in the default test matrix");
 Assert(CodecCatalog.DefaultSoloCodecs.Count == 8 && new[] { "vvc", "vp8", "mpeg2video" }.All(CodecCatalog.DefaultSoloCodecs.Contains),
@@ -959,10 +1080,48 @@ Assert(FfmpegCodecEngine.ConfirmsMissingDecodeProfile(new() { DecodeDetail = "�
     !FfmpegCodecEngine.ConfirmsMissingDecodeProfile(new() { DecodeDetail = "未能通过 LUID/DXGI 索引匹配到目标物理显卡" }) &&
     !FfmpegCodecEngine.ConfirmsMissingDecodeProfile(null),
     "A missing hardware profile confirms rejection but device failure does not");
-Assert(FfmpegCodecEngine.EncodeFailure("Error initializing the MFX video encoder: unsupported (-3)", "编码探针失败").State == CellRunState.Unsupported &&
+Assert(FfmpegCodecEngine.EncodeFailure("Error initializing the MFX video encoder: unsupported (-3)", "编码探针失败").State == CellRunState.Error &&
+    FfmpegCodecEngine.EncodeFailure("Hardware does not support this codec", "编码探针失败").State == CellRunState.Unsupported &&
     FfmpegCodecEngine.EncodeFailure("Invalid argument", "编码探针失败").State == CellRunState.Error &&
     FfmpegCodecEngine.EncodeFailure("out of memory", "编码探针失败").State == CellRunState.Error,
     "Encoding uses explicit capability rejection and preserves environmental errors");
+
+var missingJm = new BenchCellResult { State = CellRunState.Error, Note = "缺少 JM/lencod.exe" };
+var outputMismatch = new BenchCellResult { State = CellRunState.Unsupported, FormatMismatch = true,
+    ComboKey = "420-12", OutputPixelFormat = "yuv420p10le" };
+var rejectedHardware = new BenchCellResult { State = CellRunState.Unsupported, Note = "已确认缺少请求 Profile" };
+var measurementFailure = new BenchCellResult { State = CellRunState.Error, FormatVerified = true,
+    Note = "测量未完成 · 校验PSNR 99.9dB", PsnrDb = 99.9 };
+Assert(missingJm.CapabilityLabel == "未判定" && missingJm.TestResultLabel == "缺少组件" &&
+    !missingJm.HasVerdict && missingJm.MatrixStatusLabel.Contains("未判定"),
+    "Missing test components do not imply hardware rejection");
+Assert(outputMismatch.CapabilityLabel == "未判定" && outputMismatch.TestResultLabel == "格式降级" &&
+    !outputMismatch.HasVerdict && rejectedHardware.HardwareUnsupported && rejectedHardware.CapabilityLabel == "不支持",
+    "Actual format downgrade is distinguished from confirmed hardware rejection");
+Assert(measurementFailure.CapabilityLabel == "支持" && measurementFailure.TestResultLabel == "测量未完成" &&
+    measurementFailure.HasVerdict && !measurementFailure.Supported && measurementFailure.Fps == null,
+    "Verified output proves format support even when timing fails");
+var distinctionSummary = SummaryCalculator.SummarizeDirection([missingJm, outputMismatch, rejectedHardware, measurementFailure]);
+Assert(distinctionSummary.Total == 2 && distinctionSummary.Supported == 1 && distinctionSummary.Valid == 0 &&
+    distinctionSummary.CompactText.Contains("支持但测速未完成"),
+    "Support coverage excludes unconfirmed results and performance excludes incomplete timing");
+var scored = new BenchCellResult { State = CellRunState.Supported, Supported = true, Fps = 100,
+    ResolutionName = "1080p", ComboKey = "420-8", MegapixelsPerSec = 200, WeightedBandwidthMBps = 300 };
+var unscored = new BenchCellResult { State = CellRunState.Error, FormatVerified = true,
+    ResolutionName = "1080p", ComboKey = "420-8" };
+var noHardware = new BenchCellResult { State = CellRunState.Unsupported, ResolutionName = "1080p", ComboKey = "420-8" };
+var scoredSummary = SummaryCalculator.SummarizeDirection([scored, unscored, noHardware]);
+Assert(scoredSummary.Total == 3 && scoredSummary.Supported == 2 && scoredSummary.CoreAdjFps == 50 &&
+    scoredSummary.EffMpix == 100 && scoredSummary.EffBw == 150,
+    "Unmeasured support does not become zero throughput in adjusted scoring");
+var copiedFailure = new BenchCellResult();
+copiedFailure.TakeRound(measurementFailure);
+Assert(copiedFailure.CapabilityLabel == "支持" && copiedFailure.Fps == null,
+    "Copying the measured round preserves evidence of support without a score");
+Assert(!NativeMfCodecEngine.IsExplicitDecodeCapabilityRejection(new() { DecodeDetail = "D3D11 查询解码配置失败: 0x8007000E" }) &&
+    !NativeMfCodecEngine.IsExplicitDecodeCapabilityRejection(new() { DecodeDetail = "D3D11 Video 无 VP9 4:2:2/4:4:4 硬件解码 Profile" }) &&
+    NativeMfCodecEngine.IsExplicitDecodeCapabilityRejection(new() { DecodeDetail = "Profile HEVC_VLD_MAIN 不支持 7680x4320" }),
+    "Native query failure, unavailable API profiles and a confirmed configuration limit remain distinct");
 Assert(PowerTelemetryService.IsWarmupReason("Intel 能量计数器采样预热中") &&
        PowerTelemetryService.IsWarmupReason("等待 Intel 能量计数器更新") &&
        PowerTelemetryService.IsWarmupReason("Windows Energy Meter 采样预热中") &&
@@ -1079,12 +1238,23 @@ Assert(embeddedImgCount == 1, $"HTML report embeds exactly 1 unified merged dash
     Directory.CreateDirectory(partialDir);
     var partialCsv = Path.Combine(partialDir, "test.csv");
     var partialHtml = Path.Combine(partialDir, "test.html");
+    var distinctionCsv = Path.Combine(partialDir, "capability.csv");
+    CsvReportWriter.Write(distinctionCsv, new BenchmarkSessionReport
+    {
+        Rows = [missingJm, outputMismatch, measurementFailure, rejectedHardware]
+    });
+    var distinctLines = File.ReadAllLines(distinctionCsv).Select(line => line.Split(',')).ToArray();
+    Assert(distinctLines[0][^2] == "测试结果" && distinctLines[0][^1] == "判定依据" &&
+        distinctLines.Skip(1).Select(cols => cols[10]).SequenceEqual(new[] { "未判定", "未判定", "支持", "不支持" }) &&
+        distinctLines.Skip(1).Select(cols => cols[^2]).SequenceEqual(new[] { "缺少组件", "格式降级", "测量未完成", "不支持" }) &&
+        distinctLines.Skip(1).All(cols => cols[11] == ""),
+        "CSV separates hardware verdict, test result, evidence and missing measured FPS");
     CsvReportWriter.Write(partialCsv, incomplete);
     HtmlReportWriter.Write(partialHtml, incomplete, null);
     var lines = File.ReadAllLines(partialCsv);
     var html = File.ReadAllText(partialHtml);
     Assert(lines.Length == 6 && lines.Skip(1).Select(l => l.Split(',')[10]).SequenceEqual(
-        new[] { "未测试", "已跳过", "测试失败", "不支持", "支持" }) && lines.Skip(1).Take(3).All(l => l.Split(',')[11] == ""),
+        new[] { "未测试", "已跳过", "未判定", "不支持", "支持" }) && lines.Skip(1).Take(3).All(l => l.Split(',')[11] == ""),
         "Partial CSV differentiates pending, cancelled, error, unsupported and supported");
     Assert(lines[0].Contains("GPU完整型号,GPU Device ID,CPU型号,操作系统版本,程序版本,构建编号,供电状态,测试开始时间,测试结束时间") &&
         lines[5].Contains("GPU Test,0x007B,\"Test, CPU\",Test OS,") && lines[5].Contains(BenchmarkSessionReport.BuildId) &&

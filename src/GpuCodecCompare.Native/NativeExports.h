@@ -121,6 +121,8 @@ struct NativeBenchResult {
 NATIVE_API void    NativeGetEngineVersion(char* buf, int32_t bufLen);
 NATIVE_API void    NativeRequestStop(int32_t stop);
 NATIVE_API int32_t NativeProbeCapability(const NativeCapQuery* req, NativeCapResult* res);
+NATIVE_API void    NativeResetIntelVplCapabilities();
+NATIVE_API int32_t NativeQueryIntelVplCapability(const NativeCapQuery* req, int32_t encode, char* detail, int32_t len);
 NATIVE_API int32_t NativeRunDecodeBench(const NativeDecodeRequest* req, NativeBenchResult* res);
 NATIVE_API int32_t NativeRunEncodeBench(const NativeEncodeRequest* req, NativeBenchResult* res);
 

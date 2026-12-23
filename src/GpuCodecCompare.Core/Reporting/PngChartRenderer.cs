@@ -213,12 +213,12 @@ public static class PngChartRenderer
         var supBg = BrushOf(14, 52, 37);
         var supFg = BrushOf(74, 222, 128);
         var supUnitFg = BrushOf(134, 239, 172);
-        var downgradeBg = BrushOf(153, 64, 8);
-        var downgradeFg = BrushOf(255, 237, 213);
+        var downgradeBg = BrushOf(250, 204, 21);
+        var downgradeFg = BrushOf(51, 38, 0);
         var unsupBg = BrushOf(56, 21, 33);
         var unsupFg = BrushOf(248, 113, 113);
-        var errBg = BrushOf(46, 34, 16);
-        var errFg = BrushOf(251, 191, 36);
+        var errBg = downgradeBg;
+        var errFg = downgradeFg;
         var pendBg = BrushOf(22, 32, 50);
 
         var cardBg = BrushOf(17, 24, 39);
@@ -229,7 +229,7 @@ public static class PngChartRenderer
 
         var gridPen = PenOf(38, 51, 74, 1.0);
         var sepPen = PenOf(71, 85, 105, 2.0);
-        var errBorderPen = PenOf(217, 119, 6, 1.2);
+        var errBorderPen = PenOf(234, 179, 8, 1.2);
         var outerBorderPen = PenOf(51, 65, 85, 1.5);
 
         // Header Block
@@ -303,10 +303,10 @@ public static class PngChartRenderer
                     dc.DrawRectangle(pendBg, null, cellRect);
                     DrawTextInRect(dc, cell?.SupportLabel ?? "未测试", YaHeiBold, 12, textMuted, cellRect, TextAlignment.Center);
                 }
-                else if (cell.State == CellRunState.Error)
+                else if (cell.State == CellRunState.Error || !cell.HardwareUnsupported && cell.FormatMismatch || cell.FormatVerified && !cell.Supported)
                 {
                     dc.DrawRectangle(errBg, errBorderPen, cellRect);
-                    DrawTextInRect(dc, cell.SupportLabel, YaHeiBold, 12, errFg, cellRect, TextAlignment.Center);
+                    DrawTextInRect(dc, cell.MatrixStatusLabel, YaHeiBold, 10.5, errFg, cellRect, TextAlignment.Center);
                 }
                 else if (cell.BelowTarget)
                 {
@@ -369,7 +369,7 @@ public static class PngChartRenderer
         DrawTextInRect(dc, "不支持", YaHeiRegular, 11.5, textSecondary, new Rect(tx + 168, fy, 60, 22), TextAlignment.Left);
 
         dc.DrawRectangle(errBg, errBorderPen, new Rect(tx + 234, fy + 4, 12, 12));
-        DrawTextInRect(dc, "测试失败", YaHeiRegular, 11.5, textSecondary, new Rect(tx + 252, fy, 110, 22), TextAlignment.Left);
+        DrawTextInRect(dc, "未判定/测速失败", YaHeiRegular, 11.5, textSecondary, new Rect(tx + 252, fy, 110, 22), TextAlignment.Left);
 
         int footerStart = 370;
         if (report.Rows.Any(r => r.FormatDowngraded))

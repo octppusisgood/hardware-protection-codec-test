@@ -410,6 +410,13 @@ public sealed partial class SourceMediaManager
         return listPath;
     }
 
+    internal static IReadOnlyList<string> GetSourceEncoderCandidates(string codecKey, string comboKey)
+    {
+        if (IsJm(codecKey, CodecCatalog.Combos[comboKey])) return [];
+        var plan = GetSourceEncPlan(codecKey, comboKey, 6);
+        return string.IsNullOrEmpty(plan.AltEnc) ? [plan.Enc] : [plan.Enc, plan.AltEnc];
+    }
+
     private static (string Enc, string[] Extra, string AltEnc, string[] AltExtra) GetSourceEncPlan(string codecKey, string comboKey, double reqMbps)
     {
         int brK = Math.Max(500, (int)Math.Round(reqMbps * 1000.0));

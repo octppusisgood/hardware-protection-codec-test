@@ -56,8 +56,8 @@ public sealed partial class BenchmarkRunner
         void Fail(string reason)
         {
             cell.Supported = false;
-            cell.State = failure;
-            cell.Note = reason;
+            cell.State = cell.FormatVerified && formatFailure == null ? CellRunState.Error : failure;
+            cell.Note = cell.FormatVerified && formatFailure == null ? $"测量未完成 · {reason}" : reason;
             cell.FullLoad = null;
             if (formatFailure?.FormatMismatch == true && failure == CellRunState.Unsupported)
             {
@@ -124,6 +124,8 @@ public sealed partial class BenchmarkRunner
             ct.ThrowIfCancellationRequested();
             if (stop.IsCancellationRequested && opts.EngineMode == BenchEngineMode.NativeD3d11Mf)
                 engine.RequestStop(false);
+            if (parts.All(p => p.HardwareSupported))
+                cell.FormatVerified = true;
             var bad = parts.Where(p => !p.Supported).OrderBy(p => p.State == CellRunState.Skipped).FirstOrDefault();
             if (bad != null || !window.Complete || (enc > 0 && window.Encoded <= 0) || (dec > 0 && window.Decoded <= 0))
             {
@@ -137,6 +139,7 @@ public sealed partial class BenchmarkRunner
 
             data.State = CellRunState.Supported;
             data.Supported = true;
+            data.FormatVerified = parts.All(p => p.HardwareSupported);
             data.ToolName = string.Join(" / ", parts.Select(p => p.ToolName));
             data.ElapsedSeconds = window.Seconds;
             data.Frames = window.Encoded + window.Decoded;

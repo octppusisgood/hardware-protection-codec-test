@@ -132,6 +132,12 @@ internal static class NativeInterop
     internal static extern int NativeProbeCapability(ref NativeCapQuery req, out NativeCapResult res);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void NativeResetIntelVplCapabilities();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int NativeQueryIntelVplCapability(ref NativeCapQuery req, int encode, byte* detail, int len);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int NativeRunDecodeBench(ref NativeDecodeRequest req, out NativeBenchResult res);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]

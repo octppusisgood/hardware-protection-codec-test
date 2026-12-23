@@ -5,7 +5,7 @@ namespace GpuCodecCompare.Core.Engines;
 
 public sealed partial class SourceMediaManager
 {
-    private static bool IsJm(string codec, PixelCombo combo) =>
+    internal static bool IsJm(string codec, PixelCombo combo) =>
         codec.Equals("h264", StringComparison.OrdinalIgnoreCase) && combo.BitDepth == 12;
 
     internal static bool ValidClip(ProbedVideoInfo info, string codec, PixelCombo combo, int width, int height, int fps, int frames) =>

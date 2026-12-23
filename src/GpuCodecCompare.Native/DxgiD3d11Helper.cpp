@@ -321,9 +321,15 @@ bool QueryD3d11DecodeSupport(
 
     UINT profileCount = vdev->GetVideoDecoderProfileCount();
     bool hasProfile = false;
+    HRESULT profileQueryFailure = S_OK;
     for (UINT i = 0; i < profileCount; ++i) {
         GUID g{};
-        if (SUCCEEDED(vdev->GetVideoDecoderProfile(i, &g))) {
+        HRESULT profileHr = vdev->GetVideoDecoderProfile(i, &g);
+        if (FAILED(profileHr)) {
+            profileQueryFailure = profileHr;
+            continue;
+        }
+        {
             if (IsEqualGUID(g, wantedProfile)) {
                 hasProfile = true;
                 break;
@@ -338,6 +344,10 @@ bool QueryD3d11DecodeSupport(
     }
 
     if (!hasProfile) {
+        if (FAILED(profileQueryFailure)) {
+            outDetail = "D3D11 解码 Profile 枚举失败: " + FormatHr(profileQueryFailure);
+            return false;
+        }
         outDetail = "驱动未暴露 D3D11 解码 Profile (" + wantedName + ")";
         return false;
     }
@@ -345,7 +355,11 @@ bool QueryD3d11DecodeSupport(
     DXGI_FORMAT fmt = GetTargetDxgiFormat(chroma, bitDepth);
     BOOL fmtOk = FALSE;
     hr = vdev->CheckVideoDecoderFormat(&wantedProfile, fmt, &fmtOk);
-    if (FAILED(hr) || !fmtOk) {
+    if (FAILED(hr)) {
+        outDetail = "D3D11 查询输出表面格式失败: " + FormatHr(hr);
+        return false;
+    }
+    if (!fmtOk) {
         outDetail = "Profile " + wantedName + " 不支持目标输出表面格式";
         return false;
     }
@@ -359,7 +373,11 @@ bool QueryD3d11DecodeSupport(
 
     UINT cfgCount = 0;
     hr = vdev->GetVideoDecoderConfigCount(&desc, &cfgCount);
-    if (FAILED(hr) || cfgCount == 0) {
+    if (FAILED(hr)) {
+        outDetail = "D3D11 查询解码配置失败: " + FormatHr(hr);
+        return false;
+    }
+    if (cfgCount == 0) {
         outDetail = "Profile " + wantedName + " 不支持 " + std::to_string(width) + "x" + std::to_string(height);
         return false;
     }

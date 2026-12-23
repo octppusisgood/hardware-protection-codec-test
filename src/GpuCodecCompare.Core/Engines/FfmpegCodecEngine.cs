@@ -48,7 +48,7 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
         Regex.Matches(help, @"(?m)^[ \t]*-([a-zA-Z0-9_]+)(?=[:\[\s]|$)")
             .Select(m => m.Groups[1].Value).ToHashSet(StringComparer.Ordinal);
 
-    private async Task<HashSet<string>> GetOptionsAsync(CancellationToken ct)
+    internal async Task<HashSet<string>> GetOptionsAsync(CancellationToken ct)
     {
         CheckBinary();
         if (_options != null) return _options;
@@ -68,14 +68,8 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
         if (cell.RejectUnavailableTestFormat()) return false;
         CheckBinary();
         bool decode = cell.Direction != CodecDirection.Encode;
-        var spec = CodecCatalog.Codecs[cell.CodecKey];
-        string name = !decode ? GetEncoderName(cell.Target, cell.CodecKey, cell.ComboKey) : cell.Target.Vendor switch
-        {
-            GpuVendor.Nvidia => spec.NvDecoder,
-            GpuVendor.Intel => spec.IntelDecoder,
-            GpuVendor.Software => spec.SwDecoder,
-            _ => spec.D3d11Decoder
-        };
+        string name = decode ? GetDecoderComponentName(cell.Target, cell.CodecKey) :
+            GetEncoderName(cell.Target, cell.CodecKey, cell.ComboKey);
         if (string.IsNullOrEmpty(name))
         {
             if (cell.CodecKey is "vvc" or "vp8" or "mpeg2video")
@@ -87,17 +81,8 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
             }
             return true;
         }
-        string kind = decode ? "decoders" : "encoders";
-        if (!_components.TryGetValue(kind, out var available))
-        {
-            var (exit, output, error) = await SourceMediaManager.RunProcessAsync(
-                _locator.FfmpegPath!, ["-hide_banner", "-" + kind], 10000, ct);
-            available = Regex.Matches(output + "\n" + error, @"(?m)^[ \t]*V[A-Z.]{5}[ \t]+([\w-]+)")
-                .Select(m => m.Groups[1].Value).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (exit != 0 || available.Count == 0) return true; // Fall back to the real operation if the list is unavailable.
-            _components[kind] = available;
-        }
-        if (available.Contains(name)) return true;
+        var available = await GetComponentsAsync(decode ? "decoders" : "encoders", ct);
+        if (available == null || available.Contains(name)) return true;
         cell.ToolName = name;
         cell.State = CellRunState.Error;
         cell.Supported = false;
@@ -105,8 +90,21 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
         return false;
     }
 
+    internal async Task<HashSet<string>?> GetComponentsAsync(string kind, CancellationToken ct)
+    {
+        CheckBinary();
+        if (_components.TryGetValue(kind, out var cached)) return cached;
+        var (exit, output, error) = await SourceMediaManager.RunProcessAsync(
+            _locator.FfmpegPath!, ["-hide_banner", "-" + kind], 10000, ct);
+        var available = Regex.Matches(output + "\n" + error, @"(?m)^[ \t]*V[A-Z.]{5}[ \t]+([\w-]+)")
+            .Select(m => m.Groups[1].Value).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (exit != 0 || available.Count == 0) return null;
+        return _components[kind] = available;
+    }
+
     public void ClearProbeCaches()
     {
+        _encoderInputs.Clear();
         _verifiedEncodeProbes.Clear();
         _tinyDecodeCache.Clear();
         _resDecodeHwProbeCache.Clear();
@@ -124,6 +122,18 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
         // Even when using FFmpeg mode, expose D3D11/MF native capability snapshot if native DLL is available
         var native = new NativeMfCodecEngine(_sourceManager, _locator);
         return native.ProbeCapabilitiesAsync(target, codecs, resolutions, combos, ct);
+    }
+
+    internal static string GetDecoderComponentName(GpuTargetInfo target, string codecKey)
+    {
+        var spec = CodecCatalog.Codecs[codecKey];
+        return target.Vendor switch
+        {
+            GpuVendor.Nvidia => spec.NvDecoder,
+            GpuVendor.Intel => spec.IntelDecoder,
+            GpuVendor.Software => spec.SwDecoder,
+            _ => spec.D3d11Decoder
+        };
     }
 
     public static string GetDecoderDisplayName(GpuTargetInfo target, string codecKey)
@@ -733,7 +743,7 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
         {
             cell.Supported = false;
             var failure = DecodeFailure(runRes.StdErr);
-            cell.State = failure.State;
+            cell.State = CellRunState.Error;
             cell.ElapsedSeconds = Math.Round(runRes.ElapsedSec, 2);
             cell.Note = $"测速未确认硬件解码通路：{failure.Reason}";
             return;
@@ -743,8 +753,8 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
         {
             cell.Supported = false;
             var failure = DecodeFailure(runRes.StdErr);
-            cell.State = cell.IsRealtime ? CellRunState.Error : failure.State;
-            cell.Note = failure.Reason;
+            cell.State = CellRunState.Error;
+            cell.Note = $"测速阶段未完成 · {failure.Reason}";
             return;
         }
 
@@ -772,12 +782,13 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
             if (!psnrRes.Ok)
             {
                 cell.Supported = false;
-                cell.State = cell.IsBasic && psnrRes.Psnr == null ? CellRunState.Error : CellRunState.Unsupported;
+                cell.State = CellRunState.Error;
                 cell.PsnrDb = psnrRes.Psnr.HasValue ? Math.Round(psnrRes.Psnr.Value, 1) : null;
                 cell.Note = psnrRes.Reason;
                 return;
             }
             verifiedPsnr = psnrRes.Psnr;
+            cell.FormatVerified = verifiedPsnr >= 32;
         }
 
         cell.Supported = true;
@@ -815,6 +826,16 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
         string? hwUploadPix = wantVram ? GetHwUploadPixFmt(cell.Target.Vendor, cell.ComboKey) : null;
         string ramPix = GetNonZeroCopyInputPixFmt(cell.Target.Vendor, combo);
         bool jpeg = cell.CodecKey == "mjpeg";
+        if (cell.Target.Vendor == GpuVendor.Intel && !jpeg)
+        {
+            // QSV may silently select a lower format when a planar input is not
+            // accepted. Prefer the exact packed surface advertised by this build.
+            string? nativePixel = GetHwUploadPixFmt(cell.Target.Vendor, cell.ComboKey);
+            var inputFormats = await EncoderInputFormatsAsync(encName, ct);
+            if (!inputFormats.Contains(ramPix) && nativePixel != null &&
+                combo.MatchesProbeFormat(nativePixel) && inputFormats.Contains(nativePixel))
+                ramPix = nativePixel;
+        }
         if (cell.CodecKey == "vvc" && cell.Target.IsSoftware) ramPix = "yuv420p10le";
         if (jpeg)
         {
@@ -934,7 +955,7 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
                 cell.Supported = false;
                 cell.State = CellRunState.Unsupported;
                 cell.FormatMismatch = true;
-                cell.Note = $"编码器不支持 {combo.FfmpegPixFmt}，实测输出 {info.PixFmt ?? "(空)"}";
+                cell.Note = $"请求 {combo.FfmpegPixFmt}，实测输出 {info.PixFmt ?? "(空)"}，当前编码配置未输出请求规格";
                 try { File.Delete(probeOut); } catch { }
                 return;
             }
@@ -949,7 +970,7 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
             {
                 double roundedPsnr = Math.Round(psnr.Value, 1);
                 cell.Supported = false;
-                cell.State = CellRunState.Unsupported;
+                cell.State = CellRunState.Error;
                 cell.BitrateMbps = probeBitrateMbps;
                 cell.PsnrDb = roundedPsnr;
                 cell.Note = $"编码器输出画面严重失真 (PSNR {roundedPsnr:F1}dB < 25dB)";
@@ -963,6 +984,11 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
             info.Width == cell.Width && info.Height == cell.Height && info.Codec == cell.CodecKey &&
             info.Packets == 24)
             _verifiedEncodeProbes[probeKey] = (usedVram, info, probeBitrateMbps, psnr);
+
+        // Preserve evidence of the actual output before starting the timing window.
+        cell.OutputPixelFormat = info.PixFmt ?? "";
+        cell.PsnrDb = psnr.HasValue ? Math.Round(psnr.Value, 1) : null;
+        cell.FormatVerified = psnr is >= 25 && !cell.Target.IsSoftware;
 
         // Step 2: Steady-state encode speed benchmark
         int seedN = (cell.Width >= 7680 || cell.Height >= 4320) ? 6 : 12;
@@ -1063,8 +1089,8 @@ public sealed partial class FfmpegCodecEngine : ICodecBenchEngine
         {
             cell.Supported = false;
             var failure = EncodeFailure(runRes.StdErr, "编码测速失败");
-            cell.State = cell.IsRealtime ? CellRunState.Error : failure.State;
-            cell.Note = failure.Reason;
+            cell.State = CellRunState.Error;
+            cell.Note = $"测速阶段未完成 · {failure.Reason}";
             return;
         }
 

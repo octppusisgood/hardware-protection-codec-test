@@ -15,6 +15,7 @@ ffmpeg/
 .ffmpeg-download-*/
 
 /src/jm-build/
+/src/GpuCodecCompare.Core/JM/lencod.exe
 # Runtime outputs, benchmark reports, sample caches, and temporary files
 results/
 samples/

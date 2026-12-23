@@ -29,6 +29,10 @@ jobs:
       - name: Setup MSBuild (MSVC x64)
         uses: microsoft/setup-msbuild@v2
 
+      - name: Build JM 19.0 test-source encoder
+        shell: pwsh
+        run: .\src\build-jm.ps1
+
       - name: Build Native C++20 DLL, .NET 10 WPF App & Tests
         shell: pwsh
         run: .\build.ps1 -Configuration Release -RunTests
@@ -70,6 +74,12 @@ jobs:
 
           Copy-Item $exeSrc $pkgDir -Force
           Copy-Item $dllSrc $pkgDir -Force
+          Copy-Item "src\GpuCodecCompare.Native\third_party\onevpl\LICENSE" (Join-Path $pkgDir "oneVPL-LICENSE.txt") -Force
+          $jmDir = Join-Path $PWD "src\GpuCodecCompare.Core\JM"
+          foreach ($required in @("lencod.exe", "encoder.cfg", "COPYRIGHT_ISO_IEC.txt", "COPYRIGHT_ITU.txt", "disclaimer.txt")) {
+            if (-not (Test-Path (Join-Path $jmDir $required))) { throw "Missing JM package file: $required" }
+          }
+          Copy-Item $jmDir (Join-Path $pkgDir "JM") -Recurse -Force
           Copy-Item "使用说明.txt" $pkgDir -Force
           Copy-Item "版本说明.txt" $pkgDir -Force
           Copy-Item "POWER-THIRD-PARTY-NOTICES.txt" $pkgDir -Force

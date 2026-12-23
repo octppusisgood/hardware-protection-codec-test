@@ -21,6 +21,16 @@ if (-not $msbuild) {
     throw "未找到 Visual Studio MSBuild，无法编译 GpuCodecCompare.Native.vcxproj"
 }
 
+$jmDir = Join-Path $srcDir 'GpuCodecCompare.Core\JM'
+if (-not (Test-Path -LiteralPath (Join-Path $jmDir 'lencod.exe')) -or
+    -not (Test-Path -LiteralPath (Join-Path $jmDir 'encoder.cfg'))) {
+    & (Join-Path $srcDir 'build-jm.ps1')
+    if (-not (Test-Path -LiteralPath (Join-Path $jmDir 'lencod.exe')) -or
+        -not (Test-Path -LiteralPath (Join-Path $jmDir 'encoder.cfg'))) {
+        throw 'JM 19.0 组件构建不完整。'
+    }
+}
+
 Write-Host "[1/3] Building C++20 Native Engine (GpuCodecNative.dll)..." -ForegroundColor Cyan
 & $msbuild (Join-Path $srcDir "GpuCodecCompare.Native\GpuCodecCompare.Native.vcxproj") /p:Configuration=$Configuration /p:Platform=x64 /p:TrackFileAccess=false /p:BuildStlModules=false /m /nologo
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -262,7 +262,7 @@ public sealed partial class BenchmarkRunner
             {
                 round.State = CellRunState.Error;
                 round.Supported = false;
-                round.Note = "并发会话不足或输出中断";
+                round.Note = $"测量未完成（{(cell.IsBasic ? "单路稳态计时" : "并发会话")}未取得有效结果） · {round.Note}";
             }
             return round;
         }
@@ -286,6 +286,7 @@ public sealed partial class BenchmarkRunner
             string groupHintKey = $"{cell.Target.Key}|{cell.Target.LuidString}|{options.EngineMode}|{options.CodecScope}|{options.SpeedTier}|{target}|{cell.Direction}|{cell.CodecKey}|{cell.Width}x{cell.Height}|group";
             if (!_routeHints.TryGetValue(hintKey, out int hint)) _routeHints.TryGetValue(groupHintKey, out hint);
             BenchCellResult? selected = null;
+            bool verifiedFormat = false;
             string issue = "";
             async Task<bool> MeasureCount(int count)
             {
@@ -296,6 +297,7 @@ public sealed partial class BenchmarkRunner
                     return false;
                 }
                 var result = await Run(count);
+                verifiedFormat |= result.HardwareSupported;
                 if (!result.Supported || result.SlowestFps is not double slowest)
                 {
                     issue = $"{count} 路未完成（未取得所有会话的有效计时结果） · {result.Note}";
@@ -360,6 +362,13 @@ public sealed partial class BenchmarkRunner
                 _routeHints[groupHintKey] = low;
             }
             else _routeHints.Remove(hintKey);
+            cell.FormatVerified |= verifiedFormat;
+            if (selected == null && verifiedFormat && cell.State == CellRunState.Running)
+            {
+                cell.State = CellRunState.Error;
+                cell.Supported = false;
+                cell.Note = $"测量未完成（达标档位复核失败） · {issue}";
+            }
             cell.RecalculateSmoothStreams(target);
             if (cell.Supported && low == 0)
             {
@@ -402,10 +411,12 @@ public sealed partial class BenchmarkRunner
         Action<string>? onLog,
         CancellationToken ct)
     {
+        await RequireDependenciesAsync(options, [cell], onLog, ct);
         await BenchmarkWorkers.CleanAsync(_sourceManager.WorkDir, onLog, ct);
         var engine = GetEngine(options.EngineMode);
         engine.RequestStop(false);
         _ffmpegEngine.ClearProbeCaches();
+        ResetCrossChecks();
         PowerTelemetryService.SetSystemBusy(true);
         _powerService.SetLivePaused(true);
 
@@ -443,7 +454,10 @@ public sealed partial class BenchmarkRunner
             cell.PackagePowerMaxW = null;
             cell.EfficiencyFpsPerW = null;
             cell.Measurement = new(false, false);
+            cell.FormatVerified = false;
             cell.FormatMismatch = false;
+            cell.CrossCheck = CapabilityCrossCheck.None;
+            cell.CrossCheckDetail = "";
             cell.OutputPixelFormat = cell.DataPath = "";
             cell.Note = "单格测试中...";
             onCellUpdated?.Invoke(cell);
@@ -452,30 +466,40 @@ public sealed partial class BenchmarkRunner
             onLog?.Invoke($"[单格测试] {target.ShortName} · {engine.DisplayName}{ffTag} · {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}");
 
             string? sourceFile = null;
-            if (cell.Direction != CodecDirection.Encode)
+            try
             {
-                bool preOk = await engine.PreCheckDecodeCellAsync(cell, options, [], msg => onLog?.Invoke(msg), ct);
-                if (!preOk)
+                bool ready = true;
+                if (cell.Direction != CodecDirection.Encode)
                 {
-                    var preCombo = CodecCatalog.Combos[cell.ComboKey];
-                    cell.FinalizeDerivedMetrics(preCombo, cell.PowerIdleW, options.TargetStreamFps);
-                    onCellUpdated?.Invoke(cell);
-                    onLog?.Invoke($"  -> [单格完成] {cell.SupportLabel} | {cell.Note}");
-                    return;
+                    ready = await engine.PreCheckDecodeCellAsync(cell, options, [], msg => onLog?.Invoke(msg), ct);
+                    if (ready)
+                        sourceFile = await _sourceManager.EnsureSourceAsync(
+                            cell.CodecKey, cell.Width, cell.Height, options.SourceFps, cell.ComboKey, 0, onLog, ct);
                 }
-                sourceFile = await _sourceManager.EnsureSourceAsync(
-                    cell.CodecKey, cell.Width, cell.Height, options.SourceFps, cell.ComboKey, 0, onLog, ct);
+                if (ready) await MeasureAsync(engine, cell, options, sourceFile, onLog, ct, onCellUpdated);
             }
-
-            try { await MeasureAsync(engine, cell, options, sourceFile, onLog, ct, onCellUpdated); }
-            finally { _sourceManager.ReleaseExpanded(sourceFile); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                cell.Supported = false;
+                cell.State = CellRunState.Error;
+                cell.Note = ex.Message;
+            }
+            finally
+            {
+                try
+                {
+                    if (!ct.IsCancellationRequested)
+                        await CrossValidateAsync(cell, options, [], sourceFile, onLog, ct);
+                }
+                finally { _sourceManager.ReleaseExpanded(sourceFile); }
+            }
             var combo = CodecCatalog.Combos[cell.ComboKey];
             cell.FinalizeDerivedMetrics(combo, cell.PowerIdleW, options.TargetStreamFps);
             onCellUpdated?.Invoke(cell);
 
             string fpsStr = cell.Supported
                 ? (cell.Combined ? cell.FullLoad?.Rates ?? "—" : cell.Fps.HasValue ? $"{cell.Fps:F1} FPS{cell.LoadMarker}{(cell.SmoothStreamCount.HasValue ? $" ({cell.StreamLabel}@{cell.TargetStreamFps}帧)" : "")}" : "支持")
-                : cell.SupportLabel;
+                : cell.MatrixStatusLabel.Replace("\n", " · ");
             onLog?.Invoke($"  -> [单格完成] {fpsStr} | {cell.Note}");
         }
         finally
@@ -495,10 +519,12 @@ public sealed partial class BenchmarkRunner
         Action<string>? onLog,
         CancellationToken ct)
     {
+        await RequireDependenciesAsync(options, cells, onLog, ct);
         await BenchmarkWorkers.CleanAsync(_sourceManager.WorkDir, onLog, ct);
         var engine = GetEngine(options.EngineMode);
         engine.RequestStop(false);
         _ffmpegEngine.ClearProbeCaches();
+        ResetCrossChecks();
         _sourceManager.ResetRunDir();
 
         PowerTelemetryService.SetSystemBusy(true);
@@ -571,7 +597,10 @@ public sealed partial class BenchmarkRunner
                 cell.TargetStreamFps = options.TargetStreamFps;
                 cell.State = CellRunState.Running;
                 cell.Measurement = new(false, false);
+                cell.FormatVerified = false;
                 cell.FormatMismatch = false;
+                cell.CrossCheck = CapabilityCrossCheck.None;
+                cell.CrossCheckDetail = "";
                 cell.OutputPixelFormat = cell.DataPath = "";
                 onCellUpdated?.Invoke(cell);
                 onProgress?.Invoke(i, cells.Count, $"{ffVerTag}[{i + 1}/{cells.Count}] {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}");
@@ -600,10 +629,11 @@ public sealed partial class BenchmarkRunner
 
                     if (!preOk)
                     {
+                        await CrossValidateAsync(cell, options, nativeCaps, null, onLog, ct, cells);
                         var preCombo = CodecCatalog.Combos[cell.ComboKey];
                         cell.FinalizeDerivedMetrics(preCombo, idleWatts, options.TargetStreamFps);
                         onCellUpdated?.Invoke(cell);
-                        onLog?.Invoke($"  -> {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}: {cell.SupportLabel} | {cell.Note}");
+                        onLog?.Invoke($"  -> {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}: {cell.MatrixStatusLabel.Replace("\n", " · ")} | {cell.Note}");
                         continue;
                     }
 
@@ -617,6 +647,7 @@ public sealed partial class BenchmarkRunner
                         cell.Supported = false;
                         cell.State = CellRunState.Error;
                         cell.Note = ex.Message;
+                        await CrossValidateAsync(cell, options, nativeCaps, null, onLog, ct, cells);
                         onCellUpdated?.Invoke(cell);
                         continue;
                     }
@@ -638,7 +669,15 @@ public sealed partial class BenchmarkRunner
                     cell.State = CellRunState.Error;
                     cell.Note = $"执行异常: {ex.Message}";
                 }
-                finally { _sourceManager.ReleaseExpanded(sourceFile); }
+                finally
+                {
+                    try
+                    {
+                        if (!ct.IsCancellationRequested)
+                            await CrossValidateAsync(cell, options, nativeCaps, sourceFile, onLog, ct, cells);
+                    }
+                    finally { _sourceManager.ReleaseExpanded(sourceFile); }
+                }
 
                 var combo = CodecCatalog.Combos[cell.ComboKey];
                 if (cell.PowerSource.Length > 0) detectedPowerSource = cell.PowerSource;
@@ -647,7 +686,7 @@ public sealed partial class BenchmarkRunner
 
                 string fpsStr = cell.Supported
                     ? (cell.Combined ? cell.FullLoad?.Rates ?? "—" : cell.Fps.HasValue ? $"{cell.Fps:F1} FPS{cell.LoadMarker}{(cell.SmoothStreamCount.HasValue ? $" ({cell.StreamLabel}@{cell.TargetStreamFps}帧)" : "")}" : "支持")
-                : cell.SupportLabel;
+                : cell.MatrixStatusLabel.Replace("\n", " · ");
             onLog?.Invoke($"  -> {cell.DirectionLabel} {cell.CodecTitle} {cell.ResolutionName} {cell.BitLabel} {cell.ChromaLabel}: {fpsStr} | {cell.Note}");
             }
 

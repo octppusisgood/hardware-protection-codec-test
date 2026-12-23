@@ -65,17 +65,21 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
     public CellRunState State => Model.State;
     public bool BelowTarget => Model.BelowTarget;
     public bool FormatDowngraded => Model.FormatDowngraded;
+    public bool CapabilityUnconfirmed => (State is CellRunState.Error or CellRunState.Unsupported) && !Model.HasVerdict;
 
     public string StatusText => Model.State switch
     {
         CellRunState.Pending => "未测",
         CellRunState.Running => "测试中",
         CellRunState.Supported => Model.SupportLabel,
-        CellRunState.Unsupported => Model.SupportLabel,
+        CellRunState.Unsupported => Model.MatrixStatusLabel.Replace("\n", " · "),
         CellRunState.Skipped => "已跳过",
-        CellRunState.Error => Model.SupportLabel,
+        CellRunState.Error => Model.MatrixStatusLabel.Replace("\n", " · "),
         _ => "—"
     };
+
+    public string CapabilityText => Model.CapabilityLabel;
+    public string TestResultText => Model.TestResultLabel;
 
     public string EngineCountText => Model.Combined ? Model.Target.EngineCountLabel : Model.Target.IsSoftware ? "CPU" : (Model.HwEngineCount > 0 ? $"×{Model.HwEngineCount}" : "未知");
     public string SlowestText => Model.SlowestFps?.ToString("F2") ?? "—";
@@ -83,9 +87,8 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
     public string PackagePowerText => Model.PackagePowerAvgW.HasValue ? $"{Model.PackagePowerAvgW:F1}" : "—";
 
     public string MatrixStatus => State == CellRunState.Running && Model.ProgressText.Length > 0
-        ? Model.ProgressText : StatusText;
-    public bool HasMeasurement => (!BelowTarget && State == CellRunState.Supported && (Model.Fps is > 0 || Model.FullLoad != null))
-        || (State == CellRunState.Error && Model.SmoothStreamCount.HasValue);
+        ? Model.ProgressText : Model.MatrixStatusLabel;
+    public bool HasMeasurement => !BelowTarget && State == CellRunState.Supported && (Model.Fps is > 0 || Model.FullLoad != null);
     public string MatrixStreams => Model.StreamLabel;
     public string MatrixRouteTestText => Model.ConcurrentStreams > 0 ? $"{Model.ConcurrentStreams} 路" : "";
     public Visibility MatrixRouteTestVisibility => State == CellRunState.Running && Model.ProgressText.Contains("路数", StringComparison.Ordinal)
@@ -113,7 +116,8 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
             if (Model.State == CellRunState.Pending)
                 return $"{head}\n{engLine}\n状态: 未测\n点击此格可单独测试这一项";
 
-            var lines = new List<string> { head, $"状态: {StatusText} | 编解码器: {Model.ToolName}", engLine };
+            var lines = new List<string> { head, $"能力结论 · {Model.CapabilityLabel}", $"测试结果 · {Model.TestResultLabel} | 编解码器 · {Model.ToolName}", engLine };
+            if (!string.IsNullOrEmpty(Model.CapabilityEvidence)) lines.Add(Model.CapabilityEvidence);
             if (Model.State == CellRunState.Running && Model.IsBasic) return $"{head}\n{MatrixStatus}\n正在检查单路帧率稳定性。";
             if (Model.State == CellRunState.Running) return $"{head}\n{MatrixStatus}\n稳态测量不设固定时长，可点击停止。";
             if (Model.CapacityPoints.Count > 0)
@@ -1423,7 +1427,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private async Task<bool> EnsureFfmpegBeforeRunAsync(BenchOptions opts, bool isDecodeIncluded)
+    private async Task<bool> EnsureFfmpegBeforeRunAsync(BenchOptions opts)
     {
         if (_manualPinnedProfile != null)
         {
@@ -1441,7 +1445,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
         if (isFfmpegMode && _ffmpegLocator.HasCompatibleToolchain) return true;
         if (!isFfmpegMode && _ffmpegLocator.HasCompleteToolchain) return true;
-        if (!isFfmpegMode && !isDecodeIncluded && _ffmpegLocator.IsAvailable) return true;
 
         if (isFfmpegMode)
         {
@@ -1480,19 +1483,74 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         else
         {
             var ans = MessageBox.Show(
-                $"检测到本机未安装完整的 FFmpeg / ffprobe 组件。\n\nWindows 原生引擎的「解码测试」需要 FFmpeg 生成多规格测试片源，编码/解码的 PSNR 客观画质校验也依赖 FFmpeg。\n\n• 点击「是」：立即自动下载 FFmpeg {recVer} 便携版并继续完整测试（推荐）\n• 点击「否」：跳过下载，继续运行（解码项无素材时将标为缺少组件或素材失败，编码跳过 PSNR）\n• 点击「取消」：取消本次测试",
-                "推荐自动下载 FFmpeg 组件", MessageBoxButton.YesNoCancel, MessageBoxImage.Information);
-            if (ans == MessageBoxResult.Cancel) return false;
-            if (ans == MessageBoxResult.Yes) return await DownloadFfmpegAsync();
-            return true;
+                $"Windows 原生解码测试需要完整的 FFmpeg / ffprobe 工具链生成并校验测试素材。\n\n是否立即自动下载 FFmpeg {FfmpegAutoDownloader.LatestProfile.VersionTag} 便携版，并在预检通过后开始测试？",
+                "需要 FFmpeg 组件", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            return ans == MessageBoxResult.Yes && await DownloadFfmpegAsync(FfmpegAutoDownloader.LatestProfile);
         }
+    }
+
+    private async Task<bool> PrepareBenchmarkDependenciesAsync(BenchOptions opts, IReadOnlyList<BenchCellResult> plan)
+    {
+        if (BenchmarkRunner.RequiresFfmpeg(opts, plan) && !await EnsureFfmpegBeforeRunAsync(opts))
+            return false;
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            IReadOnlyList<BenchmarkDependencyIssue> issues;
+            _runCts = new CancellationTokenSource();
+            IsRunning = true;
+            StatusText = "正在预检所选测项的测试组件...";
+            AppendLog(StatusText);
+            try
+            {
+                issues = await _runner.CheckDependenciesAsync(opts, plan, _runCts.Token, AppendLog);
+            }
+            catch (OperationCanceledException)
+            {
+                StatusText = "已取消组件预检";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"组件预检失败：{ex.Message}";
+                AppendLog(StatusText);
+                MessageBox.Show(StatusText, "测试前组件检查", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
+            finally
+            {
+                IsRunning = false;
+                _runCts.Dispose();
+                _runCts = null;
+            }
+
+            if (issues.Count == 0) return true;
+            string details = string.Join("\n", issues.Select(issue => issue.Detail));
+            StatusText = "组件预检未通过，测试尚未开始";
+            bool native = opts.EngineMode == BenchEngineMode.NativeD3d11Mf;
+            var profile = native ? FfmpegAutoDownloader.LatestProfile : _ffmpegLocator.RecommendedProfile;
+            if (attempt == 0 && issues.All(issue => issue.Kind == BenchmarkDependencyKind.Ffmpeg) &&
+                (native || _ffmpegLocator.HasRecommendedDownload) && profile.DownloadUrls.Length > 0)
+            {
+                var answer = MessageBox.Show($"{details}\n\n是否下载完整的 FFmpeg {profile.VersionTag} 组件并重新预检？",
+                    "测试前组件检查", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+                if (answer != MessageBoxResult.Yes || !await DownloadFfmpegAsync(profile))
+                    return false;
+                continue;
+            }
+
+            MessageBox.Show($"{details}\n\n请解决以上问题或调整所选测项后重新开始。已有测试结果保留。",
+                "测试前组件检查", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+        return false;
     }
 
     public async Task RunSingleCellAsync(BenchCellRowViewModel cellVm)
     {
         if (SelectedGpu == null || IsRunning) return;
         var opts = BuildCurrentOptions();
-        if (!await EnsureFfmpegBeforeRunAsync(opts, cellVm.Model.Direction != CodecDirection.Encode)) return;
+        if (!await PrepareBenchmarkDependenciesAsync(opts, [cellVm.Model])) return;
 
         _runCts = new CancellationTokenSource();
         IsRunning = true;
@@ -1601,9 +1659,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        if (!await EnsureFfmpegBeforeRunAsync(opts, opts.IncludeDecode || opts.RunCombined)) return;
-
         var plan = _runner.BuildMatrixPlan(SelectedGpu, opts);
+        if (!await PrepareBenchmarkDependenciesAsync(opts, plan)) return;
+
         var vmById = PopulateMatrixFromPlan(opts, plan);
 
         _runCts = new CancellationTokenSource();

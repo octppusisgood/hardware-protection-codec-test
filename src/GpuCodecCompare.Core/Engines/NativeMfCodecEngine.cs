@@ -100,6 +100,13 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         }, ct);
     }
 
+    internal static bool IsExplicitDecodeCapabilityRejection(NativeCapabilityEntry? cap)
+    {
+        if (cap == null || cap.ProbeSkipped || cap.D3d11DecodeSupported) return false;
+        return cap.DecodeDetail.StartsWith("驱动未暴露 D3D11 解码 Profile (", StringComparison.Ordinal) ||
+            cap.DecodeDetail.StartsWith("Profile ", StringComparison.Ordinal) && cap.DecodeDetail.Contains("不支持");
+    }
+
     public async Task<bool> PreCheckDecodeCellAsync(
         BenchCellResult cell,
         BenchOptions options,
@@ -110,8 +117,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         if (cell.Target.IsSoftware)
         {
             cell.Supported = false;
-            cell.State = CellRunState.Unsupported;
-            cell.Note = "原生 D3D11/MF 引擎仅用于物理 GPU；CPU 软编解请切换 FFmpeg 引擎";
+            cell.State = CellRunState.Error;
+            cell.Note = "原生 D3D11/MF 通路不可用：仅用于物理 GPU；CPU 软编解请切换 FFmpeg 引擎";
             return false;
         }
 
@@ -135,8 +142,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         if (NativeInterop.ToNativeCodecId(cell.CodecKey) == 0)
         {
             cell.Supported = false;
-            cell.State = CellRunState.Unsupported;
-            cell.Note = $"原生 D3D11/MF 引擎暂不支持格式 {cell.CodecKey}";
+            cell.State = CellRunState.Error;
+            cell.Note = $"原生 D3D11/MF 尚未接入格式 {cell.CodecKey}";
             return false;
         }
 
@@ -154,8 +161,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         if (cap != null && !cap.D3d11DecodeSupported)
         {
             cell.Supported = false;
-            cell.State = CellRunState.Unsupported;
-            cell.Note = $"D3D11 原生驱动不支持: {cap.DecodeDetail}";
+            cell.State = IsExplicitDecodeCapabilityRejection(cap) ? CellRunState.Unsupported : CellRunState.Error;
+            cell.Note = $"D3D11 能力预检：{cap.DecodeDetail}";
             return false;
         }
 
@@ -173,8 +180,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         if (cell.Target.IsSoftware)
         {
             cell.Supported = false;
-            cell.State = CellRunState.Unsupported;
-            cell.Note = "原生 D3D11/MF 引擎仅用于物理 GPU；CPU 软编解请切换 FFmpeg 引擎";
+            cell.State = CellRunState.Error;
+            cell.Note = "原生 D3D11/MF 通路不可用：仅用于物理 GPU；CPU 软编解请切换 FFmpeg 引擎";
             return;
         }
 
@@ -199,8 +206,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         if (codecId == 0)
         {
             cell.Supported = false;
-            cell.State = CellRunState.Unsupported;
-            cell.Note = $"原生 D3D11/MF 引擎暂不支持格式 {cell.CodecKey}";
+            cell.State = CellRunState.Error;
+            cell.Note = $"原生 D3D11/MF 尚未接入格式 {cell.CodecKey}";
             return;
         }
 
@@ -213,6 +220,66 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         {
             await RunNativeEncodeAsync(cell, options, codecId, combo, log, ct, beginSteadyPowerScope);
         }
+    }
+
+    internal async Task<FfmpegCodecEngine.FormatRetest> RetestFormatAsync(BenchCellResult cell, BenchOptions options,
+        string? source, CancellationToken ct)
+    {
+        if (!NativeInterop.IsNativeDllAvailable(out string error))
+            return new(false, true, error);
+        int codec = NativeInterop.ToNativeCodecId(cell.CodecKey);
+        if (codec == 0 || cell.CodecKey == "vvc")
+            return new(false, true, "Windows 原生引擎未接入该编码格式");
+        var combo = CodecCatalog.Combos[cell.ComboKey];
+        string? input = source;
+        if (cell.Direction == CodecDirection.Decode)
+        {
+            if (source == null) return new(false, true, "原生复测缺少已验证的解码素材");
+            input = await _sourceManager.EnsureMp4ForNativeDecodeAsync(source, cell.CodecKey, ct);
+            if (string.IsNullOrEmpty(input)) return new(false, true, "原生复测素材封装失败");
+        }
+        using var stop = ct.Register(() => RequestStop(true));
+        var result = await Task.Run(() =>
+        {
+            unsafe
+            {
+                if (cell.Direction == CodecDirection.Decode)
+                {
+                    var req = new NativeInterop.NativeDecodeRequest
+                    {
+                        LuidLow = cell.Target.LuidLow, LuidHigh = cell.Target.LuidHigh, DxgiIndex = cell.Target.DxgiIndex,
+                        CodecId = codec, Width = cell.Width, Height = cell.Height, Chroma = NativeInterop.ToNativeChroma(combo.ChromaKey),
+                        BitDepth = combo.BitDepth, QuickCheckOnly = 2, DumpRawFrames = 4,
+                        PipelineMode = NativeInterop.PipePlatform, StreamCount = 1
+                    };
+                    NativeInterop.WriteUtf8(req.InputPathUtf8, 1024, input);
+                    NativeInterop.NativeRunDecodeBench(ref req, out var decoded);
+                    return decoded;
+                }
+                else
+                {
+                    var req = new NativeInterop.NativeEncodeRequest
+                    {
+                        LuidLow = cell.Target.LuidLow, LuidHigh = cell.Target.LuidHigh, DxgiIndex = cell.Target.DxgiIndex,
+                        CodecId = codec, Width = cell.Width, Height = cell.Height, Fps = options.SourceFps,
+                        Chroma = NativeInterop.ToNativeChroma(combo.ChromaKey), BitDepth = combo.BitDepth,
+                        UniformBitrate = 1, TargetBitrateBps = CodecCatalog.GetTargetBitrateBps(cell.Width, cell.Height, cell.ComboKey),
+                        Quality = options.Quality, QualityVsSpeed = 35, QuickCheckOnly = 2, ProbeFrames = 8,
+                        PipelineMode = NativeInterop.PipePlatform, StreamCount = 1
+                    };
+                    NativeInterop.NativeRunEncodeBench(ref req, out var encoded);
+                    return encoded;
+                }
+            }
+        }, ct);
+        ct.ThrowIfCancellationRequested();
+        string reason;
+        unsafe { reason = NativeInterop.ReadUtf8(result.ErrorMessage, 512); }
+        bool verified = result.Supported != 0 && result.HardwareVerified != 0 && result.Frames >= 6 &&
+            result.PsnrVerified != 0 && result.PsnrDb >= (cell.Direction == CodecDirection.Decode ? 32 : 25);
+        return verified
+            ? new(true, false, $"Windows 原生实际硬件输出及 PSNR {result.PsnrDb:F1} dB 已验证")
+            : new(false, false, $"Windows 原生复测：{(reason.Length > 0 ? reason : "未取得可验证的完整输出与画质")}");
     }
 
     private static Task<NativeInterop.NativeBenchResult> RunNativeWithScopedPowerAsync(
@@ -316,8 +383,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         if (string.IsNullOrEmpty(mp4Source) || !File.Exists(mp4Source))
         {
             cell.Supported = false;
-            cell.State = CellRunState.Unsupported;
-            cell.Note = "无法封装为 MF 原生可读的码流容器";
+            cell.State = CellRunState.Error;
+            cell.Note = "素材封装失败：无法封装为 MF 原生可读的码流容器";
             return;
         }
 
@@ -375,13 +442,11 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         if (nativeRes.Supported == 0 || nativeRes.HardwareVerified == 0)
         {
             cell.Supported = false;
-            // D3D11 probe already verified hardware support, but Windows lacks the Store codec extension (e.g. HEVC Video Extensions 0xC00D5212).
-            // Mark as Error (异常) instead of Unsupported (不支持) so GPU hardware capability is not misreported.
-            bool missingOsExtension = decErr.Contains("0xC00D5212", StringComparison.OrdinalIgnoreCase)
-                                   || decErr.Contains("未安装 Windows", StringComparison.OrdinalIgnoreCase);
-            cell.State = missingOsExtension ? CellRunState.Error : CellRunState.Unsupported;
-            cell.FormatMismatch = !missingOsExtension && decErr.Contains("输出格式与请求位深/色度不匹配", StringComparison.Ordinal);
-            cell.Note = string.IsNullOrEmpty(decErr) ? "原生 D3D11/MF 解码不支持" : decErr;
+            // SourceReader failures can be missing extensions, configuration errors or
+            // driver failures. Only the separate capability query can establish rejection.
+            cell.FormatMismatch = decErr.Contains("输出格式与请求位深/色度不匹配", StringComparison.Ordinal);
+            cell.State = cell.FormatMismatch ? CellRunState.Unsupported : CellRunState.Error;
+            cell.Note = string.IsNullOrEmpty(decErr) ? "原生 D3D11/MF 未确认解码输出" : decErr;
             return;
         }
 
@@ -402,12 +467,13 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             if (psnr < 32.0)
             {
                 cell.Supported = false;
-                cell.State = CellRunState.Unsupported;
+                cell.State = CellRunState.Error;
                 cell.Fps = null;
                 cell.Note = $"原生解码画面客观校验失败 (PSNR {psnr:F1}dB < 32dB)";
             }
             else
             {
+                cell.FormatVerified = true;
                 cell.Note = $"{cell.Note} · 校验PSNR {cell.PsnrDb:F1}dB";
             }
         }
@@ -488,8 +554,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         if (nativeRes.Supported == 0 || nativeRes.HardwareVerified == 0)
         {
             cell.Supported = false;
-            cell.State = CellRunState.Unsupported;
-            cell.Note = string.IsNullOrEmpty(err) ? "原生 MF 硬件编码不支持" : err;
+            cell.State = CellRunState.Error;
+            cell.Note = string.IsNullOrEmpty(err) ? "原生 MF 未确认硬件编码输出" : err;
             var mismatch = System.Text.RegularExpressions.Regex.Match(err, @"实测码流\s+4:([024]):([024])\s+(8|10|12)-bit");
             if (mismatch.Success)
             {
@@ -497,6 +563,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 if (CodecCatalog.Combos.TryGetValue(actual, out var actualCombo) && actual != cell.ComboKey)
                 {
                     cell.FormatMismatch = true;
+                    cell.State = CellRunState.Unsupported;
                     cell.OutputPixelFormat = actualCombo.FfmpegPixFmt;
                 }
             }
@@ -509,7 +576,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         {
             double roundedPsnr = Math.Round(verifiedPsnr.Value, 1);
             cell.Supported = false;
-            cell.State = CellRunState.Unsupported;
+            cell.State = CellRunState.Error;
             cell.PsnrDb = roundedPsnr;
             cell.Note = $"原生硬件 MFT 输出画面严重失真 (PSNR {roundedPsnr:F1}dB < 25dB)";
             return;
@@ -523,6 +590,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         cell.Fps = Math.Round(nativeRes.Fps, 1);
         cell.BitrateMbps = nativeRes.BitrateMbps > 0 ? Math.Round(nativeRes.BitrateMbps, 2) : null;
         cell.PsnrDb = verifiedPsnr.HasValue ? Math.Round(verifiedPsnr.Value, 1) : null;
+        cell.FormatVerified = verifiedPsnr is >= 25;
         cell.DataPath = note;
         cell.OutputPixelFormat = combo.FfmpegPixFmt;
         note = $"实测输出 {combo.FfmpegPixFmt} · {note}";

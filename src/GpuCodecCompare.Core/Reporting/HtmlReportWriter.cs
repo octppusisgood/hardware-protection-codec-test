@@ -49,7 +49,7 @@ public static class HtmlReportWriter
   th { background:#f1f5f9; font-weight:600; white-space:nowrap; }
   tr:last-child td { border-bottom:none; }
   .ok { color:var(--ok); background:var(--okbg); font-weight:600; border-radius:4px; padding:2px 7px; display:inline-block; }
-  .downgrade { color:#ffedd5; background:#994008; font-weight:600; border-radius:4px; padding:2px 7px; display:inline-block; }
+  .downgrade { color:#332600; background:#facc15; font-weight:600; border-radius:4px; padding:2px 7px; display:inline-block; }
   .no { color:var(--no); background:var(--nobg); font-weight:600; border-radius:4px; padding:2px 7px; display:inline-block; }
   .num { font-family:Consolas, monospace; text-align:right; white-space:nowrap; }
   .chart-card { background:#0b1120; border:1px solid #1e293b; border-radius:12px; padding:12px; text-align:center; overflow-x:auto; }
@@ -115,8 +115,8 @@ public static class HtmlReportWriter
             sb.AppendLine("<table><thead><tr><th>格式</th><th>分辨率</th><th>规格</th><th>D3D11 原生硬解</th><th>D3D11 Profile</th><th>MF 硬件编码</th><th>MF 硬件编码器</th></tr></thead><tbody>");
             foreach (var cap in report.NativeCapabilities)
             {
-                string dTag = cap.ProbeSkipped ? "未检测" : cap.D3d11DecodeSupported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>";
-                string eTag = cap.ProbeSkipped ? "未检测" : cap.MfHwEncodeSupported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>";
+                string dTag = cap.D3d11DecodeSupported ? "<span class=\"ok\">支持</span>" : E(cap.DecodeStatus);
+                string eTag = cap.MfHwEncodeSupported ? "<span class=\"ok\">支持</span>" : E(cap.EncodeStatus);
                 sb.AppendLine($"<tr><td>{E(cap.CodecTitle)}</td><td>{E(cap.ResolutionName)}</td><td>{E(cap.ComboDisplay)}</td><td>{dTag}</td><td>{E(cap.D3d11ProfileName)}</td><td>{eTag}</td><td>{E(cap.MfEncoderName)}</td></tr>");
             }
             sb.AppendLine("</tbody></table>");
@@ -130,7 +130,8 @@ public static class HtmlReportWriter
         else if (basic) sb.AppendLine("<div class=\"legend\">† 为到达采样上限的单路平均 FPS，尚未确认稳定，未计入稳态均值。</div>");
         // Detailed results table
         sb.AppendLine("<h2>全格式明细数据</h2>");
-        sb.AppendLine("<table><thead><tr><th>方向</th><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编解码器</th><th>引擎数</th><th>支持</th><th>官方标称</th>" + (basic ? "" : "<th class=\"num\">路数</th>") + "<th class=\"num\">FPS</th>" + (report.Options.PipelineMode == BenchPipelineMode.RealtimeCapacity ? "<th class=\"num\">最慢一路 FPS</th>" : "") + (basic ? "" : "<th class=\"num\">MPix/s</th><th class=\"num\">加权MB/s</th><th class=\"num\">码率(Mbps)</th><th class=\"num\">PSNR(dB)</th>"));
+        sb.AppendLine("<div class=\"legend\">能力结论记录所测设备、驱动及通路的支持验证。未判定项保留测试失败或输出规格差异，已验证实际输出但测速失败的项目仍计为支持，FPS 留空。</div>");
+        sb.AppendLine("<table><thead><tr><th>方向</th><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编解码器</th><th>引擎数</th><th>能力结论</th><th>测试结果</th><th>判定依据</th><th>官方标称</th>" + (basic ? "" : "<th class=\"num\">路数</th>") + "<th class=\"num\">FPS</th>" + (report.Options.PipelineMode == BenchPipelineMode.RealtimeCapacity ? "<th class=\"num\">最慢一路 FPS</th>" : "") + (basic ? "" : "<th class=\"num\">MPix/s</th><th class=\"num\">加权MB/s</th><th class=\"num\">码率(Mbps)</th><th class=\"num\">PSNR(dB)</th>"));
         if (hasAnyPower)
         {
             sb.Append("<th class=\"num\">均值功耗(W)</th><th class=\"num\">净增(W)</th>");
@@ -138,21 +139,21 @@ public static class HtmlReportWriter
             sb.AppendLine("<th class=\"num\">能效(FPS/W)</th>");
         }
         if (report.Options.StressTest) sb.Append("<th>待机 W</th><th>峰值 W</th><th>编码占用 %</th><th>解码占用 %</th>");
-        if (!basic) sb.Append("<th>媒体节点占用 %</th><th>占用率来源</th><th>实际输出格式</th>");
+        if (!basic) sb.Append("<th>媒体节点占用 %</th><th>占用率来源</th>");
+        sb.Append("<th>实际输出格式</th>");
         if (basic) sb.Append("<th>供电状态</th><th>测试开始时间</th><th>测试结束时间</th>");
         sb.AppendLine("<th>备注</th></tr></thead><tbody>");
 
         foreach (var r in report.Rows)
         {
-            string supTag = !r.HasVerdict && r.State != CellRunState.Error ? E(r.SupportLabel)
-                : r.BelowTarget ? $"<span style=\"background:#ffda55;color:#332600;font-weight:700;padding:2px 5px\">{E(r.SingleRateLabel)}</span>"
-                : r.State == CellRunState.Error
-                ? $"<span style=\"color:#f59e0b;font-weight:700\">{E(r.SupportLabel)}</span>"
-                : r.FormatDowngraded ? $"<span class=\"downgrade\">{E(r.SupportLabel)}</span>"
-                : (r.Supported ? "<span class=\"ok\">支持</span>" : $"<span class=\"no\">{E(r.SupportLabel)}</span>");
+            string supTag = r.HardwareSupported ? "<span class=\"ok\">支持</span>"
+                : r.HardwareUnsupported ? "<span class=\"no\">不支持</span>"
+                : r.State is CellRunState.Error or CellRunState.Unsupported
+                    ? $"<span class=\"downgrade\">{E(r.CapabilityLabel)}</span>"
+                    : E(r.CapabilityLabel);
             string engTag = r.Combined ? r.Target.EngineCountLabel : r.Target.IsSoftware ? "CPU" : (r.HwEngineCount > 0 ? $"×{r.HwEngineCount}" : "未知");
             string streamTag = r.StressTest ? r.StreamLabel : r.SmoothStreamCount.HasValue ? $"{r.StreamLabel} @{r.TargetStreamFps}" : "—";
-            sb.Append($"<tr><td>{E(r.DirectionLabel)}</td><td>{E(r.CodecTitle)}</td><td>{E(r.ResolutionName)}</td><td>{E(r.BitLabel)}</td><td>{E(r.ChromaLabel)}</td><td>{E(r.ToolName)}</td><td class=\"num\">{E(engTag)}</td><td>{supTag}</td><td>{E(string.IsNullOrEmpty(r.OfficialStatus) ? "—" : r.OfficialStatus)}</td>");
+            sb.Append($"<tr><td>{E(r.DirectionLabel)}</td><td>{E(r.CodecTitle)}</td><td>{E(r.ResolutionName)}</td><td>{E(r.BitLabel)}</td><td>{E(r.ChromaLabel)}</td><td>{E(r.ToolName)}</td><td class=\"num\">{E(engTag)}</td><td>{supTag}</td><td>{E(r.TestResultLabel)}</td><td>{E(r.CapabilityEvidence)}</td><td>{E(string.IsNullOrEmpty(r.OfficialStatus) ? "—" : r.OfficialStatus)}</td>");
             if (!basic) sb.Append($"<td class=\"num\">{E(streamTag)}</td>");
             sb.Append($"<td class=\"num\">{(basic && !r.HasVerdict ? "—" : r.Combined && r.FullLoad != null ? E(r.FullLoad.Rates) : Fmt(r.Fps))}{r.LoadMarker}</td>");
             if (report.Options.PipelineMode == BenchPipelineMode.RealtimeCapacity) sb.Append($"<td class=\"num\">{Fmt(r.SlowestFps, "0.00")}</td>");
@@ -164,7 +165,8 @@ public static class HtmlReportWriter
                 sb.Append($"<td class=\"num\">{Fmt(r.EfficiencyFpsPerW, "0.00")}</td>");
             }
             if (report.Options.StressTest) sb.Append($"<td>{Fmt(r.PowerIdleW)}</td><td>{Fmt(r.PowerMaxW)}</td><td>{Fmt(r.EncodeUsage)}</td><td>{Fmt(r.DecodeUsage)}</td>");
-            if (!basic) sb.Append($"<td>{Fmt(r.EngineUsage)}</td><td>{E(r.EngineUsageSource)}</td><td>{E(r.OutputPixelFormat)}</td>");
+            if (!basic) sb.Append($"<td>{Fmt(r.EngineUsage)}</td><td>{E(r.EngineUsageSource)}</td>");
+            sb.Append($"<td>{E(r.OutputPixelFormat)}</td>");
             string telemetry = basic ? "" : r.PowerAvgW.HasValue
                 ? $" · {r.PowerSource}（{r.PowerSamples.Count} 次）" : r.PowerIssue.Length > 0 ? $" · 功耗 {r.PowerIssue}" : "";
             string rounds = !r.AllPoints.Any() ? "" :
@@ -177,7 +179,7 @@ public static class HtmlReportWriter
             sb.AppendLine($"<td>{E(basic && r.HasVerdict && r.Supported ? r.TimingDetails : r.Note + telemetry)}{rounds}</td></tr>");
         }
         sb.AppendLine("</tbody></table>");
-        if (!basic) sb.AppendLine("<div class=\"legend\">注：客观画质校验中 <strong>PSNR = 99.9 dB</strong> 代表与软件参考解码完全无损一致（∞ dB 的封顶展示值）；硬件解码校验采用 Fail-Closed 策略，校验失败或低于 32 dB 一律判不支持。</div>");
+        if (!basic) sb.AppendLine("<div class=\"legend\">注：客观画质校验中 <strong>PSNR = 99.9 dB</strong> 代表与软件参考解码完全无损一致（∞ dB 的封顶展示值）；解码画质校验失败或低于 32 dB 时，该结果不计入有效成绩，能力结论保持未判定。</div>");
         sb.AppendLine("</div></body></html>");
 
         File.WriteAllText(path, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
