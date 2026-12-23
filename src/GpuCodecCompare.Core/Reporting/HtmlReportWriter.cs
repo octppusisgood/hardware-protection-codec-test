@@ -18,7 +18,8 @@ public static class HtmlReportWriter
         var decSum = SummaryCalculator.SummarizeDirection(decRows);
         var encSum = SummaryCalculator.SummarizeDirection(encRows);
         var peaks = SummaryCalculator.ComputePeakRows(report.Rows);
-        bool hasAnyPower = report.Rows.Any(r => r.PowerAvgW is > 0);
+        bool basic = report.Options.IsBasic;
+        bool hasAnyPower = !basic && report.Rows.Any(r => r.PowerAvgW is > 0);
         bool hasAnyPkgPower = hasAnyPower && report.Rows.Any(r => r.PackagePowerAvgW is > 0);
 
         var sb = new StringBuilder(32_768);
@@ -48,6 +49,7 @@ public static class HtmlReportWriter
   th { background:#f1f5f9; font-weight:600; white-space:nowrap; }
   tr:last-child td { border-bottom:none; }
   .ok { color:var(--ok); background:var(--okbg); font-weight:600; border-radius:4px; padding:2px 7px; display:inline-block; }
+  .downgrade { color:#ffedd5; background:#994008; font-weight:600; border-radius:4px; padding:2px 7px; display:inline-block; }
   .no { color:var(--no); background:var(--nobg); font-weight:600; border-radius:4px; padding:2px 7px; display:inline-block; }
   .num { font-family:Consolas, monospace; text-align:right; white-space:nowrap; }
   .chart-card { background:#0b1120; border:1px solid #1e293b; border-radius:12px; padding:12px; text-align:center; overflow-x:auto; }
@@ -62,14 +64,22 @@ public static class HtmlReportWriter
 
         sb.AppendLine("<div class=\"cards\">");
         AppendCard(sb, "被测显卡", $"{report.Target.FullName}{(string.IsNullOrEmpty(report.Target.PciBadge) ? "" : $" ({report.Target.PciBadge})")}");
+        if (!string.IsNullOrWhiteSpace(report.Target.DriverVersion))
+            AppendCard(sb, "显卡驱动", report.Target.DriverVersion);
         AppendCard(sb, "测试引擎与版本", $"{report.Options.EngineModeLabel} · {report.EngineVersionInfo}");
         AppendCard(sb, "测试模式与档位", $"{report.Options.PipelineModeLabel} · {report.Options.SpeedTierLabel}{(report.Options.UniformBitrate ? " · 分辨率×色度×位深同码率对齐" : "")}");
-        AppendCard(sb, "处理器与功耗基线", $"{report.CpuModel} · {(report.IdleWatts.HasValue ? $"待机 {report.IdleWatts:F1}W ({report.PowerSourceName})" : "功耗 N/A")}");
+        if (basic)
+        {
+            AppendCard(sb, "处理器", report.CpuModel);
+            if (report.Target.DeviceIdLabel.Length > 0) AppendCard(sb, "GPU Device ID", report.Target.DeviceIdLabel);
+            AppendCard(sb, "程序版本", $"v{BenchmarkSessionReport.ProgramVersion} · 构建 {BenchmarkSessionReport.BuildId}");
+        }
+        else AppendCard(sb, "处理器与功耗基线", $"{report.CpuModel} · {(report.IdleWatts.HasValue ? $"待机 {report.IdleWatts:F1}W ({report.PowerSourceName})" : "功耗 N/A")}");
         AppendCard(sb, "解码综合摘要", decSum.CompactText);
         AppendCard(sb, "编码综合摘要", encSum.CompactText);
         sb.AppendLine("</div>");
 
-        if (!hasAnyPower && !string.IsNullOrEmpty(report.PowerUnavailableReason))
+        if (!basic && !hasAnyPower && !string.IsNullOrEmpty(report.PowerUnavailableReason))
         {
             sb.AppendLine($"<div class=\"banner\">功耗采样说明：{E(report.PowerUnavailableReason)}（本次报告已自动隐藏空白功耗列与空白功耗图表）</div>");
         }
@@ -90,10 +100,11 @@ public static class HtmlReportWriter
                 ? $"{CodecCatalog.GetSafeFileLabel(report.Target.ShortName)}-全格式总览大图.png"
                 : chartDownloadName;
             sb.AppendLine("<div class=\"section-head\">");
-            sb.AppendLine("  <h2>全格式性能与功耗合并总览大图</h2>");
+            string chartTitle = basic ? "单路编解码帧率总览" : "全格式性能与功耗合并总览大图";
+            sb.AppendLine($"  <h2>{chartTitle}</h2>");
             sb.AppendLine($"  <a class=\"btn-dl\" download=\"{E(dlName)}\" href=\"data:image/png;base64,{b64}\">下载合并大图 (PNG)</a>");
             sb.AppendLine("</div>");
-            sb.AppendLine($"<div class=\"chart-card\"><img alt=\"{E(report.Target.ShortName + " 全格式性能与功耗合并总览大图")}\" src=\"data:image/png;base64,{b64}\" /></div>");
+            sb.AppendLine($"<div class=\"chart-card\"><img alt=\"{E(report.Target.ShortName + " " + chartTitle)}\" src=\"data:image/png;base64,{b64}\" /></div>");
         }
 
         // Native D3D11 / MF Driver Capability Table (if probed)
@@ -110,41 +121,60 @@ public static class HtmlReportWriter
             sb.AppendLine("</tbody></table>");
         }
 
-        sb.AppendLine("<div class=\"legend\">① 从 1 路起逐路增加，首次有一路低于目标帧率就停。≥ 为已验证下限，估 为单流折算。② 另测不限速的总 FPS 与同轮平均功耗。* 表示满载未确认。共享域读数含其他单元。</div>");
+
+        if (report.Options.StressTest)
+            sb.AppendLine("<div class=\"legend\">满载测试 · 联合成绩按编码 / 解码排列。* 满载未确认。平均功耗和峰值来自同一计时窗口。</div>");
+        else if (report.Options.PipelineMode == BenchPipelineMode.RealtimeCapacity)
+            sb.AppendLine("<div class=\"legend\">每路按目标帧率实时输入，所有路均达标才通过。≥ 表示已验证下限。功耗取复测轮次。</div>");
+        else if (basic) sb.AppendLine("<div class=\"legend\">† 为到达采样上限的单路平均 FPS，尚未确认稳定，未计入稳态均值。</div>");
         // Detailed results table
         sb.AppendLine("<h2>全格式明细数据</h2>");
-        sb.AppendLine("<table><thead><tr><th>方向</th><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编解码器</th><th>引擎数</th><th>支持</th><th>官方标称</th><th class=\"num\">路数</th><th class=\"num\">FPS</th><th class=\"num\">MPix/s</th><th class=\"num\">加权MB/s</th><th class=\"num\">码率(Mbps)</th><th class=\"num\">PSNR(dB)</th>");
+        sb.AppendLine("<table><thead><tr><th>方向</th><th>格式</th><th>分辨率</th><th>位深</th><th>色度</th><th>编解码器</th><th>引擎数</th><th>支持</th><th>官方标称</th>" + (basic ? "" : "<th class=\"num\">路数</th>") + "<th class=\"num\">FPS</th>" + (report.Options.PipelineMode == BenchPipelineMode.RealtimeCapacity ? "<th class=\"num\">最慢一路 FPS</th>" : "") + (basic ? "" : "<th class=\"num\">MPix/s</th><th class=\"num\">加权MB/s</th><th class=\"num\">码率(Mbps)</th><th class=\"num\">PSNR(dB)</th>"));
         if (hasAnyPower)
         {
             sb.Append("<th class=\"num\">均值功耗(W)</th><th class=\"num\">净增(W)</th>");
             if (hasAnyPkgPower) sb.Append("<th class=\"num\">封装功耗(W)</th>");
             sb.AppendLine("<th class=\"num\">能效(FPS/W)</th>");
         }
+        if (report.Options.StressTest) sb.Append("<th>待机 W</th><th>峰值 W</th><th>编码占用 %</th><th>解码占用 %</th>");
+        if (basic) sb.Append("<th>供电状态</th><th>测试开始时间</th><th>测试结束时间</th>");
         sb.AppendLine("<th>备注</th></tr></thead><tbody>");
 
         foreach (var r in report.Rows)
         {
-            string supTag = r.State == CellRunState.Error
+            string supTag = !r.HasVerdict && r.State != CellRunState.Error ? E(r.SupportLabel)
+                : r.BelowTarget ? $"<span style=\"background:#ffda55;color:#332600;font-weight:700;padding:2px 5px\">{E(r.SingleRateLabel)}</span>"
+                : r.State == CellRunState.Error
                 ? "<span style=\"color:#f59e0b;font-weight:700\">异常</span>"
-                : (r.Supported ? "<span class=\"ok\">支持</span>" : "<span class=\"no\">不支持</span>");
-            string engTag = r.Target.IsSoftware ? "CPU" : $"×{Math.Max(1, r.HwEngineCount)}";
+                : r.FormatDowngraded ? $"<span class=\"downgrade\">{E(r.SupportLabel)}</span>"
+                : (r.Supported ? "<span class=\"ok\">支持</span>" : $"<span class=\"no\">{E(r.SupportLabel)}</span>");
+            string engTag = r.Combined ? r.Target.EngineCountLabel : r.Target.IsSoftware ? "CPU" : $"×{Math.Max(1, r.HwEngineCount)}";
             string streamTag = r.StressTest ? r.StreamLabel : r.SmoothStreamCount.HasValue ? $"{r.StreamLabel} @{r.TargetStreamFps}" : "—";
             sb.Append($"<tr><td>{E(r.DirectionLabel)}</td><td>{E(r.CodecTitle)}</td><td>{E(r.ResolutionName)}</td><td>{E(r.BitLabel)}</td><td>{E(r.ChromaLabel)}</td><td>{E(r.ToolName)}</td><td class=\"num\">{E(engTag)}</td><td>{supTag}</td><td>{E(string.IsNullOrEmpty(r.OfficialStatus) ? "—" : r.OfficialStatus)}</td>");
-            sb.Append($"<td class=\"num\">{E(streamTag)}</td><td class=\"num\">{Fmt(r.Fps)}{r.LoadMarker}</td><td class=\"num\">{Fmt(r.MegapixelsPerSec)}</td><td class=\"num\">{Fmt(r.WeightedBandwidthMBps)}</td><td class=\"num\">{Fmt(r.BitrateMbps, "0.00")}</td><td class=\"num\">{Fmt(r.PsnrDb)}</td>");
+            if (!basic) sb.Append($"<td class=\"num\">{E(streamTag)}</td>");
+            sb.Append($"<td class=\"num\">{(basic && !r.HasVerdict ? "—" : r.Combined && r.FullLoad != null ? E(r.FullLoad.Rates) : Fmt(r.Fps))}{r.LoadMarker}</td>");
+            if (report.Options.PipelineMode == BenchPipelineMode.RealtimeCapacity) sb.Append($"<td class=\"num\">{Fmt(r.SlowestFps, "0.00")}</td>");
+            if (!basic) sb.Append($"<td class=\"num\">{Fmt(r.MegapixelsPerSec)}</td><td class=\"num\">{Fmt(r.WeightedBandwidthMBps)}</td><td class=\"num\">{Fmt(r.BitrateMbps, "0.00")}</td><td class=\"num\">{Fmt(r.PsnrDb)}</td>");
             if (hasAnyPower)
             {
                 sb.Append($"<td class=\"num\">{Fmt(r.PowerAvgW)}</td><td class=\"num\">{Fmt(r.PowerNetW)}</td>");
                 if (hasAnyPkgPower) sb.Append($"<td class=\"num\">{Fmt(r.PackagePowerAvgW)}</td>");
                 sb.Append($"<td class=\"num\">{Fmt(r.EfficiencyFpsPerW, "0.00")}</td>");
             }
-            string telemetry = r.PowerAvgW.HasValue
+            if (report.Options.StressTest) sb.Append($"<td>{Fmt(r.PowerIdleW)}</td><td>{Fmt(r.PowerMaxW)}</td><td>{Fmt(r.EncodeUsage)}</td><td>{Fmt(r.DecodeUsage)}</td>");
+            string telemetry = basic ? "" : r.PowerAvgW.HasValue
                 ? $" · {r.PowerSource}（{r.PowerSamples.Count} 次）" : r.PowerIssue.Length > 0 ? $" · 功耗 {r.PowerIssue}" : "";
             string rounds = !r.AllPoints.Any() ? "" :
                 $"<details><summary>各轮实测</summary>{string.Join("<br>", r.AllPoints.Select(p => E(p.Summary)))}</details>";
-            sb.AppendLine($"<td>{E(r.Note + telemetry)}{rounds}</td></tr>");
+            if (basic)
+            {
+                var ctx = r.RunContext;
+                sb.Append($"<td>{E(ctx?.Supply ?? "—")}</td><td>{ctx?.StartedAt:yyyy-MM-dd HH:mm:ss zzz}</td><td>{ctx?.FinishedAt:yyyy-MM-dd HH:mm:ss zzz}</td>");
+            }
+            sb.AppendLine($"<td>{E(basic && r.HasVerdict && r.Supported ? r.TimingDetails : r.Note + telemetry)}{rounds}</td></tr>");
         }
         sb.AppendLine("</tbody></table>");
-        sb.AppendLine("<div class=\"legend\">注：客观画质校验中 <strong>PSNR = 99.9 dB</strong> 代表与软件参考解码完全无损一致（∞ dB 的封顶展示值）；硬件解码校验采用 Fail-Closed 策略，校验失败或低于 32 dB 一律判不支持。</div>");
+        if (!basic) sb.AppendLine("<div class=\"legend\">注：客观画质校验中 <strong>PSNR = 99.9 dB</strong> 代表与软件参考解码完全无损一致（∞ dB 的封顶展示值）；硬件解码校验采用 Fail-Closed 策略，校验失败或低于 32 dB 一律判不支持。</div>");
         sb.AppendLine("</div></body></html>");
 
         File.WriteAllText(path, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));

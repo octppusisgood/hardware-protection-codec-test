@@ -342,9 +342,13 @@ NATIVE_API int32_t NativeRunEncodeBench(const NativeEncodeRequest* req, NativeBe
     return RunMfNativeEncode(req, res);
 }
 
+static thread_local int32_t realtimeFps = 0;
+NATIVE_API void NativeSetRealtimeFps(int32_t fps) { realtimeFps = fps; }
+int32_t RealtimeFps() { return realtimeFps; }
 static thread_local MeasurementObserver measurementObserver = nullptr;
 NATIVE_API void NativeSetMeasurementObserver(MeasurementObserver observer) {
     measurementObserver = observer;
+    if (!observer) realtimeFps = 0;
 }
 void NotifyMeasurement(int32_t phase, int64_t slowestFrames) {
     if (measurementObserver) measurementObserver(phase, slowestFrames, 0);

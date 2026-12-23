@@ -37,6 +37,7 @@ public sealed class MatrixRowViewModel
 {
     public string RowHeader { get; init; } = "";
     public CodecDirection Direction { get; init; }
+    public bool IsSectionStart { get; init; }
     public string CodecKey { get; init; } = "";
     public Dictionary<string, BenchCellRowViewModel> CellsByColKey { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -56,28 +57,40 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
     public string ToolName => Model.ToolName;
     public string Official => string.IsNullOrEmpty(Model.OfficialStatus) ? "—" : Model.OfficialStatus;
     public CellRunState State => Model.State;
+    public bool BelowTarget => Model.BelowTarget;
+    public bool FormatDowngraded => Model.FormatDowngraded;
 
     public string StatusText => Model.State switch
     {
         CellRunState.Pending => "未测",
         CellRunState.Running => "测试中",
-        CellRunState.Supported => "支持",
-        CellRunState.Unsupported => "不支持",
+        CellRunState.Supported => Model.SupportLabel,
+        CellRunState.Unsupported => Model.SupportLabel,
         CellRunState.Skipped => "已跳过",
         CellRunState.Error => "异常",
         _ => "—"
     };
 
-    public string EngineCountText => Model.Target.IsSoftware ? "CPU" : (Model.HwEngineCount > 0 ? $"×{Model.HwEngineCount}" : "×1");
+    public string EngineCountText => Model.Combined ? Model.Target.EngineCountLabel : Model.Target.IsSoftware ? "CPU" : (Model.HwEngineCount > 0 ? $"×{Model.HwEngineCount}" : "×1");
+    public string SlowestText => Model.SlowestFps?.ToString("F2") ?? "—";
     public string SmoothStreamsText => Model.SmoothStreamCount.HasValue ? $"{Model.StreamLabel} @{Model.TargetStreamFps}" : "—";
     public string PackagePowerText => Model.PackagePowerAvgW.HasValue ? $"{Model.PackagePowerAvgW:F1}" : "—";
 
     public string MatrixStatus => State == CellRunState.Running && Model.ProgressText.Length > 0
         ? Model.ProgressText : StatusText;
-    public bool HasMeasurement => (State == CellRunState.Supported && Model.Fps is > 0)
+    public bool HasMeasurement => (!BelowTarget && State == CellRunState.Supported && (Model.Fps is > 0 || Model.FullLoad != null))
         || (State == CellRunState.Error && Model.SmoothStreamCount.HasValue);
     public string MatrixStreams => Model.StreamLabel;
-    public string MatrixFps => Model.Fps.HasValue ? $"{Model.Fps:F1} FPS{Model.LoadMarker}" : "负载测试异常";
+    public string MatrixRouteTestText => Model.ConcurrentStreams > 0 ? $"{Model.ConcurrentStreams} 路" : "";
+    public Visibility MatrixRouteTestVisibility => State == CellRunState.Running && Model.ProgressText.Contains("路数", StringComparison.Ordinal)
+        ? Visibility.Visible : Visibility.Collapsed;
+    public string MatrixStreamCorner => (Model.SmoothStreamCount ?? Model.ConcurrentStreams) > 0
+        ? (Model.SmoothStreamCount ?? Model.ConcurrentStreams).ToString() : "—";
+    public Visibility MatrixStreamCornerVisibility => !Model.StressTest && !Model.IsRealtime && HasMeasurement && (Model.SmoothStreamCount ?? Model.ConcurrentStreams) > 1
+        ? Visibility.Visible : Visibility.Collapsed;
+    public string MatrixFps => Model.Combined && Model.FullLoad is { } full
+        ? $"编 {full.EncodeFps:F1} / 解 {full.DecodeFps:F1}{Model.LoadMarker}" : Model.IsRealtime ? Model.StreamLabel : Model.Fps.HasValue ? $"{Model.Fps:F1} FPS{Model.LoadMarker}" : "负载测试异常";
+    public Visibility MatrixPowerVisibility => Model.IsBasic ? Visibility.Collapsed : Visibility.Visible;
     public string MatrixPower => Model.PowerLabel;
 
     public string CellTooltip
@@ -85,37 +98,51 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
         get
         {
             string head = $"{Model.CodecTitle} {Model.DirectionLabel} · {Model.ResolutionName} {Model.BitLabel} {Model.ChromaLabel}";
-            string engLine = Model.Target.IsSoftware
+            string workloadLabel = Model.StressTest ? "负载" : "并发";
+            bool showRouteInfo = HasMeasurement;
+            string engLine = Model.Combined ? Model.Target.EngineCountLabel : Model.Target.IsSoftware
                 ? "执行单元: CPU 多线程软件编解码"
-                : $"硬件单元: {Math.Max(1, Model.HwEngineCount)} 组硬件{(Model.Direction == CodecDirection.Decode ? "解码器" : "编码器")}{(Model.ConcurrentStreams > 1 ? $" · {Model.ConcurrentStreams} 路并发压测" : "")}";
+                : $"硬件单元: {Math.Max(1, Model.HwEngineCount)} 组硬件{(Model.Direction == CodecDirection.Decode ? "解码器" : "编码器")}{(showRouteInfo && Model.ConcurrentStreams > 1 ? $" · {Model.ConcurrentStreams} 路{workloadLabel}" : "")}";
 
             if (Model.State == CellRunState.Pending)
                 return $"{head}\n{engLine}\n状态: 未测\n点击此格可单独测试这一项";
 
             var lines = new List<string> { head, $"状态: {StatusText} | 编解码器: {Model.ToolName}", engLine };
+            if (Model.State == CellRunState.Running && Model.IsBasic) return $"{head}\n{MatrixStatus}\n正在检查单路帧率稳定性。";
             if (Model.State == CellRunState.Running) return $"{head}\n{MatrixStatus}\n稳态测量不设固定时长，可点击停止。";
             if (Model.CapacityPoints.Count > 0)
             {
-                lines.Add($"① 最大路数  {SmoothStreamsText} FPS");
-                var passed = Model.CapacityPoints.TakeWhile(p => p.SlowestFps >= Model.TargetStreamFps).LastOrDefault();
+                if (!BelowTarget) lines.Add($"最大路数  {SmoothStreamsText} FPS");
+                var passed = Model.CapacityPoints.TakeWhile(p => p.Meets(Model.TargetStreamFps)).LastOrDefault();
                 if (passed != null) lines.Add($"  {passed.Streams} 路达标 · 最慢一路 {passed.SlowestFps:F2} FPS");
-                var failed = Model.CapacityPoints.FirstOrDefault(p => p.SlowestFps < Model.TargetStreamFps);
-                lines.Add(failed == null ? "  尚未测到不达标的档位，显示已验证下限。" :
-                    $"  {failed.Streams} 路未达标 · 最慢一路 {failed.SlowestFps:F2} FPS");
+                var failed = Model.CapacityPoints.FirstOrDefault(p => !p.Meets(Model.TargetStreamFps));
+                lines.Add(failed == null ? "  显示已验证下限。" :
+                    $"  {failed.Streams} 路测试 · 最慢一路 {failed.SlowestFps:F2} FPS{(failed.MissedDeadline ? " · 持续积压或丢帧、补帧" : "")}");
             }
-            if (Model.Fps.HasValue)
+            if (Model.FullLoad is { } full)
             {
-                if (Model.LoadPoints.Count > 0)
+                lines.Add($"{full.Status} · {Model.ElapsedSeconds:F1} 秒");
+                if (Model.Combined) lines.Add($"{full.Rates} FPS · {full.Streams}");
+                else lines.Add($"{Model.Fps:F1} FPS · {Model.ConcurrentStreams} 路");
+                if (Model.EncodeUsage.HasValue) lines.Add($"编码占用 {Model.EncodeUsage:F1}%");
+                if (Model.DecodeUsage.HasValue) lines.Add($"解码占用 {Model.DecodeUsage:F1}%");
+                if (Model.PowerMaxW.HasValue) lines.Add($"峰值 {Model.PowerMaxW:0.##} W");
+                if (Model.PowerNetW.HasValue) lines.Add($"待机 {Model.PowerIdleW:0.##} W · 增量 {Model.PowerNetW:0.##} W");
+            }
+            else if (Model.Fps.HasValue)
+            {
+                if (Model.IsRealtime) lines.Add($"总输出 {Model.Fps:F1} FPS · 最慢一路 {Model.SlowestFps:F2} FPS");
+                else if (Model.IsBasic)
                 {
-                    lines.Add($"{(Model.StressTest ? "极限压力" : "② 最优性能")}  {Model.Fps:F1} FPS · {Model.ConcurrentStreams} 路并发");
-                    if (!Model.LoadVerified) lines.Add("  * 全部引擎满载未确认，显示实测总帧率。");
+                    lines.Add(Model.Unconfirmed ? $"单路平均 {Model.Fps:F1} FPS † 未计入稳态汇总" : $"单路稳态帧率  {Model.Fps:F1} FPS");
+                    if (Model.TimingDetails.Length > 0) lines.Add(Model.TimingDetails);
                 }
-                else lines.Add($"单流测试  {Model.Fps:F1} FPS · 路数为估算");
+                else lines.Add($"实测帧率  {Model.Fps:F1} FPS");
                 lines.Add($"计时窗口  共 {Model.Frames} 帧 / {Model.ElapsedSeconds:F2} 秒");
             }
-            if (Model.BitrateMbps.HasValue) lines.Add($"单流码率: {Model.BitrateMbps:F2} Mbps");
-            if (Model.PsnrDb.HasValue) lines.Add($"PSNR: {Model.PsnrDb:F1} dB");
-            if (HasMeasurement)
+            if (!Model.IsBasic && Model.BitrateMbps.HasValue) lines.Add($"单流码率: {Model.BitrateMbps:F2} Mbps");
+            if (!Model.IsBasic && Model.PsnrDb.HasValue) lines.Add($"PSNR: {Model.PsnrDb:F1} dB");
+            if (HasMeasurement && !Model.IsBasic)
             {
                 if (Model.PowerAvgW.HasValue)
                 {
@@ -126,12 +153,16 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
                 if (Model.PackagePowerAvgW.HasValue)
                     lines.Add($"CPU/SoC 封装  {Model.PackagePowerAvgW:0.##} W（单列参考）");
             }
-            if (!string.IsNullOrWhiteSpace(Model.Note)) lines.Add($"备注: {Model.Note}");
+            if (!string.IsNullOrWhiteSpace(Note)) lines.Add($"备注: {Model.Note}");
             lines.Add("(点击此格可单独重测)");
             return string.Join("\n", lines);
         }
     }
 
+    public string FullLoadStatus => Model.FullLoad?.Status ?? "—";
+    public string EncodeRate => Model.FullLoad?.EncodeFps?.ToString("F1") ?? "—";
+    public string DecodeRate => Model.FullLoad?.DecodeFps?.ToString("F1") ?? "—";
+    public string Retention => Model.Combined && Model.FullLoad is { } full ? $"{full.EncodeRetention:F1}% / {full.DecodeRetention:F1}%" : "—";
     public string FpsText => Model.Fps.HasValue ? $"{Model.Fps:F1}{Model.LoadMarker}" : "—";
     public string MpixText => Model.MegapixelsPerSec.HasValue ? $"{Model.MegapixelsPerSec:F1}" : "—";
     public string BwText => Model.WeightedBandwidthMBps.HasValue ? $"{Model.WeightedBandwidthMBps:F1}" : "—";
@@ -139,7 +170,7 @@ public sealed class BenchCellRowViewModel : INotifyPropertyChanged
     public string PsnrText => Model.PsnrDb.HasValue ? $"{Model.PsnrDb:F1}" : "—";
     public string PowerText => Model.PowerAvgW.HasValue ? $"{Model.PowerAvgW:F1}" : "—";
     public string EffText => Model.EfficiencyFpsPerW.HasValue ? $"{Model.EfficiencyFpsPerW:F2}" : "—";
-    public string Note => Model.Note;
+    public string Note => Model.Unconfirmed ? $"未确认稳定 · {Model.Note}" : Model.Note;
 
     public void Refresh() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty));
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -177,8 +208,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     private GpuTargetInfo? _selectedGpu;
     private bool _isNativeEngine;
-    private BenchPipelineMode _pipelineMode = BenchPipelineMode.RealPlayback;
-    private int _targetStreamFps = 30;
+    private BenchPipelineMode _pipelineMode = BenchPipelineMode.Basic;
+    private int _realtimeTargetFps = 30;
+    private int CurrentTargetFps => IsRealtimeMode ? _realtimeTargetFps : 30;
     private bool _uniformBitrate = true;
     private bool _enablePower = true;
     private bool _includeDecode = true;
@@ -207,9 +239,26 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public ObservableCollection<ToggleOptionItem> BitDepthItems { get; } = [];
     public ObservableCollection<BenchCellRowViewModel> MatrixRows { get; } = [];
     public ObservableCollection<MatrixRowViewModel> Matrix2DRows { get; } = [];
+
     public List<MatrixColumnSpec> Matrix2DColumns { get; private set; } = [];
     public ObservableCollection<NativeCapabilityEntry> NativeCaps { get; } = [];
     public ObservableCollection<string> Logs { get; } = [];
+    public IEnumerable<FfmpegVersionProfile> FfmpegProfiles
+    {
+        get
+        {
+            foreach (var profile in FfmpegAutoDownloader.AllProfiles) yield return profile;
+            foreach (var tag in _ffmpegLocator.KnownVersions)
+                if (!FfmpegAutoDownloader.AllProfiles.Any(p => p.VersionTag == tag))
+                    yield return new FfmpegVersionProfile(tag, 0, 0, "", []);
+        }
+    }
+
+    public string? CurrentFfmpegTag => _ffmpegLocator.HasCompleteToolchain ? _ffmpegLocator.CurrentVersionTag : null;
+    public string FfmpegSelectionHint => _ffmpegLocator.IsAvailable
+        ? $"{_ffmpegLocator.VersionSummary}\n{_ffmpegLocator.FfmpegPath}" +
+          (_ffmpegLocator.HasCompleteToolchain ? "" : "\n缺少 ffprobe")
+        : "未检测到 FFmpeg，选择版本即可下载。";
 
     public event Action? MatrixStructureChanged;
     public event Action<OsdDisplaySnapshot>? OsdSnapshotUpdated;
@@ -728,56 +777,109 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         set => IsNativeEngine = !value;
     }
 
+    private enum TestRunMode { Basic, Realtime, Stress }
     private bool _stress;
-    private readonly Dictionary<(BenchPipelineMode, bool), (List<BenchCellResult> Rows, BenchmarkSessionReport? Report)> _byMode = new();
+
+    private bool _codecScope = true;
+    private TestRunMode _testRunMode = TestRunMode.Basic;
+    private readonly Dictionary<(BenchPipelineMode, bool, int), (List<BenchCellResult> Rows, BenchmarkSessionReport? Report)> _byMode = new();
+
+    public bool IsRealtimeMode
+    {
+        get => _testRunMode == TestRunMode.Realtime;
+        set { if (value) SetRunMode(TestRunMode.Realtime); }
+    }
+
+    public bool IsCodecTestMode
+    {
+        get => _codecScope;
+        set { if (value) SetScopeMode(true); }
+    }
+
+    public bool IsPlatformPerformanceMode
+    {
+        get => !_codecScope;
+        set { if (value) SetScopeMode(false); }
+    }
+
     public bool IsStressMode
     {
-        get => _stress;
-        set { if (value) SetPipelineMode(BenchPipelineMode.RealPlayback, true); }
+        get => _testRunMode == TestRunMode.Stress;
+        set { if (value) SetRunMode(TestRunMode.Stress); }
     }
-    public bool CanChooseTarget => CanEditOptions && !_stress;
-    public string MatrixLegend => _stress
-        ? "压测并发路数  ·  持续总 FPS  ·  同轮功耗      * 未确认全部引擎接近满载      共享 含其他单元      — 无可靠读数"
-        : "最大路数  ·  最优总 FPS  ·  同轮功耗      ≥ 已验证下限      * 未确认全部引擎接近满载      估 单流折算      共享 含其他单元";
-    public bool IsRealPlaybackMode
+    public Visibility ExtraMetricsVisibility => IsBasicMode ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility CapacityVisibility => IsRealtimeMode ? Visibility.Visible : Visibility.Collapsed;
+
+    public bool CanChooseTarget => CanEditOptions && IsRealtimeMode;
+    public string MatrixLegend => IsRealtimeMode
+        ? $"多路测试  ·  每路实时输入 {CurrentTargetFps} FPS  ·  最大达标路数与同期平均功耗  ·  黄底显示单路实测帧率  ·  ≥ 表示已验证下限"
+        : _stress
+        ? "满载测试  ·  同时运行时分列编、解 FPS  ·  同期平均功耗  ·  * 满载未确认  ·  共享 含其他单元"
+        : "基准测试  ·  格式支持  ·  单路稳态 FPS";
+    public bool IsBasicMode
     {
-        get => !_stress && _pipelineMode == BenchPipelineMode.RealPlayback;
-        set { if (value) SetPipelineMode(BenchPipelineMode.RealPlayback); }
+        get => _testRunMode == TestRunMode.Basic;
+        set { if (value) SetRunMode(TestRunMode.Basic); }
     }
 
-    public bool IsGpuOnlyMode
+    private void SetScopeMode(bool codecScope)
     {
-        get => _pipelineMode == BenchPipelineMode.GpuOnly;
-        set { if (value) SetPipelineMode(BenchPipelineMode.GpuOnly); }
+        if (IsRunning || _codecScope == codecScope) return;
+        _codecScope = codecScope;
+        ApplyTestSelection(resetCache: true);
     }
 
-    public bool IsPlatformMode
+    private void SetRunMode(TestRunMode mode)
     {
-        get => _pipelineMode == BenchPipelineMode.Platform;
-        set { if (value) SetPipelineMode(BenchPipelineMode.Platform); }
+        if (IsRunning || _testRunMode == mode) return;
+        _testRunMode = mode;
+        ApplyTestSelection();
     }
 
-    private void SetPipelineMode(BenchPipelineMode mode, bool stress = false)
+    private void ApplyTestSelection(bool resetCache = false)
     {
-        if (IsRunning || (_pipelineMode == mode && _stress == stress)) return;
-        _byMode[(_pipelineMode, _stress)] = (MatrixRows.Select(r => r.Model).ToList(), _lastReport);
+        BenchPipelineMode pipeline = _testRunMode switch
+        {
+            TestRunMode.Basic => BenchPipelineMode.Basic,
+            TestRunMode.Realtime => BenchPipelineMode.RealtimeCapacity,
+            _ => BenchPipelineMode.RealPlayback
+        };
+        SetPipelineMode(pipeline, _testRunMode == TestRunMode.Stress, force: true, resetCache: resetCache);
+    }
+
+    private void SetPipelineMode(BenchPipelineMode mode, bool stress = false, bool force = false, bool resetCache = false, bool saveCurrent = true)
+    {
+        if (IsRunning || (!force && _pipelineMode == mode && _stress == stress)) return;
+        if (resetCache)
+            _byMode.Clear();
+        else if (saveCurrent)
+            _byMode[(_pipelineMode, _stress, _pipelineMode == BenchPipelineMode.RealtimeCapacity ? CurrentTargetFps : 0)] = (MatrixRows.Select(r => r.Model).ToList(), _lastReport);
         _stress = stress;
+        _testRunMode = stress ? TestRunMode.Stress :
+            mode == BenchPipelineMode.RealtimeCapacity ? TestRunMode.Realtime : TestRunMode.Basic;
         OnPropertyChanged(nameof(IsStressMode));
+        OnPropertyChanged(nameof(FullLoadVisibility));
+        OnPropertyChanged(nameof(NormalRateVisibility));
         OnPropertyChanged(nameof(CanChooseTarget));
-        OnPropertyChanged(nameof(MatrixLegend));
         _pipelineMode = mode;
-        OnPropertyChanged(nameof(IsRealPlaybackMode));
-        OnPropertyChanged(nameof(IsGpuOnlyMode));
-        OnPropertyChanged(nameof(IsPlatformMode));
+        OnPropertyChanged(nameof(RealtimeTargetVisibility));
+        NotifyTargetFps();
+        OnPropertyChanged(nameof(MatrixLegend));
+        OnPropertyChanged(nameof(IsRealtimeMode));
+        OnPropertyChanged(nameof(IsCodecTestMode));
+        OnPropertyChanged(nameof(IsPlatformPerformanceMode));
+        OnPropertyChanged(nameof(IsBasicMode));
+        OnPropertyChanged(nameof(ExtraMetricsVisibility));
+        OnPropertyChanged(nameof(CapacityVisibility));
         _lastReport = null;
         if (SelectedGpu != null)
         {
             var opts = BuildCurrentOptions();
-            if (_byMode.TryGetValue((mode, stress), out var saved) && saved.Rows.Count > 0)
+            if (!resetCache && _byMode.TryGetValue((mode, stress, IsRealtimeMode ? CurrentTargetFps : 0), out var saved) && saved.Rows.Count > 0)
             {
                 _lastReport = saved.Report;
-                if (_lastReport != null) _lastReport.Options.TargetStreamFps = _targetStreamFps;
-                foreach (var row in saved.Rows) row.RecalculateSmoothStreams(_targetStreamFps);
+                if (_lastReport != null) _lastReport.Options.TargetStreamFps = CurrentTargetFps;
+                foreach (var row in saved.Rows) row.RecalculateSmoothStreams(CurrentTargetFps);
                 PopulateMatrixFromPlan(opts, saved.Rows);
             }
             else PopulateMatrixFromPlan(opts, _runner.BuildMatrixPlan(SelectedGpu, opts));
@@ -787,28 +889,37 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public bool IsTargetFps30
     {
-        get => _targetStreamFps == 30;
+        get => CurrentTargetFps == 30;
         set { if (value) SetTargetStreamFps(30); }
     }
 
     public bool IsTargetFps60
     {
-        get => _targetStreamFps == 60;
+        get => CurrentTargetFps == 60;
         set { if (value) SetTargetStreamFps(60); }
+    }
+
+    public Visibility RealtimeTargetVisibility => IsRealtimeMode ? Visibility.Visible : Visibility.Collapsed;
+
+    public bool IsTargetFps120
+    {
+        get => CurrentTargetFps == 120;
+        set { if (value && IsRealtimeMode) SetTargetStreamFps(120); }
+    }
+
+    private void NotifyTargetFps()
+    {
+        OnPropertyChanged(nameof(IsTargetFps30));
+        OnPropertyChanged(nameof(IsTargetFps60));
+        OnPropertyChanged(nameof(IsTargetFps120));
     }
 
     private void SetTargetStreamFps(int fps)
     {
-        if (_targetStreamFps == fps) return;
-        _targetStreamFps = fps;
-        if (_lastReport != null) _lastReport.Options.TargetStreamFps = fps;
-        OnPropertyChanged(nameof(IsTargetFps30));
-        OnPropertyChanged(nameof(IsTargetFps60));
-        foreach (var r in MatrixRows)
-        {
-            r.Model.RecalculateSmoothStreams(fps);
-            r.Refresh();
-        }
+        if (IsRunning || !IsRealtimeMode || CurrentTargetFps == fps) return;
+        _byMode[(_pipelineMode, false, CurrentTargetFps)] = (MatrixRows.Select(r => r.Model).ToList(), _lastReport);
+        _realtimeTargetFps = fps;
+        SetPipelineMode(_pipelineMode, force: true, saveCurrent: false);
     }
 
     public bool UniformBitrate
@@ -823,6 +934,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         set { if (_enablePower != value) { _enablePower = value; OnPropertyChanged(); _powerService.SetLiveTarget(_selectedGpu, value); } }
     }
 
+    private bool _includeCombined = true;
+    public bool IncludeCombined
+    {
+        get => _includeCombined;
+        set { if (_includeCombined != value) { _includeCombined = value; OnPropertyChanged(); OnOptionsChanged(); } }
+    }
+    public Visibility NormalRateVisibility => IsStressMode ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility FullLoadVisibility => IsStressMode ? Visibility.Visible : Visibility.Collapsed;
     public bool IncludeDecode
     {
         get => _includeDecode;
@@ -854,6 +973,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public bool CanEditOptions => !_isRunning;
     public bool CanExport => !_isRunning && (_lastReport != null || MatrixRows.Any(r => r.Model.State != CellRunState.Pending));
     public string LastExportDirectory => _lastExportDirectory;
+    public string CpuModelText => _cpuModelName;
     public bool IsFfmpegMissing => !_ffmpegLocator.HasCompatibleToolchain;
     public Visibility FfmpegMissingVisibility => IsFfmpegMissing ? Visibility.Visible : Visibility.Collapsed;
     public string FfmpegDownloadLabel => $"⬇ 下载适配版 FFmpeg {_ffmpegLocator.RecommendedProfile.VersionTag}";
@@ -861,9 +981,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public bool IsDarkTheme
     {
         get => _isDarkTheme;
-        set { if (_isDarkTheme != value) { _isDarkTheme = value; OnPropertyChanged(); OnPropertyChanged(nameof(ThemeToggleLabel)); } }
+        set { if (_isDarkTheme != value) { _isDarkTheme = value; OnPropertyChanged(); OnPropertyChanged(nameof(ThemeToggleLabel)); OnPropertyChanged(nameof(ThemeIcon)); } }
     }
     public string ThemeToggleLabel => _isDarkTheme ? "☀ 浅色模式" : "🌙 深色模式";
+    public string ThemeIcon => _isDarkTheme ? "☀" : "🌙";
     public string UpdateButtonLabel { get => _updateButtonLabel; private set { if (_updateButtonLabel != value) { _updateButtonLabel = value; OnPropertyChanged(); } } }
 
     public double ProgressPercent { get => _progressPercent; private set { _progressPercent = value; OnPropertyChanged(); } }
@@ -894,13 +1015,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         {
             EngineMode = _isNativeEngine ? BenchEngineMode.NativeD3d11Mf : BenchEngineMode.Ffmpeg,
             PipelineMode = _pipelineMode,
+            MultiStream = !IsBasicMode,
+            CodecScope = _codecScope,
             StressTest = _stress,
             SpeedTier = _speedTier,
-            TargetStreamFps = _targetStreamFps,
+            TargetStreamFps = CurrentTargetFps,
             UniformBitrate = _uniformBitrate,
             EnablePowerSampling = _enablePower,
             IncludeDecode = _includeDecode,
             IncludeEncode = _includeEncode,
+            IncludeCombined = _stress && _includeCombined,
             Codecs = CodecItems.Where(i => i.IsChecked).Select(i => i.Key).ToList(),
             Resolutions = ResolutionItems.Where(i => i.IsChecked).Select(i => i.Key).ToList(),
             Combos = combos
@@ -937,6 +1061,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         EngineStatusBadge = _isNativeEngine
             ? $"当前: 原生引擎 ({nativeInfo}){ffWarn}"
             : $"当前: FFmpeg 引擎 ({ffInfo}{compatSuffix})";
+        OnPropertyChanged(nameof(CurrentFfmpegTag));
         OnPropertyChanged(nameof(IsFfmpegMissing));
         OnPropertyChanged(nameof(FfmpegMissingVisibility));
         OnPropertyChanged(nameof(FfmpegDownloadLabel));
@@ -948,12 +1073,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         if (IsRunning) return;
         var items = CodecItems.Concat(ResolutionItems).Concat(ChromaItems).Concat(BitDepthItems);
-        if (IncludeDecode == selected && IncludeEncode == selected && items.All(i => i.IsChecked == selected)) return;
+        if (IncludeDecode == selected && IncludeEncode == selected && (!_stress || IncludeCombined == selected) && items.All(i => i.IsChecked == selected)) return;
         _changingScope = true;
         try
         {
             foreach (var item in items) item.IsChecked = selected;
             IncludeDecode = IncludeEncode = selected;
+            if (_stress) IncludeCombined = selected;
         }
         finally { _changingScope = false; }
         OnOptionsChanged();
@@ -996,15 +1122,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var dirs = new List<CodecDirection>();
         if (opts.IncludeDecode) dirs.Add(CodecDirection.Decode);
         if (opts.IncludeEncode) dirs.Add(CodecDirection.Encode);
+        if (opts.RunCombined) dirs.Add(CodecDirection.Combined);
 
         foreach (var dir in dirs)
         {
-            string dirText = dir == CodecDirection.Decode ? "解码" : "编码";
+            string dirText = dir == CodecDirection.Combined ? "编解码同时满载" :
+                (dir == CodecDirection.Decode ? "解码" : "编码") + (opts.StressTest ? "满载" : "");
             foreach (string ck in opts.Codecs)
             {
                 if (!CodecCatalog.Codecs.TryGetValue(ck, out var desc)) continue;
                 string rk = $"{dir}|{ck}";
-                var r = new MatrixRowViewModel { RowHeader = $"{desc.DisplayName} {dirText}", Direction = dir, CodecKey = ck };
+                var r = new MatrixRowViewModel { RowHeader = $"{desc.DisplayName} {dirText}", Direction = dir, CodecKey = ck, IsSectionStart = dir != dirs[0] && !rowMap.Values.Any(row => row.Direction == dir) };
                 rowMap[rk] = r;
                 Matrix2DRows.Add(r);
             }
@@ -1128,7 +1256,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public bool IsProfileInstalled(FfmpegVersionProfile profile) =>
         _ffmpegLocator.FindInstalledProfileBinary(profile.VersionTag) != null;
 
-    public string CurrentFfmpegShortLabel => _ffmpegLocator.ShortVersionLabel;
+
 
     public async Task<bool> SelectOrDownloadFfmpegProfileAsync(FfmpegVersionProfile profile, bool forceDownload = false)
     {
@@ -1141,8 +1269,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             AppendLog($"手动切换 FFmpeg 版本: {_ffmpegLocator.VersionSummary} ({_ffmpegLocator.FfmpegPath})");
             return true;
         }
+        if (profile.DownloadUrls.Length == 0)
+        {
+            StatusText = $"无法加载本地 FFmpeg {profile.VersionTag}，请检查安装路径。";
+            return false;
+        }
         bool ok = await DownloadFfmpegAsync(profile);
-        if (ok) _manualPinnedProfile = profile;
         return ok;
     }
 
@@ -1175,6 +1307,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
                 logMsg => Application.Current.Dispatcher.Invoke(() => AppendLog(logMsg)),
                 _runCts.Token);
 
+            if (ok) _manualPinnedProfile = profile;
             RefreshEngineBadge();
             StatusText = msg;
             if (!ok)
@@ -1267,7 +1400,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         if (SelectedGpu == null || IsRunning) return;
         var opts = BuildCurrentOptions();
-        if (!await EnsureFfmpegBeforeRunAsync(opts, cellVm.Model.Direction == CodecDirection.Decode)) return;
+        if (!await EnsureFfmpegBeforeRunAsync(opts, cellVm.Model.Direction != CodecDirection.Encode)) return;
 
         _runCts = new CancellationTokenSource();
         IsRunning = true;
@@ -1287,19 +1420,32 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             RefreshSummariesFromCurrentRows();
             _lastReport = BuildSnapshotReportFromCurrentRows(opts);
             OnPropertyChanged(nameof(CanExport));
-            StatusText = $"单格测试完成: {cellVm.Codec} {cellVm.Direction} {cellVm.Resolution} {cellVm.Spec} -> {cellVm.StatusText} {(cellVm.Model.Fps.HasValue ? $"{cellVm.Model.Fps:F1} FPS" : "")}";
+            string fps = cellVm.Model.Combined ? cellVm.Model.FullLoad?.Rates ?? "—" : cellVm.Model.Fps.HasValue ? $"{cellVm.Model.Fps:F1} FPS{cellVm.Model.LoadMarker}" : "—";
+            string power = cellVm.Model.PowerLabel;
+            string streams = !cellVm.Model.Combined && cellVm.Model.ConcurrentStreams > 1 ? $" · {cellVm.Model.ConcurrentStreams} 路" : "";
+            StatusText = cellVm.Model.IsBasic
+                ? $"单格测试完成 · {cellVm.Codec} {cellVm.Direction} {cellVm.Resolution} {cellVm.Spec} · {(cellVm.Model.Supported ? fps : cellVm.StatusText)}"
+                : cellVm.Model.IsRealtime && !cellVm.HasMeasurement
+                ? $"单格测试完成 · {cellVm.Codec} {cellVm.Direction} {cellVm.Resolution} {cellVm.Spec} · {cellVm.StatusText}"
+                : $"单格测试完成 · {cellVm.Codec} {cellVm.Direction} {cellVm.Resolution} {cellVm.Spec}{streams} · {fps} · {power}";
         }
         catch (OperationCanceledException)
         {
             cellVm.Model.State = CellRunState.Skipped;
+            cellVm.Model.Supported = false;
             cellVm.Model.Note = "已取消";
+            RefreshSummariesFromCurrentRows();
+            _lastReport = BuildSnapshotReportFromCurrentRows(opts);
             cellVm.Refresh();
             StatusText = "单格测试已取消";
         }
         catch (Exception ex)
         {
             cellVm.Model.State = CellRunState.Error;
+            cellVm.Model.Supported = false;
             cellVm.Model.Note = ex.Message;
+            RefreshSummariesFromCurrentRows();
+            _lastReport = BuildSnapshotReportFromCurrentRows(opts);
             cellVm.Refresh();
             StatusText = $"单格测试失败: {ex.Message}";
             AppendLog($"单格测试异常: {ex}");
@@ -1357,13 +1503,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     {
         if (SelectedGpu == null || IsRunning) return;
         var opts = BuildCurrentOptions();
-        if (opts.Codecs.Count == 0 || opts.Resolutions.Count == 0 || opts.Combos.Count == 0 || (!opts.IncludeDecode && !opts.IncludeEncode))
+        if (opts.Codecs.Count == 0 || opts.Resolutions.Count == 0 || opts.Combos.Count == 0 || (!opts.IncludeDecode && !opts.IncludeEncode && !opts.RunCombined))
         {
             MessageBox.Show("请至少勾选 1 个格式、1 个分辨率、1 个位深/色度规格和 1 个测试方向。", "参数不完整", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
-        if (!await EnsureFfmpegBeforeRunAsync(opts, opts.IncludeDecode)) return;
+        if (!await EnsureFfmpegBeforeRunAsync(opts, opts.IncludeDecode || opts.RunCombined)) return;
 
         var plan = _runner.BuildMatrixPlan(SelectedGpu, opts);
         var vmById = PopulateMatrixFromPlan(opts, plan);
@@ -1397,10 +1543,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             foreach (var c in report.NativeCapabilities) NativeCaps.Add(c);
 
             RefreshSummariesFromCurrentRows();
+
             OnPropertyChanged(nameof(CanExport));
 
             AppendLog("全部测试已完成，可点击「导出报告」选择保存文件夹（包含 CSV 原始数据与合并大图 HTML 网页报告）。");
-            StatusText = "测试完成！请点击「📄 导出报告」选择保存文件夹";
+            StatusText = opts.StressTest ? "满载测试完成 · 带 * 的结果未确认满载，详见详细数据列表" : $"测试完成 · 解码 {DecodeSummaryText} · 编码 {EncodeSummaryText} · 可点击导出报告保存结果";
         }
         catch (OperationCanceledException)
         {

@@ -13,6 +13,8 @@ public partial class MainWindow : Window
 {
     private readonly MainViewModel _vm;
     private OsdOverlayWindow? _osdWindow;
+    private sealed record FfmpegChoice(FfmpegVersionProfile? Profile, string Label, bool Active);
+    private bool _syncingFfmpeg;
 
     public MainWindow()
     {
@@ -25,6 +27,25 @@ public partial class MainWindow : Window
             _osdWindow?.UpdateSnapshot(snap);
         };
         DataContext = _vm;
+        _vm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(MainViewModel.CurrentFfmpegTag) && FfmpegVersionCombo.IsLoaded)
+                SyncFfmpegSelection();
+        };
+        foreach (var column in new[] { EncodeColumn, DecodeColumn, LoadColumn, RetentionColumn, PeakColumn, IdleColumn, DeltaColumn })
+            BindingOperations.SetBinding(column, DataGridColumn.VisibilityProperty,
+                new Binding(nameof(MainViewModel.FullLoadVisibility)) { Source = _vm });
+        foreach (var column in new[] { ExtraMetric0, ExtraMetric1, ExtraMetric2, ExtraMetric3, ExtraMetric4, ExtraMetric5 })
+            BindingOperations.SetBinding(column, DataGridColumn.VisibilityProperty,
+                new Binding(nameof(MainViewModel.ExtraMetricsVisibility)) { Source = _vm });
+        BindingOperations.SetBinding(RateColumn, DataGridColumn.VisibilityProperty,
+            new Binding(nameof(MainViewModel.NormalRateVisibility)) { Source = _vm });
+        BindingOperations.SetBinding(SlowestColumn, DataGridColumn.VisibilityProperty,
+            new Binding(nameof(MainViewModel.IsRealtimeMode)) { Source = _vm, Converter = new BooleanToVisibilityConverter() });
+        BindingOperations.SetBinding(CapacityColumn, DataGridColumn.VisibilityProperty,
+            new Binding(nameof(MainViewModel.CapacityVisibility)) { Source = _vm });
+        Matrix2DGrid.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(OnMatrixScrollChanged));
+        Matrix2DGrid.LayoutUpdated += (_, _) => UpdateMatrixGroupWidths();
         _vm.MatrixStructureChanged += RebuildMatrix2DColumns;
         RebuildMatrix2DColumns();
         Closed += (_, _) =>
@@ -42,34 +63,112 @@ public partial class MainWindow : Window
         // Column 0: Frozen Format/Direction header column (lock MinWidth so Star columns never crush it)
         var col0 = new DataGridTemplateColumn
         {
-            Header = "格式 / 分辨率·位深色度",
-            Width = new DataGridLength(148),
-            MinWidth = 148,
-            MaxWidth = 200,
+            Header = "",
+            Width = new DataGridLength(96),
+            MinWidth = 96,
+            MaxWidth = 96,
             CanUserResize = false,
             CellTemplate = BuildRowHeaderTemplate()
         };
         Matrix2DGrid.Columns.Add(col0);
 
         // Dynamic Columns: Resolution x Combo (e.g. 1080p\n420-8 ... 8K\n444-10)
+        int columnIndex = 0;
         foreach (var colSpec in _vm.Matrix2DColumns)
         {
             var col = new DataGridTemplateColumn
             {
-                Header = colSpec.HeaderText,
+                Header = colSpec.ComboKey,
                 Width = new DataGridLength(1, DataGridLengthUnitType.Star),
-                MinWidth = 108,
+                MinWidth = 64,
                 CellTemplate = BuildMatrixCellTemplate(colSpec.Key)
             };
+            columnIndex++;
             Matrix2DGrid.Columns.Add(col);
         }
     }
 
+    private double _matrixHorizontalOffset;
+    private string _dividerSignature = "";
+    private string _matrixGroupWidths = "";
+
+    private void OnMatrixScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (e.OriginalSource is not ScrollViewer viewer) return;
+        MatrixGroupScroll.Margin = new Thickness(0, 0,
+            SystemParameters.VerticalScrollBarWidth > 0 && viewer.ScrollableHeight > 0 ? 12 : 0, 0);
+        _matrixHorizontalOffset = e.HorizontalOffset;
+        MatrixGroupScroll.ScrollToHorizontalOffset(e.HorizontalOffset);
+        UpdateMatrixDividers();
+    }
+
+    private void UpdateMatrixGroupWidths()
+    {
+        if (Matrix2DGrid.Columns.Count != _vm.Matrix2DColumns.Count + 1) return;
+        UpdateMatrixDividers();
+        var groups = _vm.Matrix2DColumns.Select((spec, index) => new
+        {
+            spec.ResolutionName,
+            Width = Matrix2DGrid.Columns[index + 1].ActualWidth
+        }).GroupBy(c => c.ResolutionName)
+          .Select(g => (Name: g.Key, Width: g.Sum(c => c.Width))).ToArray();
+        if (groups.Any(g => g.Width <= 0)) return;
+        string signature = string.Join("|", groups.Select(g => $"{g.Name}:{g.Width:F1}"));
+        if (signature == _matrixGroupWidths) return;
+        _matrixGroupWidths = signature;
+        MatrixGroupPanel.Children.Clear();
+        foreach (var group in groups)
+        {
+            var label = new TextBlock
+            {
+                Text = group.Name,
+                FontWeight = FontWeights.SemiBold,
+                TextAlignment = TextAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            label.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+            var border = new Border
+            {
+                Width = group.Width,
+                Height = 26,
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Child = label
+            };
+            border.SetResourceReference(Border.BackgroundProperty, "GridHeaderBgBrush");
+            border.SetResourceReference(Border.BorderBrushProperty, "BorderBrushMain");
+            MatrixGroupPanel.Children.Add(border);
+        }
+    }
+    private void UpdateMatrixDividers()
+    {
+        if (MatrixDividers == null || Matrix2DGrid.Columns.Count != _vm.Matrix2DColumns.Count + 1) return;
+        var positions = new List<double>();
+        double x = -_matrixHorizontalOffset;
+        for (int i = 0; i < _vm.Matrix2DColumns.Count; i++)
+        {
+            x += Matrix2DGrid.Columns[i + 1].ActualWidth;
+            if (i + 1 < _vm.Matrix2DColumns.Count &&
+                _vm.Matrix2DColumns[i].ResolutionName != _vm.Matrix2DColumns[i + 1].ResolutionName && x > 0)
+                positions.Add(x);
+        }
+        string signature = string.Join("|", positions.Select(p => p.ToString("F2"))) + "/" + MatrixDividers.ActualHeight.ToString("F2");
+        if (signature == _dividerSignature) return;
+        _dividerSignature = signature;
+        MatrixDividers.Children.Clear();
+        foreach (double position in positions)
+        {
+            var line = new Border { Width = 3, Height = MatrixDividers.ActualHeight };
+            line.SetResourceReference(Border.BackgroundProperty, "TextSecondaryBrush");
+            Canvas.SetLeft(line, Math.Max(0, position - 3));
+            Canvas.SetTop(line, 0);
+            MatrixDividers.Children.Add(line);
+        }
+    }
     private static DataTemplate BuildRowHeaderTemplate()
     {
         var borderFactory = new FrameworkElementFactory(typeof(Border));
         borderFactory.SetResourceReference(Border.BackgroundProperty, "GridHeaderBgBrush");
-        borderFactory.SetValue(Border.PaddingProperty, new Thickness(10, 0, 6, 0));
+        borderFactory.SetValue(Border.PaddingProperty, new Thickness(8, 0, 4, 0));
 
         var txtFactory = new FrameworkElementFactory(typeof(TextBlock));
         txtFactory.SetBinding(TextBlock.TextProperty, new Binding(nameof(MatrixRowViewModel.RowHeader)));
@@ -104,6 +203,37 @@ public partial class MainWindow : Window
         _vm.IsDarkTheme = !_vm.IsDarkTheme;
         if (Application.Current is App app)
             app.ApplyTheme(_vm.IsDarkTheme);
+    }
+
+    private void OnFfmpegVersionComboLoaded(object sender, RoutedEventArgs e) => SyncFfmpegSelection();
+
+    private void SyncFfmpegSelection()
+    {
+        _syncingFfmpeg = true;
+        try
+        {
+            var current = _vm.CurrentFfmpegTag;
+            var choices = _vm.FfmpegProfiles.Select(profile =>
+            {
+                bool active = profile.VersionTag == current;
+                string suffix = active ? " · 正在使用" : _vm.IsProfileInstalled(profile) ? " · 已安装" : " · 下载";
+                return new FfmpegChoice(profile, profile.VersionTag + suffix, active);
+            }).ToList();
+            if (current == null) choices.Insert(0, new FfmpegChoice(null, "未就绪", true));
+            FfmpegVersionCombo.ItemsSource = choices;
+            FfmpegVersionCombo.SelectedItem = choices.First(c => c.Active);
+            FfmpegVersionCombo.ToolTip = _vm.FfmpegSelectionHint;
+        }
+        finally { _syncingFfmpeg = false; }
+    }
+
+    private async void OnFfmpegVersionSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingFfmpeg || FfmpegVersionCombo.SelectedItem is not FfmpegChoice { Active: false, Profile: { } profile }) return;
+        // Keep the verified version selected until the new binary is ready.
+        SyncFfmpegSelection();
+        try { await _vm.SelectOrDownloadFfmpegProfileAsync(profile); }
+        finally { SyncFfmpegSelection(); }
     }
 
     private void OnSelectScopeClick(object sender, RoutedEventArgs e) => _vm.SetTestScope(true);
@@ -238,34 +368,6 @@ public partial class MainWindow : Window
         dlg.Content = root;
         dlg.ShowDialog();
         return confirmed;
-    }
-
-    private void OnSelectFfmpegVersionClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is not Button btn) return;
-        var menu = new ContextMenu();
-
-        foreach (var profile in FfmpegAutoDownloader.AllProfiles)
-        {
-            bool installed = _vm.IsProfileInstalled(profile);
-            string tag = installed ? "[已下载 · 点击切换]" : "[点击下载]";
-            string hint = profile.VersionTag == "8.0"
-                ? $"FFmpeg {profile.VersionTag}（{profile.NvencApiLabel} · 驱动 ≥ {profile.MinNvidiaDriver:F0} / AMD & Intel 推荐）  {tag}"
-                : $"FFmpeg {profile.VersionTag}（{profile.NvencApiLabel} · NVIDIA 驱动 ≥ {profile.MinNvidiaDriver:F2}）  {tag}";
-            var item = new MenuItem { Header = hint };
-            var captured = profile;
-            item.Click += async (_, _) => await _vm.SelectOrDownloadFfmpegProfileAsync(captured, forceDownload: false);
-            menu.Items.Add(item);
-        }
-
-        menu.Items.Add(new Separator());
-        var redlItem = new MenuItem { Header = "重新下载当前显卡推荐的适配版 FFmpeg" };
-        redlItem.Click += async (_, _) => await _vm.DownloadFfmpegAsync();
-        menu.Items.Add(redlItem);
-
-        menu.PlacementTarget = btn;
-        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
-        menu.IsOpen = true;
     }
 
     private FfmpegMismatchAction ShowFfmpegMismatchDialog(string reason, string currentVer, string recommendedVer)

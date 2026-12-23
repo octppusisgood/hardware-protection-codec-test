@@ -14,6 +14,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <None Update="JM\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <InternalsVisibleTo Include="GpuCodecCompare.Tests" />
     <Using Include="System.IO" />
     <Using Include="System.Net.Http" />
   </ItemGroup>

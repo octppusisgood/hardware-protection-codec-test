@@ -46,14 +46,16 @@ public static class SummaryCalculator
 
     public static DirectionSummary SummarizeDirection(IEnumerable<BenchCellResult> dirRows)
     {
-        var all = dirRows.ToList();
+        var rows = dirRows.ToList();
+        bool basic = rows.Count > 0 && rows.All(r => r.IsBasic);
+        var all = basic ? rows.Where(r => r.HasVerdict).ToList() : rows;
         int total = all.Count;
-        var valid = all.Where(r => r.Supported && r.Fps is > 0).ToList();
+        var valid = all.Where(r => r.Supported && !r.Unconfirmed && r.Fps is > 0).ToList();
         int supCount = all.Count(r => r.Supported);
 
         // 1) Core subset (1080p/4K x 4:2:0 8/10-bit)
         var coreAll = all.Where(r => r.ResolutionName is "1080p" or "4K" && r.ComboKey is "420-8" or "420-10").ToList();
-        var coreValid = coreAll.Where(r => r.Supported && r.Fps is > 0).ToList();
+        var coreValid = coreAll.Where(r => r.Supported && !r.Unconfirmed && r.Fps is > 0).ToList();
         int coreSup = coreAll.Count(r => r.Supported);
         int coreTotal = coreAll.Count;
         double? coreGeo = GeoMean(coreValid.Select(r => r.Fps));
@@ -90,7 +92,7 @@ public static class SummaryCalculator
         foreach (string rn in resNames)
         {
             var rAll = all.Where(r => r.ResolutionName == rn).ToList();
-            var rValid = rAll.Where(r => r.Supported && r.Fps is > 0).ToList();
+            var rValid = rAll.Where(r => r.Supported && !r.Unconfirmed && r.Fps is > 0).ToList();
             int rSup = rAll.Count(r => r.Supported);
             double? rGeo = GeoMean(rValid.Select(r => r.Fps));
             double? rAdj = (rAll.Count > 0 && rGeo.HasValue) ? Math.Round(rGeo.Value * (rValid.Count / (double)rAll.Count), 1) : null;
@@ -112,7 +114,18 @@ public static class SummaryCalculator
         }
 
         string tierText = tierParts.Count > 0 ? string.Join(" | ", tierParts) : "—";
-        string compact = (coreTotal > 0 && effBw.HasValue)
+        int unconfirmed = all.Count(r => r.Unconfirmed);
+        string excluded = unconfirmed > 0 ? $" · {unconfirmed} 项未确认稳定，未计入均值" : "";
+        if (basic && total < rows.Count)
+        {
+            int errors = rows.Count(r => r.State == CellRunState.Error);
+            int incomplete = rows.Count - total - errors;
+            if (incomplete > 0) excluded += $" · {incomplete} 项未完成";
+            if (errors > 0) excluded += $" · {errors} 项异常";
+        }
+        string compact = basic
+            ? (total == 0 ? "暂无有效判定" : valid.Count > 0 ? $"支持 {supCount}/{total} · 稳态几何平均 {GeoMean(valid.Select(r => r.Fps)):0.0} FPS" : $"支持 {supCount}/{total}") + excluded
+            : (coreTotal > 0 && effBw.HasValue)
             ? $"基础必测集 {coreText} · 全矩阵有效带宽 {effBw:0.0} MB/s (峰值 {pkBw:0.0} MB/s, 覆盖 {supCount}/{total})"
             : effBw.HasValue
                 ? $"全矩阵有效带宽 {effBw:0.0} MB/s (峰值 {pkBw:0.0} MB/s, 覆盖 {supCount}/{total}) · 分档 {tierText}"
@@ -133,7 +146,8 @@ public static class SummaryCalculator
             foreach (string cd in codecs)
             {
                 string title = CodecCatalog.Codecs.TryGetValue(cd, out var desc) ? desc.DisplayName : cd;
-                var best = list.Where(r => r.Direction == dir && r.CodecKey == cd && r.Supported)
+                var group = list.Where(r => r.Direction == dir && r.CodecKey == cd).ToList();
+                var best = group.Where(r => r.Supported && (!r.IsBasic || r.HasVerdict))
                     .OrderByDescending(r => CodecCatalog.GetResolutionRank(r.ResolutionName))
                     .ThenByDescending(r => r.ChromaLabel.StartsWith("4:4:4") ? 2 : r.ChromaLabel.StartsWith("4:2:2") ? 1 : 0)
                     .ThenByDescending(r => CodecCatalog.Combos.TryGetValue(r.ComboKey, out var c) ? c.BitDepth : 8)
@@ -141,7 +155,7 @@ public static class SummaryCalculator
 
                 result.Add(best != null
                     ? new($"{dirLabel} {title}", $"{best.ResolutionName} {best.BitLabel} {best.ChromaLabel}")
-                    : new($"{dirLabel} {title}", "无 (全部不支持)"));
+                    : new($"{dirLabel} {title}", group.Any(r => r.IsBasic && !r.HasVerdict) ? "未确认" : "无 (全部不支持)"));
             }
         }
         return result;

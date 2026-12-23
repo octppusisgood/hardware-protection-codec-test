@@ -14,6 +14,7 @@ ffplay.exe
 ffmpeg/
 .ffmpeg-download-*/
 
+/src/jm-build/
 # Runtime outputs, benchmark reports, sample caches, and temporary files
 results/
 samples/

@@ -44,6 +44,9 @@
                 <Setter Property="FontWeight" Value="SemiBold"/>
             </Style>
 
+            <Style TargetType="Button" x:Key="StartBtn" BasedOn="{StaticResource PrimaryBtn}">
+                <Setter Property="Background" Value="#16803C"/>
+            </Style>
             <Style TargetType="Button" x:Key="DangerBtn" BasedOn="{StaticResource ModernBtn}">
                 <Setter Property="Background" Value="{DynamicResource DangerBrush}"/>
                 <Setter Property="Foreground" Value="White"/>

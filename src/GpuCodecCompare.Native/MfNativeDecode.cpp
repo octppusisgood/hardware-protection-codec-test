@@ -493,6 +493,7 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
             SeekReaderTo100ns(sessions[i]->reader.Get(), offset, false);
         }
 
+        const int32_t inputFps = RealtimeFps();
         std::atomic<bool> startGate{ false };
         std::atomic<bool> measuring{ false };
         std::atomic<bool> stopWorkers{ false };
@@ -517,9 +518,13 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
                     YieldProcessor();
                 }
 
+                const auto inputStart = std::chrono::steady_clock::now();
                 while (!stopWorkers.load(std::memory_order_relaxed) && !g_stopRequested.load(std::memory_order_relaxed)) {
-                    // Fair lock-step pacing across concurrent streams so every stream advances evenly like simultaneous browser videos
-                    if (!req->zeroCopy && activeStreams > 1) {
+                    if (inputFps > 0) {
+                        const auto frame = workerTotal[idx].load(std::memory_order_relaxed);
+                        std::this_thread::sleep_until(inputStart + std::chrono::nanoseconds(frame * 1000000000LL / inputFps));
+                        if (stopWorkers.load()) break;
+                    } else if (!req->zeroCopy && activeStreams > 1) {
                         int64_t myProg = workerTotal[idx].load(std::memory_order_relaxed);
                         for (int waitSlice = 0; waitSlice < 16 && !stopWorkers.load(std::memory_order_relaxed); ++waitSlice) {
                             int64_t minProg = myProg;
@@ -619,6 +624,11 @@ int32_t RunMfNativeDecode(const NativeDecodeRequest* req, NativeBenchResult* res
                 double mElapsed = std::chrono::duration<double>(now - tMeasureStart).count();
                 int64_t progress = 0;
                 for (int32_t i = 0; i < activeStreams; ++i) progress += workerMeasured[i].load();
+                if (inputFps > 0) {
+                    auto minimum = workerMeasured[0].load();
+                    for (int i = 1; i < activeStreams; ++i) minimum = std::min(minimum, workerMeasured[i].load());
+                    NotifyMeasurement(4, minimum);
+                }
                 const int decision = MeasurementDecision(mElapsed, progress, targetSec);
                 if (decision == 2) {
                     measuring.store(false, std::memory_order_release);

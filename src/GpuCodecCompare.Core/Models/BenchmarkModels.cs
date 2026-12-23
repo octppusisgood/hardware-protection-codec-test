@@ -18,9 +18,11 @@ public enum BenchEngineMode
 
 public enum BenchPipelineMode
 {
+    Basic,
     RealPlayback,
     GpuOnly,
-    Platform
+    Platform,
+    RealtimeCapacity
 }
 
 public enum BenchSpeedTier
@@ -32,7 +34,8 @@ public enum BenchSpeedTier
 public enum CodecDirection
 {
     Decode,
-    Encode
+    Encode,
+    Combined
 }
 
 public enum CellRunState
@@ -117,6 +120,7 @@ public sealed class GpuTargetInfo
     public int DxgiIndex { get; init; } = -1;
     public int NvIndex { get; init; } = -1;
     public int DeviceId { get; init; }
+    public string DeviceIdLabel => !IsSoftware && DeviceId > 0 ? $"0x{DeviceId:X4}" : "";
     public long VideoMemoryBytes { get; init; }
     public int PciBus { get; init; } = -1;
     public int PciSlot { get; init; } = -1;
@@ -129,6 +133,14 @@ public sealed class GpuTargetInfo
     public int DecodeEngineCount { get; init; } = 1;
     public int EncodeEngineCount { get; init; } = 1;
     public int VideoProcessingEngineCount { get; init; }
+
+    public string VideoMemoryLabel => IsSoftware
+        ? "CPU 内存"
+        : VideoMemoryBytes > 0
+            ? $"{VideoMemoryBytes / (1024.0 * 1024 * 1024):0.#} GB"
+            : "—";
+
+    public string EngineCountLabel => IsSoftware ? "CPU" : $"{DecodeEngineCount} 解 / {EncodeEngineCount} 编";
 
     public int GetEngineCount(CodecDirection direction) =>
         IsSoftware ? 0 : (direction == CodecDirection.Decode ? Math.Max(1, DecodeEngineCount) : Math.Max(1, EncodeEngineCount));
@@ -178,27 +190,44 @@ public sealed class BenchOptions
 {
     public BenchEngineMode EngineMode { get; set; } = BenchEngineMode.Ffmpeg;
     public bool StressTest { get; set; }
-    public BenchPipelineMode PipelineMode { get; set; } = BenchPipelineMode.RealPlayback;
+    public BenchPipelineMode PipelineMode { get; set; } = BenchPipelineMode.Basic;
+    public bool MultiStream { get; set; } = true;
+    public bool CodecScope { get; set; }
     public BenchSpeedTier SpeedTier { get; set; } = BenchSpeedTier.Standard;
     public bool UniformBitrate { get; set; } = true;
-    public bool EnablePowerSampling { get; set; } = true;
+    private bool _powerRequested = true;
+    public bool EnablePowerSampling { get => !IsBasic && _powerRequested; set => _powerRequested = value; }
     public string Preset { get; set; } = "p4";
     public int Quality { get; set; } = 23;
-    public int SourceFps { get; set; } = 30;
+    private int _sourceFps = 30;
+    public int SourceFps
+    {
+        get => PipelineMode == BenchPipelineMode.RealtimeCapacity ? TargetStreamFps : _sourceFps;
+        set => _sourceFps = value;
+    }
     public int TargetStreamFps { get; set; } = 30;
     public List<string> Codecs { get; set; } = ["h264", "hevc", "vp9", "av1"];
     public List<string> Resolutions { get; set; } = ["720p", "1080p", "4K", "8K"];
     public List<string> Combos { get; set; } = ["420-8", "420-10", "420-12", "422-8", "422-10", "422-12", "444-8", "444-10", "444-12"];
     public bool IncludeDecode { get; set; } = true;
     public bool IncludeEncode { get; set; } = true;
+    public bool? IncludeCombined { get; set; }
+    public bool RunCombined => StressTest && (IncludeCombined ?? (IncludeEncode && IncludeDecode));
 
-    public double WarmupDurationSeconds => _capacity ? 1.0 : PipelineMode == BenchPipelineMode.RealPlayback
-        ? (SpeedTier == BenchSpeedTier.Precision ? 4.0 : 3.2)
-        : 1.5;
+    public double WarmupDurationSeconds => StressTest ? 1.0 : _capacity ? 1.0 : PipelineMode switch
+    {
+        BenchPipelineMode.Basic => SpeedTier == BenchSpeedTier.Precision ? 1.0 : 0.8,
+        BenchPipelineMode.RealtimeCapacity => 2.0,
+        BenchPipelineMode.RealPlayback => SpeedTier == BenchSpeedTier.Precision ? 4.0 : 3.2,
+        _ => 1.5
+    };
 
     private bool _capacity;
     private int? _requestedStreams;
-    internal bool IsLoadRound => _requestedStreams.HasValue && PipelineMode == BenchPipelineMode.RealPlayback;
+    internal bool IsBasic => PipelineMode == BenchPipelineMode.Basic && !StressTest;
+    internal bool IsMultiStreamPipeline => StressTest || PipelineMode == BenchPipelineMode.RealtimeCapacity ||
+        (MultiStream && PipelineMode == BenchPipelineMode.RealPlayback);
+    internal bool IsLoadRound => _requestedStreams.HasValue && IsMultiStreamPipeline;
     internal BenchOptions ForStreams(int count, bool capacity = false)
     {
         var round = (BenchOptions)MemberwiseClone();
@@ -209,7 +238,8 @@ public sealed class BenchOptions
 
     public int ResolveConcurrentStreams(GpuTargetInfo target, CodecDirection direction, int width, int height)
     {
-        if (PipelineMode != BenchPipelineMode.RealPlayback || target.IsSoftware)
+        if (StressTest || PipelineMode == BenchPipelineMode.RealtimeCapacity) return _requestedStreams ?? 1;
+        if (!IsMultiStreamPipeline || (target.IsSoftware && !StressTest))
             return 1;
 
         if (_requestedStreams.HasValue) return _requestedStreams.Value;
@@ -232,14 +262,18 @@ public sealed class BenchOptions
         }
     }
 
-    public string PipelineModeLabel => PipelineMode switch
+    public string StreamModeLabel => !IsBasic && MultiStream ? "多流" : "单流";
+    public string ScopeLabel => CodecScope ? "编解码器测试" : "平台整体性能测试";
+    public string PipelineModeLabel => StressTest ? $"{ScopeLabel} · 满载测试 · 不限速" : PipelineMode switch
     {
-        BenchPipelineMode.RealPlayback => StressTest ? "极限压力 · 持续负载" : $"最优性能 · 最大路数（每路 ≥ {TargetStreamFps} FPS）与稳定吞吐",
-        BenchPipelineMode.Platform => "单流平台性能 (全分辨率CPU喂帧 + 解码回传内存)",
-        _ => "单流硬件性能 (优先使用显存零拷贝)"
+        BenchPipelineMode.RealtimeCapacity => $"{ScopeLabel} · 多路测试 · 每路实时输入 {TargetStreamFps} FPS",
+        BenchPipelineMode.Basic => $"{ScopeLabel} · 基准测试 · 格式支持、单路稳态 FPS",
+        BenchPipelineMode.RealPlayback => $"{StreamModeLabel} · {ScopeLabel} · 视频处理",
+        BenchPipelineMode.Platform => $"{StreamModeLabel} · {ScopeLabel} · 系统内存传输（全分辨率CPU喂帧 + 解码回传内存）",
+        _ => $"{StreamModeLabel} · {ScopeLabel} · 硬件编解码（优先使用显存零拷贝）"
     };
 
-    public string SpeedTierLabel => SpeedTier == BenchSpeedTier.Precision
+    public string SpeedTierLabel => IsBasic ? (SpeedTier == BenchSpeedTier.Precision ? "精细 · 单路 FPS" : "标准 · 单路 FPS") : SpeedTier == BenchSpeedTier.Precision
         ? "自动收敛 · 精细 (FPS 2%，功耗 2.5%)"
         : "标准 · 自动收敛 (FPS 4%，功耗 5%)";
 
@@ -253,11 +287,21 @@ public sealed record LoadPoint(int Streams, double Fps, double SlowestFps)
     public double Seconds { get; init; }
     public int PowerSampleCount { get; init; }
     public bool IsCapacity { get; init; }
+    public bool MissedDeadline { get; init; }
+    public bool Meets(int target) => !MissedDeadline && SlowestFps >= target;
     public double? MeanWatts { get; init; }
     public string Summary => IsCapacity
-        ? $"路数测试 · {Streams} 路 · 最慢 {SlowestFps:F2} FPS · {Seconds:F2} 秒"
+        ? $"路数测试 · {Streams} 路 · 最慢 {SlowestFps:F2} FPS · {Seconds:F2} 秒{(MissedDeadline ? " · 积压或丢帧" : "")}"
         : $"负载测试 · {Streams} 路 · 总 {Fps:F1} FPS · {Seconds:F2} 秒" +
           (MeanWatts.HasValue ? $" · {MeanWatts:F1} W（{PowerSampleCount} 次）" : " · 功耗 —");
+}
+
+public sealed record FullLoadMetrics(
+    int EncodeStreams, int DecodeStreams, double? EncodeFps, double? DecodeFps,
+    double? EncodeRetention, double? DecodeRetention, string Status, bool Verified)
+{
+    public string Rates => $"编 {EncodeFps:F1} / 解 {DecodeFps:F1}";
+    public string Streams => $"编 {EncodeStreams} 路 / 解 {DecodeStreams} 路";
 }
 
 public sealed class BenchCellResult
@@ -266,7 +310,12 @@ public sealed class BenchCellResult
     public GpuTargetInfo Target { get; init; } = new();
     public BenchEngineMode EngineMode { get; init; }
     public CodecDirection Direction { get; init; }
-    public string DirectionLabel => Direction == CodecDirection.Decode ? "解码" : "编码";
+    public bool Combined => Direction == CodecDirection.Combined;
+    public string DirectionLabel => Combined ? "编解码同时满载" :
+        (Direction == CodecDirection.Decode ? "解码" : "编码") + (StressTest ? "满载" : "");
+    public FullLoadMetrics? FullLoad { get; set; }
+    public double? EncodeUsage { get; set; }
+    public double? DecodeUsage { get; set; }
     public string CodecKey { get; init; } = "";
     public string CodecTitle { get; init; } = "";
     public string ResolutionName { get; init; } = "";
@@ -279,9 +328,45 @@ public sealed class BenchCellResult
     public string OfficialStatus { get; init; } = "";
 
     public CellRunState State { get; set; } = CellRunState.Pending;
+    public CellRunContext? RunContext { get; internal set; }
+    public bool HasVerdict => State is CellRunState.Supported or CellRunState.Unsupported;
     public bool Supported { get; set; }
-    public string SupportLabel => State == CellRunState.Error ? "异常" : (Supported ? "支持" : "不支持");
+    public bool BelowTarget => IsRealtime && Supported && State == CellRunState.Supported && SmoothStreamCount == 0;
+    public string SingleRateLabel => (SlowestFps ?? Fps) is double rate ? $"{rate:F2} FPS" : "—";
+    public bool FormatDowngraded
+    {
+        get
+        {
+            if (!IsBasic || !FormatMismatch || Supported || State != CellRunState.Unsupported ||
+                !CodecCatalog.Combos.TryGetValue(ComboKey, out var requested)) return false;
+            var actual = CodecCatalog.Combos.Values.FirstOrDefault(c => c.MatchesProbeFormat(OutputPixelFormat));
+            // The catalog orders chroma as 420 < 422 < 444. Unknown output is not evidence of a downgrade.
+            return actual != null && (actual.BitDepth < requested.BitDepth ||
+                string.CompareOrdinal(actual.ChromaKey, requested.ChromaKey) < 0);
+        }
+    }
+
+    public string SupportLabel => State switch
+    {
+        CellRunState.Pending => "未测试",
+        CellRunState.Skipped => "已跳过",
+        CellRunState.Running => "测试中",
+        CellRunState.Error => "异常",
+        _ when BelowTarget => SingleRateLabel,
+        _ when Supported => "支持",
+        _ when FormatDowngraded => "格式降级",
+        _ when IsBasic && FormatMismatch => "格式不符",
+        _ => "不支持"
+    };
     public string InferredBy { get; set; } = "";
+    public bool FormatMismatch { get; set; }
+    public string OutputPixelFormat { get; set; } = "";
+    public string DataPath { get; set; } = "";
+    public bool Unconfirmed => IsBasic && Supported && Measurement.ReachedLimit;
+    public string TimingDetails => !IsBasic || !Supported || !Measurement.Complete ? "" :
+        $"{Measurement.Outcome} · {Frames} 帧 / {ElapsedSeconds:F2} 秒" +
+        (Measurement.DiscardedSeconds > 0 ? $" · 另有 {Measurement.DiscardedSeconds:F2} 秒重新计时" : "") +
+        (Measurement.VariationPercent is double cv ? $" · 采样波动 {cv:F1}%" : "");
 
     public int Frames { get; set; }
     public double ElapsedSeconds { get; set; }
@@ -291,7 +376,7 @@ public sealed class BenchCellResult
     public int TargetStreamFps { get; set; } = 30;
     public int? SmoothStreamCount { get; set; }
     public bool StressTest { get; set; }
-    public BenchPipelineMode PipelineMode { get; set; } = BenchPipelineMode.RealPlayback;
+    public BenchPipelineMode PipelineMode { get; set; } = BenchPipelineMode.Basic;
     public double? MegapixelsPerSec { get; set; }
     public double? WeightedBandwidthMBps { get; set; }
     public double? BitrateMbps { get; set; }
@@ -322,8 +407,10 @@ public sealed class BenchCellResult
     public List<LoadPoint> CapacityPoints { get; } = [];
     public List<LoadPoint> LoadPoints { get; } = [];
     public IEnumerable<LoadPoint> AllPoints => CapacityPoints.Concat(LoadPoints);
-    public bool LoadVerified => EngineUsage >= 95;
-    public string LoadMarker => LoadPoints.Count > 0 && !LoadVerified ? "*" : "";
+    public bool IsRealtime => PipelineMode == BenchPipelineMode.RealtimeCapacity;
+    public bool IsBasic => PipelineMode == BenchPipelineMode.Basic && !StressTest;
+    public bool LoadVerified => FullLoad?.Verified ?? EngineUsage >= 95;
+    public string LoadMarker => Unconfirmed ? "†" : StressTest ? (FullLoad is { Verified: false } ? "*" : "") : !IsBasic && LoadPoints.Count > 0 && !LoadVerified ? "*" : "";
     public bool AddCapacityStep(LoadPoint step)
     {
         if (step.Streams != CapacityPoints.Count + 1 ||
@@ -336,8 +423,8 @@ public sealed class BenchCellResult
     public string RoundSummary => string.Join(" / ", AllPoints.Select(p => p.Summary));
     public string PowerIssue { get; set; } = "";
     public bool IsStreamLowerBound => SmoothStreamCount is > 0 && CapacityPoints.Count > 0
-        && !CapacityPoints.Any(p => p.Streams == SmoothStreamCount + 1 && p.SlowestFps < TargetStreamFps);
-    public string StreamLabel => StressTest && Fps.HasValue ? $"{ConcurrentStreams} 路压测" : SmoothStreamCount is not int count ? "—"
+        && !CapacityPoints.Any(p => p.Streams == SmoothStreamCount + 1 && !p.Meets(TargetStreamFps));
+    public string StreamLabel => BelowTarget ? SingleRateLabel : Combined && FullLoad != null ? FullLoad.Streams : StressTest && Fps.HasValue ? $"{ConcurrentStreams} 路" : SmoothStreamCount is not int count ? "—"
         : $"{(CapacityPoints.Count == 0 ? "估" : IsStreamLowerBound ? "≥" : "")}{count} 路";
     public string LoadDescription => EngineUsage is double usage
         ? $"同类引擎最低占用均值 {usage:0.#}%（含其他进程）" : "同类引擎读数不全";
@@ -345,10 +432,10 @@ public sealed class BenchCellResult
         ? $"{(Target.IsSoftware ? "CPU " : HasSharedPackageWall ? "共享 " : "")}{PowerAvgW:0.##} W"
         : PowerIssue == "未开启" ? "功耗未开启" : "功耗 —";
 
-    internal BenchCellResult NewRound(int streams) => new()
+    internal BenchCellResult NewRound(int streams, CodecDirection? direction = null) => new()
     {
         Id = Id, Target = Target, EngineMode = EngineMode, PipelineMode = PipelineMode, StressTest = StressTest,
-        Direction = Direction, CodecKey = CodecKey, CodecTitle = CodecTitle,
+        Direction = direction ?? Direction, CodecKey = CodecKey, CodecTitle = CodecTitle,
         ResolutionName = ResolutionName, Width = Width, Height = Height, ComboKey = ComboKey,
         ChromaLabel = ChromaLabel, BitLabel = BitLabel, ToolName = ToolName,
         OfficialStatus = OfficialStatus, HwEngineCount = HwEngineCount,
@@ -358,6 +445,10 @@ public sealed class BenchCellResult
 
     internal void TakeRound(BenchCellResult round)
     {
+        if (IsBasic) Measurement = round.Measurement;
+        FormatMismatch = round.FormatMismatch;
+        OutputPixelFormat = round.OutputPixelFormat;
+        DataPath = round.DataPath;
         ToolName = round.ToolName;
         State = round.State;
         Supported = round.Supported;
@@ -367,6 +458,9 @@ public sealed class BenchCellResult
         Fps = round.Fps;
         SlowestFps = round.SlowestFps;
         EngineUsage = round.EngineUsage;
+        EncodeUsage = round.EncodeUsage;
+        DecodeUsage = round.DecodeUsage;
+        FullLoad = round.FullLoad;
         ConcurrentStreams = round.ConcurrentStreams;
         BitrateMbps = round.BitrateMbps;
         PsnrDb = round.PsnrDb;
@@ -393,11 +487,19 @@ public sealed class BenchCellResult
     {
         TargetStreamFps = Math.Max(1, targetStreamFps);
         SmoothStreamCount = null;
+        if (IsBasic || StressTest) return;
+        if (IsRealtime)
+        {
+            if (CapacityPoints.Count > 0)
+                SmoothStreamCount = CapacityPoints.Where(p => p.Meets(TargetStreamFps))
+                    .Select(p => p.Streams).DefaultIfEmpty(0).Max();
+            return;
+        }
         if (CapacityPoints.Count > 0)
         {
             SmoothStreamCount = CapacityPoints.TakeWhile(p => p.SlowestFps >= TargetStreamFps).Count();
         }
-        else if (!StressTest && Supported && Fps is > 0 && (PipelineMode != BenchPipelineMode.RealPlayback || Target.IsSoftware))
+        else if (!StressTest && Supported && Fps is > 0 && (PipelineMode is BenchPipelineMode.GpuOnly or BenchPipelineMode.Platform || Target.IsSoftware))
         {
             SmoothStreamCount = ComputeSmoothStreamCount(Fps.Value, TargetStreamFps);
         }
@@ -406,6 +508,18 @@ public sealed class BenchCellResult
     public void FinalizeDerivedMetrics(PixelCombo combo, double? idleWatts, int targetStreamFps = 0)
     {
         if (targetStreamFps > 0) TargetStreamFps = targetStreamFps;
+        if (IsBasic)
+        {
+            PowerSamples.Clear();
+            PackagePowerSamples.Clear();
+            PowerSource = PowerIssue = "";
+            PowerAvgW = PowerMaxW = PowerNetW = PowerIdleW = EfficiencyFpsPerW = null;
+            PackagePowerAvgW = PackagePowerMaxW = null;
+            MegapixelsPerSec = WeightedBandwidthMBps = null;
+            SlowestFps = null;
+            SmoothStreamCount = null;
+            if (Supported) return;
+        }
         if (HwEngineCount <= 0 && !Target.IsSoftware)
             HwEngineCount = Target.GetEngineCount(Direction);
 
@@ -452,7 +566,7 @@ public sealed class BenchCellResult
 
         if (PowerSamples.Count >= 3 && PowerIssue.Length == 0)
         {
-            double avgW = ComputeTrimmedAverage(PowerSamples);
+            double avgW = IsRealtime || StressTest ? PowerSamples.Average() : ComputeTrimmedAverage(PowerSamples);
             double maxW = PowerSamples.Max();
             PowerAvgW = avgW < 1.0 ? Math.Round(avgW, 2) : Math.Round(avgW, 1);
             PowerMaxW = maxW < 1.0 ? Math.Round(maxW, 2) : Math.Round(maxW, 1);
@@ -469,7 +583,7 @@ public sealed class BenchCellResult
 
         if (PackagePowerSamples.Count >= 3)
         {
-            double pkgAvg = ComputeTrimmedAverage(PackagePowerSamples);
+            double pkgAvg = IsRealtime || StressTest ? PackagePowerSamples.Average() : ComputeTrimmedAverage(PackagePowerSamples);
             double pkgMax = PackagePowerSamples.Max();
             PackagePowerAvgW = pkgAvg < 1.0 ? Math.Round(pkgAvg, 2) : Math.Round(pkgAvg, 1);
             PackagePowerMaxW = pkgMax < 1.0 ? Math.Round(pkgMax, 2) : Math.Round(pkgMax, 1);
@@ -508,6 +622,8 @@ public sealed class NativeCapabilityEntry
 public sealed class BenchmarkSessionReport
 {
     public DateTime GeneratedAt { get; init; } = DateTime.Now;
+    public static string ProgramVersion => typeof(BenchmarkSessionReport).Assembly.GetName().Version?.ToString(3) ?? "未知";
+    public static string BuildId => typeof(BenchmarkSessionReport).Module.ModuleVersionId.ToString("N");
     public GpuTargetInfo Target { get; init; } = new();
     public BenchOptions Options { get; init; } = new();
     public string CpuModel { get; init; } = "";

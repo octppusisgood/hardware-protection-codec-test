@@ -122,6 +122,8 @@ NATIVE_API int32_t NativeRunEncodeBench(const NativeEncodeRequest* req, NativeBe
 
 // Per calling thread, so the managed sampler follows the actual measurement window.
 using MeasurementObserver = int32_t (__cdecl *)(int32_t phase, int64_t frames, double elapsed);
+NATIVE_API void NativeSetRealtimeFps(int32_t fps);
+int32_t RealtimeFps();
 NATIVE_API void NativeSetMeasurementObserver(MeasurementObserver observer);
 void NotifyMeasurement(int32_t phase, int64_t slowestFrames = 0);
 int32_t MeasurementDecision(double seconds, int64_t frames, double legacyDuration);

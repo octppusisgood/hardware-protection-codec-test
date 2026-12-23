@@ -807,6 +807,7 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
     const double targetSec = req->durationSec > 0 ? req->durationSec : 2.5;
     const double hardMaxSec = std::max(20.0, warmupSec + targetSec + 12.0);
 
+    const int32_t inputFps = RealtimeFps();
     std::atomic<bool> startGate{ false };
     std::atomic<bool> measuring{ false };
     std::atomic<bool> stopWorkers{ false };
@@ -830,7 +831,12 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
                 YieldProcessor();
             }
 
+            const auto inputStart = std::chrono::steady_clock::now();
             auto paceIfAhead = [&]() {
+                if (inputFps > 0) {
+                    std::this_thread::sleep_until(inputStart + std::chrono::nanoseconds(submitted * 1000000000LL / inputFps));
+                    return;
+                }
                 if (req->zeroCopy || activeStreams <= 1) return;
                 int64_t myProg = workerTotalFrames[idx].load(std::memory_order_relaxed);
                 for (int w = 0; w < 16 && !stopWorkers.load(std::memory_order_relaxed); ++w) {
@@ -995,6 +1001,11 @@ int32_t RunMfNativeEncode(const NativeEncodeRequest* req, NativeBenchResult* res
             double mElapsed = std::chrono::duration<double>(now - tMeasureStart).count();
             int64_t progress = 0;
             for (int32_t i = 0; i < activeStreams; ++i) progress += workerMeasuredFrames[i].load();
+            if (inputFps > 0) {
+                auto minimum = workerMeasuredFrames[0].load();
+                for (int i = 1; i < activeStreams; ++i) minimum = std::min(minimum, workerMeasuredFrames[i].load());
+                NotifyMeasurement(4, minimum);
+            }
             const int decision = MeasurementDecision(mElapsed, progress, targetSec);
             if (decision == 2) {
                 measuring.store(false, std::memory_order_release);

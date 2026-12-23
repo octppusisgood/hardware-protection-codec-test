@@ -4,12 +4,156 @@ using GpuCodecCompare.Core.Models;
 using GpuCodecCompare.Core.Orchestration;
 using GpuCodecCompare.Core.Reporting;
 
+if (args.Length == 3 && args[0] == "--worker-fixture")
+{
+    var info = new System.Diagnostics.ProcessStartInfo(new FfmpegLocator().FfmpegPath!)
+    {
+        CreateNoWindow = true, UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true
+    };
+    foreach (var s in new[] { "-stats_period", "0.05", "-progress", "pipe:1", "-nostdin", "-benchmark",
+        "-re", "-f", "lavfi", "-i", "color=size=32x32:rate=1", "-t", "45", "-f", "null", "-metadata", BenchmarkWorkers.Tag, "-" })
+        info.ArgumentList.Add(s);
+    using var fixture = args[1] != "orphan" ? BenchmarkWorkers.Start(info) : System.Diagnostics.Process.Start(info)!;
+    File.WriteAllText(args[2], fixture.Id.ToString());
+    await Task.Delay(args[1] == "active" ? 8000 : 400);
+    return 0;
+}
+if (args.Contains("--worker-test"))
+{
+    foreach (string kind in new[] { "orphan", "job", "active" })
+    {
+        string record = Path.GetTempFileName();
+        try
+        {
+            var start = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
+            foreach (var s in new[] { "--worker-fixture", kind, record }) start.ArgumentList.Add(s);
+            using var helper = System.Diagnostics.Process.Start(start)!;
+            for (int i=0; i<200 && new FileInfo(record).Length == 0 && !helper.HasExited; i++) await Task.Delay(50);
+            using var child = System.Diagnostics.Process.GetProcessById(int.Parse(File.ReadAllText(record)));
+            try
+            {
+                if (kind == "active")
+                {
+                    string status = BenchmarkWorkers.Scan(Path.GetTempPath(), default, child.Id);
+                    if (child.HasExited || !status.Contains("保留其他窗口的 1 个活动任务")) throw new Exception(status);
+                    Console.WriteLine("Worker test passed: active parent preserved");
+                }
+                if (!helper.WaitForExit(12000)) throw new Exception("fixture timeout");
+                if (kind == "orphan")
+                {
+                    if (child.HasExited) throw new Exception("orphan fixture exited early");
+                    Console.WriteLine(BenchmarkWorkers.Scan(Path.GetTempPath(), default, child.Id));
+                }
+                if (!child.WaitForExit(2000)) throw new Exception("worker cleanup failed: " + kind);
+                Console.WriteLine("Worker test passed: " + kind);
+            }
+            finally { if (!child.HasExited) child.Kill(); }
+        }
+        finally { File.Delete(record); }
+    }
+    return 0;
+}
+
+if (args.Contains("--basic-smoke"))
+{
+    var loc = new FfmpegLocator();
+    var sm = new SourceMediaManager(loc, Path.Combine(Path.GetTempPath(), "basic-validation-" + Guid.NewGuid().ToString("N")));
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(100));
+    try
+    {
+        var engine = new FfmpegCodecEngine(loc, sm);
+        var target = new GpuTargetInfo { Key = "cpu", Vendor = GpuVendor.Software, FullName = "CPU", ShortName = "CPU" };
+        var opts = new BenchOptions { EngineMode = BenchEngineMode.Ffmpeg, EnablePowerSampling = true };
+        var sample = await sm.EnsureSourceAsync("h264", 320, 180, 30, "420-8", 60, null, timeout.Token);
+        bool bounded = args.Contains("--bounded-reference");
+        foreach (var dir in new[] {CodecDirection.Decode, CodecDirection.Encode})
+        foreach (bool fast in new[] {false, true})
+        {
+            var row = new BenchCellResult { Target = target, Direction = dir, CodecKey = "h264", ComboKey = "420-8",
+                Width = 320, Height = 180, ConcurrentStreams = 1, Measurement = new(false, false)
+                { AdaptiveBasic = fast || bounded, MinimumSeconds = !fast && bounded ? 5 : 0 } };
+            bool reused = false;
+            await engine.RunCellAsync(row, opts, dir == CodecDirection.Decode ? sample : null,
+                msg => { if (msg.Contains("复用本轮")) reused = true; }, timeout.Token);
+            Console.WriteLine($"{dir} adaptive={fast || bounded} minimum={row.Measurement.MinimumSeconds} elapsed={row.ElapsedSeconds}s fps={row.Fps} early={row.Measurement.FinishedEarly} batches={row.Measurement.BatchCount} reused={reused} {row.Note}");
+            if (!row.Supported || !row.Measurement.Complete || row.Fps is not > 0 || row.ConcurrentStreams != 1 ||
+                row.ElapsedSeconds < (fast ? 1.6 : 5) || (dir == CodecDirection.Encode && fast && row.PsnrDb >= 25 && !reused))
+                throw new Exception("Basic smoke failed");
+        }
+        using var meter = new PowerTelemetryService();
+        var bench = new BenchmarkRunner(loc, sm, meter);
+        opts.Codecs = ["h264"]; opts.Resolutions = ["720p"]; opts.Combos = ["420-8"];
+        opts.IncludeEncode = false;
+        opts.IncludeDecode = true;
+        var rows = bench.BuildMatrixPlan(target, opts);
+        var result = await bench.RunSuiteAsync(target, opts, rows, null, null, Console.WriteLine, timeout.Token);
+        var measured = result.Rows.Single();
+        if (result.IdleWatts != null || measured.PowerSamples.Count != 0 || measured.PowerAvgW != null ||
+            measured.PackagePowerSamples.Count != 0 || measured.PowerIssue.Length != 0 || measured.Fps is not > 0)
+            throw new Exception("Unexpected benchmark telemetry or missing FPS");
+        Console.WriteLine("Basic suite produced FPS with no telemetry");
+    }
+    finally { Directory.Delete(sm.WorkDir, true); }
+    return 0;
+}
+
+if (args.Contains("--jm"))
+{
+    var jmLocator = new FfmpegLocator();
+    async Task<string[]> PacketHashes(string path)
+    {
+        var (code, output, err) = await SourceMediaManager.RunProcessAsync(jmLocator.FfprobePath!,
+            ["-v", "error", "-select_streams", "v:0", "-show_packets", "-show_data_hash", "sha256",
+             "-show_entries", "packet=data_hash", "-of", "default=nw=1:nk=1", path], 90_000, default);
+        if (code != 0) throw new Exception(err);
+        return output.Split(['\r','\n'], StringSplitOptions.RemoveEmptyEntries).Where(s => s.StartsWith("SHA256:")).ToArray();
+    }
+    var jm = new SourceMediaManager(jmLocator, Path.Combine(Path.GetTempPath(), "jm-validation-" + Guid.NewGuid().ToString("N")));
+    try
+    {
+        foreach (string key in new[] { "420-12", "422-12", "444-12", "420-8", "420-10" })
+        {
+            var path = await jm.EnsureSourceAsync("h264", 640, 360, 30, key, 12, Console.WriteLine);
+            var video = await jm.ProbeVideoInfoAsync(path, default, true);
+            Console.WriteLine($"{key} {video} {new FileInfo(path).Length} bytes");
+            if (video.Packets != 12 || !CodecCatalog.Combos[key].MatchesProbeFormat(video.PixFmt)) throw new Exception("Invalid seed");
+        }
+        var jmHighRate = await jm.EnsureEphemeralProbeClipAsync("h264", 640, 360, 120, "420-12");
+        if (jmHighRate == null || (await jm.ProbeVideoInfoAsync(jmHighRate, default, true)).Packets != 2)
+            throw new Exception("120 fps probe failed");
+        foreach (var (format, key) in new[] { ("h264","420-8"), ("hevc","420-8"), ("vp9","420-8"), ("av1","420-8"), ("h264","420-12") })
+        {
+            var path = await jm.EnsureSourceAsync(format, 1280, 720, 30, key, 0, Console.WriteLine);
+            var video = await jm.ProbeVideoInfoAsync(path, default, true);
+            var seed = jm.TryGetExistingSource(format, 1280, 720, 30, key, 60)!;
+            Console.WriteLine($"{format} {key} {video} {new FileInfo(seed).Length} -> {new FileInfo(path).Length} bytes");
+            if (video.Packets != 2400 || !CodecCatalog.Combos[key].MatchesProbeFormat(video.PixFmt)) throw new Exception("Invalid expansion");
+            var original = await PacketHashes(seed);
+            var expanded = await PacketHashes(path);
+            if (original.Length != 60 || expanded.Length != 2400 || expanded.Where((hash, i) => hash != original[i % 60]).Any())
+                throw new Exception("Repeated compressed video packets changed");
+            Console.WriteLine($"{format} {key} verified identical packet data over 40 repeats");
+            var before = File.GetLastWriteTimeUtc(seed);
+            jm.ReleaseExpanded(path);
+            if (File.Exists(path)) throw new Exception("Temporary file not released");
+            var again = await jm.EnsureSourceAsync(format, 1280, 720, 30, key);
+            if (before != File.GetLastWriteTimeUtc(seed)) throw new Exception("Seed not reused");
+            jm.ReleaseExpanded(again);
+        }
+    }
+    finally { Directory.Delete(jm.WorkDir, true); }
+    Console.WriteLine("JM smoke passed");
+    return 0;
+}
+
 if (args.Length >= 2 && (args[0].Equals("--run", StringComparison.OrdinalIgnoreCase) || args[0] == "--sweep"))
 {
     bool isNative = args[1].Equals("native", StringComparison.OrdinalIgnoreCase);
     string outDir = args.Length >= 3 ? args[2] : Path.Combine(AppContext.BaseDirectory, "results");
-    var discovered = GpuDiscoveryService.DiscoverTargets(includeSoftwareFallback: false);
-    var gpu = discovered.FirstOrDefault() ?? throw new InvalidOperationException("未检测到物理 GPU");
+    var gpu = args[1].Equals("cpu", StringComparison.OrdinalIgnoreCase)
+        ? new GpuTargetInfo { Key = "cpu", Vendor = GpuVendor.Software, FullName = "CPU", ShortName = "CPU" }
+        : GpuDiscoveryService.DiscoverTargets(includeSoftwareFallback: false).FirstOrDefault()
+            ?? throw new InvalidOperationException("未检测到物理 GPU");
     var loc = new FfmpegLocator();
     var sm = new SourceMediaManager(loc);
     using var pwr = new PowerTelemetryService();
@@ -24,16 +168,32 @@ if (args.Length >= 2 && (args[0].Equals("--run", StringComparison.OrdinalIgnoreC
     };
     if (args[0] == "--sweep")
     {
-        opts.PipelineMode = BenchPipelineMode.RealPlayback;
+        opts.CodecScope = args.Contains("--codec");
+        if (args.Contains("--precise")) opts.SpeedTier = BenchSpeedTier.Precision;
+        opts.PipelineMode = args.Contains("--stress") ? BenchPipelineMode.RealPlayback :
+            args.Contains("--realtime") ? BenchPipelineMode.RealtimeCapacity : BenchPipelineMode.Basic;
         opts.StressTest = args.Contains("--stress");
-        if (args.Contains("--60fps")) opts.TargetStreamFps = 60;
+        if (args.Contains("--realtime") && args.Contains("--120fps")) opts.TargetStreamFps = 120;
+        else if (args.Contains("--60fps")) opts.TargetStreamFps = 60;
         opts.Codecs = ["h264"];
         opts.Resolutions = [args.Length > 3 ? args[3] : "1080p"];
         opts.Combos = ["420-8"];
         opts.IncludeDecode = !args.Contains("--encode-only");
         opts.IncludeEncode = !args.Contains("--decode-only");
     }
+    bool audit = args[0] == "--sweep" && args.Contains("--timing-audit");
+    if (audit)
+    {
+        opts.Codecs = ["h264", "hevc", "vp9"];
+        opts.Resolutions = ["1080p", "8K"];
+        opts.Combos = ["420-8", "420-10", "444-8", "444-10"];
+    }
     var plan = br.BuildMatrixPlan(gpu, opts);
+    if (audit)
+        plan = plan.Where(c => c.ResolutionName == "1080p"
+            ? c.Direction == CodecDirection.Encode && c.CodecKey is "h264" or "hevc" && c.ComboKey == "420-8" ||
+              c.Direction == CodecDirection.Decode && c.CodecKey == "hevc" && c.ComboKey == "444-8"
+            : c.CodecKey == "vp9" && (c.Direction == CodecDirection.Decode || c.ComboKey == "420-8")).ToList();
     Console.WriteLine($"=== {plan.Count}-CELL BENCHMARK: {gpu.FullName} | Engine={opts.EngineMode} ===");
     var rep = await br.RunSuiteAsync(gpu, opts, plan, null, null, msg => Console.WriteLine(msg), CancellationToken.None);
     var exp = ReportExportService.ExportAll(outDir, rep);
@@ -111,8 +271,8 @@ Assert(!FfmpegCodecEngine.TestDecodeSwFallback(d3d11GenuineHwStderr, expectHwSur
 
 // 4. Source Bitrate Spec lengths (2400 / 1800 / 960 / 360) & Resolution×Chroma×BitDepth formula (incl. 720p & 12-bit) & RealPlayback multi-stream model
 Assert(new BenchOptions().UniformBitrate, "BenchOptions.UniformBitrate defaults to true");
-Assert(new BenchOptions().PipelineMode == BenchPipelineMode.RealPlayback && new BenchOptions().TargetStreamFps == 30,
-    "BenchOptions defaults to RealPlayback (multi-stream + GPU render) with 30 FPS smooth stream baseline");
+Assert(new BenchOptions().PipelineMode == BenchPipelineMode.Basic && new BenchOptions().TargetStreamFps == 30,
+    "BenchOptions defaults to the single-stream benchmark with a separate 30 FPS capacity target");
 Assert(BenchCellResult.ComputeSmoothStreamCount(40.2, 30) == 1 &&
        BenchCellResult.ComputeSmoothStreamCount(98.4, 30) == 3 &&
        BenchCellResult.ComputeSmoothStreamCount(98.4, 60) == 1 &&
@@ -124,6 +284,180 @@ var arc140vSim = new GpuTargetInfo
     Vendor = GpuVendor.Intel, PnpDeviceId = @"PCI\VEN_8086&DEV_64A0",
     PciBus = 0, PciSlot = 2, PciFunction = 0, DecodeEngineCount = 2, EncodeEngineCount = 2
 };
+string oldRoot = Path.Combine(Path.GetTempPath(), "gpu-codec-compare");
+string oldCmd = $"ffmpeg.exe -stats_period 0.05 -progress pipe:1 -nostdin -benchmark -stream_loop -1 -f concat -safe 0 -i \"{Path.Combine(oldRoot, "run", "concat_A779D10C4256_80.txt")}\" -an -f null -";
+Assert(BenchmarkWorkers.Matches(oldCmd, oldRoot) && !BenchmarkWorkers.Matches(oldCmd, Path.GetTempPath())
+    && !BenchmarkWorkers.Matches(oldCmd.Replace("-f null -", "movie.mp4"), oldRoot)
+    && !BenchmarkWorkers.Matches("ffmpeg.exe -i video.mp4 -f null -", oldRoot), "Worker signature ignores unrelated FFmpeg processes");
+var samplingOptions = new BenchOptions { EnablePowerSampling = true };
+Assert(!samplingOptions.EnablePowerSampling, "Basic cannot enable sampling even with the shared toggle on");
+samplingOptions.PipelineMode = BenchPipelineMode.RealtimeCapacity;
+Assert(samplingOptions.EnablePowerSampling, "Changing modes preserves the requested power setting");
+foreach (bool fine in new[] { false, true })
+{
+    double minimum = fine ? 3.0 : 1.6;
+    int fallback = fine ? 7 : 5;
+    foreach (int rate in new[] { 8, 10, 15, 24, 30, 60, 100, 200, 500, 1000, 2000 })
+    {
+        var check = new SteadyMeasurement(fine, false) { AdaptiveBasic = true };
+        var reference = new SteadyMeasurement(fine, false);
+        double elapsed = 0, baseline = 0;
+        long frames = 0;
+        for (int i = 1; i <= rate * 10; i++)
+        {
+            double now = i / (double)rate;
+            if (!check.Complete && check.Observe(now, i)) { elapsed = now; frames = i; }
+            if (reference.Observe(now, i)) { baseline = now; break; }
+        }
+        int minimumFrames = fine ? 90 : 48;
+        bool canFinishEarly = minimumFrames < rate * baseline;
+        bool timingOk = canFinishEarly
+            ? check.FinishedEarly && elapsed >= minimum && elapsed < baseline &&
+                check.BatchCount >= (fine ? 15 : 8) && check.BatchFrames >= 6 && frames >= minimumFrames
+            : !check.FinishedEarly && elapsed == baseline;
+        Assert(timingOk && Math.Abs(frames / elapsed - rate) < 0.0001,
+            $"Dynamic FPS {rate} precise={fine} {frames} frames / {elapsed:F3}s vs {baseline:F2}s");
+    }
+    foreach (var scenario in new[] { "stable", "native", "slow", "burst", "sparse", "restart" })
+    {
+        var check = new SteadyMeasurement(fine, false) { AdaptiveBasic = true };
+        if (scenario == "restart") check.Restart();
+        double seconds = 0;
+        for (int i = 1; i <= 40; i++)
+        {
+            if (scenario == "native" && i < 4 || scenario == "sparse" && i % 4 != 0) continue;
+            long frames = scenario switch { "slow" => i * 5, "burst" => i * 50 + i % 2 * 18, _ => i * 50 };
+            if (check.Observe(i / 4.0, frames)) { seconds = i / 4.0; break; }
+        }
+        // At 20 FPS each batch requires two reports. The full 7s check wins before 15 batches.
+        bool eligible = scenario is "stable" or "native" || scenario == "slow" && !fine;
+        Assert((eligible ? seconds >= minimum && seconds < fallback : seconds == fallback) && check.FinishedEarly == eligible,
+            $"Basic timing {scenario} precise={fine}: {seconds}s");
+    }
+}
+
+var underSampled = new SteadyMeasurement(false, false) { AdaptiveBasic = true };
+for (int i = 1; i <= 25; i++) underSampled.Observe(i * 0.2, i);
+Assert(underSampled.Complete && !underSampled.FinishedEarly, "Very low frame counts use the full timing window");
+var noFastPower = new SteadyMeasurement(false, true) { AdaptiveBasic = true };
+for (int i = 1; i <= 16; i++)
+{
+    noFastPower.RecordPower(20);
+    noFastPower.Observe(i * 0.25, i * 150);
+}
+Assert(!noFastPower.Complete && noFastPower.BatchCount == 0, "Power measurements never take the fast path");
+
+// Replays use cumulative output counters at uneven FFmpeg report boundaries.
+var jitter = new SteadyMeasurement(false, false) { AdaptiveBasic = true };
+double jitterFps = 0;
+foreach (var (ms, frames) in new[] { (164,51), (381,116), (598,180), (822,241), (1054,308),
+    (1226,356), (1392,404), (1573,456), (1732,504), (1899,552), (2081,605), (2257,658) })
+{
+    if (!jitter.Observe(ms / 1000.0, frames)) continue;
+    jitterFps = frames * 1000.0 / ms;
+    break;
+}
+Assert(jitter.FinishedEarly && Math.Abs(jitterFps / (1517 / 5.156059) - 1) < 0.02,
+    "Uneven progress with one noisy batch agrees with the full CPU encode trace within 2%");
+
+foreach (bool precise in new[] { false, true })
+foreach (int initial in new[] { 20, 80 })
+{
+    var shifted = new SteadyMeasurement(precise, false) { AdaptiveBasic = true };
+    for (int i = 1; i <= 10 && !shifted.RestartRequested; i++)
+        shifted.Observe(i * 0.2, Math.Min(i, 3) * initial + Math.Max(i - 3, 0) * 40);
+    Assert(shifted.RestartRequested && shifted.DiscardedSeconds > 0 && !shifted.Complete,
+        $"Sustained change from {initial * 5} to 200 FPS resets the clock once, precise={precise}");
+    shifted.Restart();
+    double sampled = 0;
+    for (int i = 1; i <= 25; i++)
+        if (shifted.Observe(i * 0.2, i * 40)) { sampled = i * 0.2; break; }
+    Assert(shifted.FinishedEarly && shifted.Restarts == 1 && sampled >= (precise ? 2.4 : 1.6) && sampled < 5,
+        $"Recheck a new plateau before accepting it, precise={precise}");
+}
+var boost = new SteadyMeasurement(false, false) { AdaptiveBasic = true };
+for (int i = 1; i <= 6; i++) boost.Observe(i * 0.2, Math.Min(i, 3) * 20 + Math.Max(i - 3, 0) * 40);
+if (boost.RestartRequested) boost.Restart();
+for (int i = 1; i <= 15; i++) boost.Observe(i * 0.2, Math.Min(i, 6) * 40 + Math.Max(i - 6, 0) * 30);
+Assert(boost.Restarts == 1 && !boost.Complete && !boost.RestartRequested,
+    "A short boost after a clock change cannot trigger early completion or repeated warm-up");
+
+var cold = new SteadyMeasurement(false, false) { AdaptiveBasic = true };
+for (int i = 1; i <= 12 && !cold.RestartRequested; i++)
+    cold.Observe(i * 0.2, Math.Min(i, 7) * 34 + Math.Max(0, i - 7) * 98);
+Assert(!cold.Complete && cold.RestartRequested && cold.DiscardedSeconds >= 1.4,
+    "A flat 170 FPS first 1.4s must not hide the subsequent rise to 490 FPS");
+cold.Restart();
+for (int i = 1; i <= 10 && !cold.Complete; i++) cold.Observe(i * 0.2, i * 98);
+Assert(cold.FinishedEarly && cold.Restarts == 1 && cold.BatchCount >= 8 && !cold.ReachedLimit,
+    "Only the confirmed new plateau contributes to the early result");
+
+foreach (bool fine in new[] { false, true })
+{
+    var burstCheck = new SteadyMeasurement(fine, false) { AdaptiveBasic = true, SourcePeriodFrames = 45 };
+    for (int i = 1; i <= 4; i++) burstCheck.Observe(i * 0.4, i * 45);
+    Assert(burstCheck.Periodic && burstCheck.RestartRequested, $"Repeated output phase detected, precise={fine}");
+    burstCheck.Restart();
+    for (int i = 1; i <= 16 && !burstCheck.Complete; i++)
+    {
+        burstCheck.Observe(i * 0.4 - 0.1, i * 45 - 2);
+        Assert(!burstCheck.Complete, $"Never truncate a stable burst, cycle={i}, precise={fine}");
+        burstCheck.Observe(i * 0.4, i * 45);
+    }
+    Assert(burstCheck.FinishedEarly && burstCheck.BatchCount == (fine ? 13 : 8) &&
+        burstCheck.VariationPercent < 0.001 && !burstCheck.ReachedLimit,
+        $"Use complete cycles for periodic output, precise={fine}");
+
+    var oscillating = new SteadyMeasurement(fine, false) { AdaptiveBasic = true };
+    for (int i = 1; i <= 6; i++) oscillating.Observe(i * 0.2, Math.Min(i, 3) * 20 + Math.Max(i - 3, 0) * 40);
+    if (oscillating.RestartRequested) oscillating.Restart();
+    int total = fine ? 20 : 10;
+    int ticks = 0;
+    while (!oscillating.Complete && ticks < total * 5)
+    {
+        ticks++;
+        oscillating.Observe(ticks * 0.2, 20 * ticks + (ticks / 5 % 2) * 16);
+    }
+    Assert(oscillating.ReachedLimit && oscillating.Restarts == 1 &&
+        Math.Abs(ticks * 0.2 + oscillating.DiscardedSeconds - total) < 0.001,
+        $"Repeated clock changes include the discarded interval in the budget, precise={fine}");
+}
+// A pause at each file boundary must count in both halves of the comparison.
+// Each 360-frame replay contains eight 45-frame bursts.
+foreach (bool drifting in new[] { false, true })
+{
+    var repeated = new SteadyMeasurement(false, false)
+        { AdaptiveBasic = true, SourcePeriodFrames = 45, SourceLoopFrames = 360 };
+    for (int i = 1; i <= 3; i++) repeated.Observe(i * 0.65, i * 45);
+    if (repeated.RestartRequested) repeated.Restart();
+    double clock = 0;
+    for (int i = 1; i <= 16 && !repeated.Complete; i++)
+    {
+        clock += (i % 8 == 0 ? 1.1 : 0.7) + (drifting && i > 8 ? 0.1 : 0);
+        repeated.Observe(clock, 45 * i);
+    }
+    Assert(repeated.Complete && repeated.ReachedLimit == drifting && repeated.FinishedEarly != drifting &&
+        repeated.BatchCount == 16 && clock + repeated.DiscardedSeconds <= 16,
+        $"Compare two whole loops including the stall without accepting drift={drifting}");
+}
+var cycling = new SteadyMeasurement(false, false) { AdaptiveBasic = true };
+for (int i = 1; i <= 8; i++) cycling.Observe(i, 100 * i + 100 * Math.Min(i, 4));
+Assert(!cycling.RestartRequested && !cycling.Complete, "No late restart with insufficient time to recheck");
+for (int i = 9; i <= 10; i++) cycling.Observe(i, 100 * i + 400);
+Assert(cycling.Complete && cycling.ReachedLimit && !cycling.FinishedEarly && cycling.Restarts == 0,
+    "Changing throughput ends as unconfirmed at the standard budget");
+var uncertain = new BenchCellResult { ResolutionName = "1080p", State = CellRunState.Supported, Supported = true, Fps = 140, Measurement = cycling };
+var mixed = SummaryCalculator.SummarizeDirection([uncertain, new BenchCellResult
+    { ResolutionName = "1080p", State = CellRunState.Supported, Supported = true, Fps = 300 }]);
+Assert(uncertain.LoadMarker == "†" && mixed.Supported == 2 && mixed.Valid == 1 && mixed.CoreGeoFps == 300,
+    "Report support but exclude uncertain throughput from the steady geometric mean");
+
+var frameStep = new SteadyMeasurement(false, false) { AdaptiveBasic = true };
+for (int i=1; i<=16; i++) frameStep.Observe(i / 4.0, 50 * Math.Min(i,3) + Math.Max(i-3,0)*25);
+Assert(!frameStep.Complete, "Basic FPS drift prevents early exit");
+var minimumHold = new SteadyMeasurement(false, false) { AdaptiveBasic = true, MinimumSeconds = 3 };
+for (int i=1; i<60; i++) minimumHold.Observe(i * 0.05, i * 20);
+Assert(!minimumHold.Complete, "Dynamic sampling respects caller minimum duration");
 var convergence = new SteadyMeasurement(false, true);
 for (int i = 1; i <= 12; i++)
 {
@@ -144,7 +478,70 @@ Assert(missing.PowerUnavailable && missing.Complete, "Missing telemetry does not
 var varying = new SteadyMeasurement(false, false);
 for (int i = 1; i <= 8; i++) varying.Observe(i, i * 100 + (i % 2) * 60);
 Assert(!varying.Complete, "Unstable throughput keeps measuring when power is disabled");
-var measuredCell = new BenchCellResult { Supported = true, Fps = 400, Target = arc140vSim };
+var flagsModern = FfmpegCodecEngine.ParseOptionNames("-fps_mode[:<stream_spec>]  mode\r\n-readrate <speed>\n-readrate_initial_burst <seconds>");
+var flagsLegacy = FfmpegCodecEngine.ParseOptionNames("  -vsync mode\n-re   realtime\n-progress <url>\n-stats_period <time>");
+Assert(flagsModern.SetEquals(["fps_mode","readrate","readrate_initial_burst"]) &&
+       flagsLegacy.SetEquals(["vsync","re","progress","stats_period"]), "FFmpeg option detection accepts stream specifiers and legacy flags");
+var paced = new BenchOptions { PipelineMode = BenchPipelineMode.RealtimeCapacity, TargetStreamFps = 60 };
+Assert(paced.SourceFps == 60, "Realtime source matches the requested 60 Hz clock");
+paced.TargetStreamFps = 120;
+var highRate = new SteadyMeasurement(false, false) { RealtimeFps = paced.SourceFps };
+Assert(paced.SourceFps == 120 && highRate.Observe(5, 1200, realtimeMinimum: 600) &&
+       highRate.MinimumRate(600, 5) == 120 && highRate.MinimumRate(599, 5) < 120,
+       "120 FPS per stream needs 600 frames in the standard five-second window");
+var realtimeSparse = new BenchCellResult { PipelineMode = BenchPipelineMode.RealtimeCapacity, Supported = true };
+realtimeSparse.CapacityPoints.AddRange([new(1,60,60),new(4,240,60),new(5,300,60){MissedDeadline=true},new(8,470,55)]);
+realtimeSparse.RecalculateSmoothStreams(60);
+Assert(realtimeSparse.SmoothStreamCount == 4 && !realtimeSparse.IsStreamLowerBound, "Sparse realtime search uses actual passing count and rejects missed deadlines");
+var timedWindow = new SteadyMeasurement(false, false) { RealtimeFps = 30 };
+Assert(timedWindow.Observe(5.019, 301, realtimeMinimum: 150) &&
+       timedWindow.CountedFrames(301, 2) / timedWindow.CountedSeconds(5.019) == 60 &&
+       timedWindow.MinimumRate(150, 5.019) == 30 && timedWindow.MinimumRate(149, 5.019) < 30,
+       "Realtime totals and slowest worker use the same window without filling missing frames");
+var tracked = new SteadyMeasurement(false, false){RealtimeFps = 30};
+tracked.Observe(1, 60, realtimeMinimum: 15);
+tracked.Observe(2, 120, realtimeMinimum: 30);
+Assert(tracked.Observe(5,300,realtimeMinimum:150) && tracked.MissedDeadline, "Later catch-up cannot hide sustained backlog");
+foreach (bool preciseWindow in new[] { false, true })
+{
+    var overloaded = new SteadyMeasurement(preciseWindow, false) { RealtimeFps = 60, StopOnBacklog = true };
+    Assert(!overloaded.Observe(1,80,realtimeMinimum:39) && !overloaded.Observe(1.49,110,realtimeMinimum:60)
+        && overloaded.Observe(1.5,120,realtimeMinimum:60) && overloaded.MissedDeadline
+        && overloaded.CountedSeconds(1.51) == 1.5 && overloaded.MinimumRate(60,1.51) == 40,
+        "Backlog stops only after sustained failure and uses actual elapsed time");
+    var recovered = new SteadyMeasurement(preciseWindow, false) { RealtimeFps = 60, StopOnBacklog = true };
+    int duration = recovered.WindowSeconds;
+    Assert(!recovered.Observe(1,90,realtimeMinimum:40) && !recovered.Observe(1.45,174,realtimeMinimum:87)
+        && !recovered.Observe(duration - 0.01,120*duration,realtimeMinimum:60*duration)
+        && recovered.Observe(duration,120*duration,realtimeMinimum:60*duration) && !recovered.MissedDeadline,
+        "Transient lag can recover and passes require the full realtime window");
+}
+bool exactBoundary = true;
+foreach (int cap in new[] { 1, 2, 4, 8, 16, 32 })
+for (int previous = 0; previous <= 32; previous++)
+for (int actual = 0; actual <= cap; actual++)
+{
+    int lo = 0, hi = cap + 1, candidate = 1;
+    while (hi > lo + 1)
+    {
+        if (candidate <= lo || candidate >= hi) throw new Exception("Invalid search step");
+        if (candidate <= actual) lo = candidate; else hi = candidate;
+        if (hi > lo + 1) candidate = BenchmarkRunner.NextRealtimeCount(lo, hi, cap, previous);
+    }
+    exactBoundary &= lo == actual;
+}
+Assert(exactBoundary, "Realtime search finds the exact boundary with cold, stale and current hints");
+var singleBenchmark = new BenchOptions { MultiStream = true };
+Assert(singleBenchmark.ResolveConcurrentStreams(arc140vSim, CodecDirection.Decode, 1280, 720) == 1 &&
+       singleBenchmark.ResolveConcurrentStreams(arc140vSim, CodecDirection.Encode, 3840, 2160) == 1 &&
+       singleBenchmark.StreamModeLabel == "单流", "Basic always uses one stream even on dual-engine hardware");
+var basicCell = new BenchCellResult { Supported = true, Target = arc140vSim, Fps = 400 };
+basicCell.PowerSamples.AddRange([10, 12, 14]);
+basicCell.FinalizeDerivedMetrics(CodecCatalog.Combos["420-8"], null, 30);
+basicCell.RecalculateSmoothStreams(60);
+Assert(basicCell.SmoothStreamCount == null && basicCell.LoadMarker == "" && basicCell.PowerAvgW == null && basicCell.PowerSamples.Count == 0 && basicCell.PowerIssue.Length == 0 && basicCell.Fps == 400,
+    "Basic retains FPS and removes power data and capacity");
+var measuredCell = new BenchCellResult { PipelineMode = BenchPipelineMode.RealPlayback, Supported = true, Fps = 400, Target = arc140vSim };
 measuredCell.AddCapacityStep(new(1, 200, 200));
 measuredCell.AddCapacityStep(new(2, 360, 170));
 measuredCell.PowerSamples.AddRange([0, double.NaN, -3, 8]);
@@ -177,7 +574,7 @@ for (int i = 1; i <= 10; i++)
     sparse.Observe(i, 60 * i);
 }
 Assert(sparse.Complete && !sparse.PowerUnavailable, "Intermittent sensor can converge on valid buckets");
-var example = new BenchCellResult { Supported = true, Fps = 500, TargetStreamFps = 30 };
+var example = new BenchCellResult { PipelineMode = BenchPipelineMode.RealPlayback, Supported = true, Fps = 500, TargetStreamFps = 30 };
 Assert(example.AddCapacityStep(new(1, 80, 80)) && example.AddCapacityStep(new(2, 70, 30)) &&
     !example.AddCapacityStep(new(3, 105, 29.99)) && !example.AddCapacityStep(new(4, 150, 33)),
     "Capacity stops at the first stream below target, even with surplus aggregate FPS");
@@ -185,7 +582,21 @@ example.LoadPoints.Add(new(8, 500, 50));
 example.FinalizeDerivedMetrics(CodecCatalog.Combos["420-8"], null, 30);
 Assert(example.StreamLabel == "2 路" && example.Fps == 500 && example.CapacityPoints.Count == 3,
     "2 streams at 30 FPS are independent of the full-load measurement");
-var tooSlow = new BenchCellResult { Supported = true, Fps = 120 };
+var failedRealtime = new BenchCellResult { PipelineMode = BenchPipelineMode.RealtimeCapacity,
+    State = CellRunState.Supported, Supported = true, Fps = 29 };
+failedRealtime.CapacityPoints.Add(new(1, 29, 29));
+failedRealtime.RecalculateSmoothStreams(30);
+Assert(failedRealtime.BelowTarget && failedRealtime.SupportLabel == $"{29:F2} FPS" && failedRealtime.StreamLabel == failedRealtime.SupportLabel,
+    "Realtime single stream below target is not displayed as zero streams");
+failedRealtime.Fps = 30;
+failedRealtime.CapacityPoints.Clear();
+failedRealtime.CapacityPoints.Add(new(1, 30, 30){ MissedDeadline = true });
+failedRealtime.RecalculateSmoothStreams(30);
+Assert(failedRealtime.BelowTarget && failedRealtime.StreamLabel == $"{30:F2} FPS", "Realtime deadline miss is below target even at nominal FPS");
+failedRealtime.State = CellRunState.Unsupported;
+failedRealtime.Supported = false;
+Assert(!failedRealtime.BelowTarget && failedRealtime.SupportLabel == "不支持", "Unsupported remains distinct from below target");
+var tooSlow = new BenchCellResult { PipelineMode = BenchPipelineMode.RealPlayback, Supported = true, Fps = 120 };
 Assert(!tooSlow.AddCapacityStep(new(1, 29, 29)), "Stop at first stream when it misses target");
 tooSlow.RecalculateSmoothStreams(30);
 Assert(tooSlow.StreamLabel == "0 路", "No stream met the threshold");
@@ -266,6 +677,51 @@ Assert(gpus.Where(g => !g.IsSoftware).All(g => g.DecodeEngineCount >= 1 && g.Enc
 
 var locator = new FfmpegLocator();
 var srcMgr = new SourceMediaManager(locator);
+using (var meter = new PowerTelemetryService())
+{
+    var runner = new BenchmarkRunner(locator, srcMgr, meter);
+    var fullOpts = new BenchOptions { StressTest = true, PipelineMode = BenchPipelineMode.RealPlayback,
+        IncludeEncode = true, IncludeDecode = true, Codecs = ["h264"], Resolutions = ["720p"], Combos = ["420-8"] };
+    var plan = runner.BuildMatrixPlan(arc140vSim, fullOpts);
+    Assert(plan.Count == 3 && plan.Last().Combined, "Full load schedules both single directions before joint measurement");
+    fullOpts.IncludeEncode = fullOpts.IncludeDecode = false;
+    fullOpts.IncludeCombined = true;
+    var joint = runner.BuildMatrixPlan(arc140vSim, fullOpts).Single();
+    Assert(joint.Combined, "Full load allows joint-only selection");
+    joint.Supported = true;
+    joint.State = CellRunState.Supported;
+    joint.PowerSamples.AddRange([10,12,14]);
+    joint.FinalizeDerivedMetrics(CodecCatalog.Combos["420-8"], 5, 30);
+    Assert(joint.Fps == null && joint.PowerAvgW == 12 && joint.PowerMaxW == 14 && joint.PowerNetW == 7,
+        "Full load joint power uses a single sample series and no summed FPS");
+    joint.FullLoad = new(2,3,123.4,234.5,95,90,"测量未稳定",false);
+    var saved = ReportExportService.ExportAll(Path.Combine(Path.GetTempPath(), "codec-joint-" + Guid.NewGuid()),
+        new BenchmarkSessionReport { Target = arc140vSim, Options = fullOpts, Rows = [joint] });
+    Assert(new[] {saved.CsvPath, saved.HtmlPath}.All(p => File.ReadAllText(p).Contains("123.4") &&
+        File.ReadAllText(p).Contains("234.5")), "Full load joint export preserves separate frame rates");
+}
+{
+    double now = 0;
+    int starts = 0, stops = 0;
+    using var win = new FullLoadWindow(true,true,false,false,() => { starts++; return new ActionDisposable(() => stops++); }, _ => {}, () => now);
+    for(int j = 0; j <= 250 && !win.Complete; j++)
+    {
+        now = j / 10.0;
+        win.Observe(true, j * 10 + 10);
+        if(j >= 20) win.Observe(false, (j-20)*20+20);
+    }
+    Assert(win.Complete && win.Stable && Math.Abs(win.Encoded/win.Seconds-100)<2 &&
+        Math.Abs(win.Decoded/win.Seconds-200)<3 && starts==1 && stops==1 && now >= 22,
+        "Full load joint clock excludes staggered startup and samples power once");
+    using var stalled = new FullLoadWindow(true,true,true,false,() => new ActionDisposable(() => {}), _ => {}, () => now);
+    for(int j=0; j<100; j++)
+    {
+        now=j/10.0;
+        stalled.Observe(true, j+1);
+        stalled.Observe(false, Math.Min(20,j+1));
+    }
+    Assert(!stalled.Complete, "Full load joint test rejects a stalled participant");
+}
 var nativeEngine = new NativeMfCodecEngine(srcMgr, locator);
 string nativeVer = nativeEngine.GetVersionInfo();
 Console.WriteLine($"  [INFO] Native DLL status: {nativeVer}");
@@ -307,6 +763,73 @@ unsupportedLeakCell.PowerSamples.AddRange([44.0, 46.0]);
 unsupportedLeakCell.FinalizeDerivedMetrics(CodecCatalog.Combos["444-8"], 26.2);
 Assert(unsupportedLeakCell.Frames == 0 && unsupportedLeakCell.Fps is null && unsupportedLeakCell.PowerAvgW is null && unsupportedLeakCell.PowerNetW is null && unsupportedLeakCell.PsnrDb == 10.6,
     "FinalizeDerivedMetrics clears leaked power/frame fields on unsupported cells while preserving diagnostic PSNR");
+{
+    const string surface = "Output #0, null, to 'pipe:':\n Stream #0:0: Video: wrapped_avframe, qsv(tv, progressive)";
+    var success = FfmpegCodecEngine.EvaluateProbe(0, "frame=8\nprogress=end", surface, 8);
+    Assert(success.State == CellRunState.Supported, "Hardware probe requires a surface and completed frames");
+    foreach (string pix in new[] { "cuda", "d3d11", "dxva2_vld" })
+        Assert(FfmpegCodecEngine.EvaluateProbe(0, "frame=8", surface.Replace("qsv", pix), 8).State == CellRunState.Supported,
+            $"Recognize hardware output surface {pix}");
+    Assert(FfmpegCodecEngine.EvaluateProbe(0, "frame=0", surface, 8).State == CellRunState.Error &&
+        FfmpegCodecEngine.EvaluateProbe(0, "frame=8", "", 8).State == CellRunState.Error &&
+        FfmpegCodecEngine.EvaluateProbe(0, "frame=8", surface.Replace("qsv", "nv12"), 8).State == CellRunState.Error,
+        "Empty output and software fallback never count as hardware verdicts");
+    string qsvLimit = "Error querying IO surface: unsupported (-3)\nDecoding error: Invalid argument";
+    foreach (string diagnostic in new[] { qsvLimit, "Error during QSV decoding.: unsupported (-3)",
+        "Error initializing the MFX video decoder: unsupported (-3)", "Video width 7680 not within range from 48 to 4096",
+        "No valid decoder configuration available", "Unsupported profile" })
+        Assert(FfmpegCodecEngine.DecodeFailure(diagnostic).State == CellRunState.Unsupported,
+            $"Explicit capability rejection: {diagnostic.Split('\n')[0]}");
+    foreach (string diagnostic in new[] { "Invalid argument", "Process timed out (20000 ms)\n" + qsvLimit,
+        "Cannot load nvcuvid.dll", "GPU driver version mismatch", "Error initializing the MFX session",
+        "Error initializing the MFX video decoder: invalid video parameters (-15)",
+        "Device creation failed", "Unknown decoder", "out of memory", "" })
+        Assert(FfmpegCodecEngine.DecodeFailure(diagnostic).State == CellRunState.Error,
+            $"Inconclusive probe remains an error: {diagnostic.Split('\n')[0]}");
+    int calls = 0;
+    var recovered = await FfmpegCodecEngine.VerifyProbeAsync(() =>
+        Task.FromResult(++calls == 1 ? FfmpegCodecEngine.DecodeFailure("Invalid argument") : success), _ => {}, default);
+    Assert(calls == 2 && recovered.State == CellRunState.Supported, "Transient failure is verified once and can recover");
+    calls = 0;
+    var inconclusive = await FfmpegCodecEngine.VerifyProbeAsync(() =>
+    {
+        calls++;
+        throw new IOException("missing tool");
+    }, _ => {}, default);
+    Assert(calls == 2 && inconclusive.State == CellRunState.Error && inconclusive.Reason.Contains("复核"),
+        "Persistent environment failure is bounded and preserves both diagnostics");
+    calls = 0;
+    var rejected = await FfmpegCodecEngine.VerifyProbeAsync(() =>
+    {
+        calls++;
+        return Task.FromResult(FfmpegCodecEngine.DecodeFailure(qsvLimit));
+    }, _ => {}, default);
+    Assert(calls == 1 && rejected.State == CellRunState.Unsupported, "Explicit hardware rejection needs no retry");
+    using var stopProbe = new CancellationTokenSource();
+    calls = 0;
+    try
+    {
+        await FfmpegCodecEngine.VerifyProbeAsync(() =>
+        {
+            calls++;
+            stopProbe.Cancel();
+            return Task.FromResult(FfmpegCodecEngine.DecodeFailure("Invalid argument"));
+        }, _ => {}, stopProbe.Token);
+        Assert(false, "Probe cancellation must propagate");
+    }
+    catch (OperationCanceledException) { Assert(calls == 1, "Cancelled probes are never retried"); }
+}
+
+var downgrade = new BenchCellResult { State = CellRunState.Unsupported, Direction = CodecDirection.Encode,
+    ComboKey = "444-10", FormatMismatch = true, OutputPixelFormat = "yuv444p" };
+Assert(downgrade.SupportLabel == "格式降级" && !downgrade.Supported, "Lower output bit depth is a downgrade, not support");
+downgrade.OutputPixelFormat = "p010le";
+Assert(downgrade.FormatDowngraded, "Recognize chroma downgrade even with equivalent bit depth");
+downgrade.OutputPixelFormat = "";
+Assert(!downgrade.FormatDowngraded && downgrade.SupportLabel == "格式不符", "Missing output format cannot prove a downgrade");
+downgrade.OutputPixelFormat = "yuv420p";
+downgrade.State = CellRunState.Error;
+Assert(!downgrade.FormatDowngraded && downgrade.SupportLabel == "异常", "Error has priority over stale probe metadata");
 var errCell = new BenchCellResult { State = CellRunState.Error, Supported = false };
 Assert(errCell.SupportLabel == "异常", "BenchCellResult.SupportLabel distinguishes Error (异常) from Unsupported (不支持)");
 Assert(PowerTelemetryService.IsWarmupReason("Intel 能量计数器采样预热中") &&
@@ -316,6 +839,15 @@ Assert(PowerTelemetryService.IsWarmupReason("Intel 能量计数器采样预热�
        PowerTelemetryService.IsWarmupReason("等待下一次采样") &&
        !PowerTelemetryService.IsWarmupReason("未找到 NVIDIA 驱动的 NVML 接口"),
     "PowerTelemetryService.IsWarmupReason recognizes Intel IGCL & Windows Energy Meter warmup states");
+Assert(FfmpegLocator.ParseVersionTag("ffmpeg version 9.1-full_build-www.gyan.dev") == "9.1" &&
+       FfmpegLocator.ParseVersionTag("FFmpeg n9.0.2-custom") == "9.0.2" &&
+       FfmpegLocator.ParseVersionTag("FFmpeg 9.0.3") == "9.0.3" &&
+       FfmpegLocator.ParseVersionTag("FFmpeg N-123-gabcdef") == "N-123-gabcdef",
+       "FFmpeg picker uses exact release tags and preserves local build IDs");
+Assert(new[] { "9.0", "9.0.1", "9.0.2", "9.1" }.All(tag =>
+       FfmpegAutoDownloader.AllProfiles.Count(p => p.VersionTag == tag &&
+           p.Sha256?.Length == 64 && p.DownloadUrls.Any(url => url.EndsWith($"ffmpeg-{tag}-full_build.zip"))) == 1),
+       "FFmpeg 9.x choices have matching Windows build URLs and checksums");
 Assert(FfmpegAutoDownloader.GetDownloadUrls().Count >= 3, "FfmpegAutoDownloader exposes multi-mirror official FFmpeg 8.0 URLs");
 Assert(FfmpegAutoDownloader.ParseNvidiaDriverVersion("32.0.15.8278") == 582.78 &&
        FfmpegAutoDownloader.ParseNvidiaDriverVersion("551.86") == 551.86,
@@ -363,9 +895,50 @@ Assert(exportedFiles.Count == 2 && !exportedFiles.Any(f => f!.EndsWith(".xlsx", 
 
 string htmlText = File.ReadAllText(exported.HtmlPath);
 Assert(!htmlText.Contains("均值功耗(W)"), "HTML report hides empty power columns when no power readings exist");
-Assert(htmlText.Contains("99.9 dB"), "HTML report includes 99.9 dB = ∞ legend");
+Assert(!htmlText.Contains("功耗") && !htmlText.Contains("PSNR") && htmlText.Contains("FPS"), "Basic HTML shows FPS without power and auxiliary columns");
+var basicCsv = File.ReadAllText(exported.CsvPath);
+Assert(basicCsv.Contains("FPS") && !basicCsv.Contains("功耗") && basicCsv.Contains("PSNR") && basicCsv.Contains("采样判定") && basicCsv.Contains("采样波动CV"), "Basic CSV includes timing and verification details without power");
 int embeddedImgCount = System.Text.RegularExpressions.Regex.Matches(htmlText, @"<img\s+[^>]*src=""data:image/png;base64,").Count;
 Assert(embeddedImgCount == 1, $"HTML report embeds exactly 1 unified merged dashboard chart image (actual={embeddedImgCount})");
+
+{
+    var incomplete = new BenchmarkSessionReport
+    {
+        Target = new GpuTargetInfo { FullName = "GPU Test", DeviceId = 0x007B, ShortName = "GPU" },
+        CpuModel = "Test, CPU", OsVersion = "Test OS",
+        Rows = [new() { State = CellRunState.Pending }, new() { State = CellRunState.Skipped, Note = "已取消" },
+            new() { State = CellRunState.Error }, new() { State = CellRunState.Unsupported },
+            new() { State = CellRunState.Supported, Supported = true, Fps = 120, RunContext = new CellRunContext() }]
+    };
+    incomplete.Rows[^1].RunContext!.Dispose();
+    var totals = SummaryCalculator.SummarizeDirection(incomplete.Rows);
+    Assert(totals.Total == 2 && totals.Supported == 1 && totals.Valid == 1 &&
+        totals.CompactText.Contains("2 项未完成") && totals.CompactText.Contains("1 项异常"),
+        "Only tested verdicts contribute to basic coverage");
+    var noVerdict = SummaryCalculator.SummarizeDirection(incomplete.Rows.Take(3));
+    Assert(noVerdict.Total == 0 && noVerdict.CompactText.Contains("暂无有效判定") &&
+        SummaryCalculator.ComputePeakRows(incomplete.Rows.Take(3)).All(r => r.Value == "未确认"),
+        "No verdicts do not imply zero hardware support");
+    var partialDir = Path.Combine(tmpOut, "partial");
+    Directory.CreateDirectory(partialDir);
+    var partialCsv = Path.Combine(partialDir, "test.csv");
+    var partialHtml = Path.Combine(partialDir, "test.html");
+    CsvReportWriter.Write(partialCsv, incomplete);
+    HtmlReportWriter.Write(partialHtml, incomplete, null);
+    var lines = File.ReadAllLines(partialCsv);
+    var html = File.ReadAllText(partialHtml);
+    Assert(lines.Length == 6 && lines.Skip(1).Select(l => l.Split(',')[10]).SequenceEqual(
+        new[] { "未测试", "已跳过", "异常", "不支持", "支持" }) && lines.Skip(1).Take(3).All(l => l.Split(',')[11] == ""),
+        "Partial CSV differentiates pending, cancelled, error, unsupported and supported");
+    Assert(lines[0].Contains("GPU完整型号,GPU Device ID,CPU型号,操作系统版本,程序版本,构建编号,供电状态,测试开始时间,测试结束时间") &&
+        lines[5].Contains("GPU Test,0x007B,\"Test, CPU\",Test OS,") && lines[5].Contains(BenchmarkSessionReport.BuildId) &&
+        lines[5].Contains(incomplete.Rows[^1].RunContext!.StartedAt.ToString("O")) &&
+        !lines[1].Contains(incomplete.Rows[^1].RunContext!.StartedAt.ToString("O")),
+        "Basic CSV records escaped metadata and only timestamps attempted cells");
+    Assert(html.Contains("未测试") && html.Contains("已跳过") && html.Contains("0x007B") &&
+        html.Contains("供电状态") && html.Contains(BenchmarkSessionReport.BuildId),
+        "HTML shows incomplete states and device provenance");
+}
 
 // 7. Real end-to-end FFmpeg software decode + encode smoke test (if ffmpeg available)
 if (locator.IsAvailable && !args.Contains("--offline"))
@@ -448,12 +1021,12 @@ if (locator.IsAvailable && !args.Contains("--offline"))
                 $"Native MF Probe rejects HEVC 4:2:2 8/10-bit silent down-conversion on {firstHwGpu.ShortName} ({string.Join("; ", nvHevc422Caps.Select(c => $"{c.ComboKey}:{c.EncodeDetail}"))})");
         }
 
-        // 8B. Live Native D3D11/MF RealPlayback Multi-Stream + VideoProcessor Render + Multi-Encoder E2E check!
-        Console.WriteLine($"  [INFO] Running live Native RealPlayback Multi-Stream Decode+Encode on {firstHwGpu.ShortName} (dec×{firstHwGpu.DecodeEngineCount}/enc×{firstHwGpu.EncodeEngineCount})...");
+        // 8B. Live Native D3D11/MF Realtime Multi-Stream + VideoProcessor Render + Multi-Encoder E2E check!
+        Console.WriteLine($"  [INFO] Running live Native Realtime Multi-Stream Decode+Encode on {firstHwGpu.ShortName} (dec×{firstHwGpu.DecodeEngineCount}/enc×{firstHwGpu.EncodeEngineCount})...");
         var realNativeOpts = new BenchOptions
         {
             EngineMode = BenchEngineMode.NativeD3d11Mf,
-            PipelineMode = BenchPipelineMode.RealPlayback,
+            PipelineMode = BenchPipelineMode.RealtimeCapacity,
             SpeedTier = BenchSpeedTier.Standard,
             TargetStreamFps = 30,
             EnablePowerSampling = true,
@@ -467,10 +1040,10 @@ if (locator.IsAvailable && !args.Contains("--offline"))
         var realNativeRep = await runner.RunSuiteAsync(firstHwGpu, realNativeOpts, realNativePlan, null, null, msg => Console.WriteLine("    " + msg), CancellationToken.None);
         var rnDec = realNativeRep.Rows.First(r => r.Direction == CodecDirection.Decode);
         var rnEnc = realNativeRep.Rows.First(r => r.Direction == CodecDirection.Encode);
-        Assert(rnDec.Supported && rnDec.CapacityPoints.Any(p => p.Streams >= 2) && rnDec.Fps == rnDec.LoadPoints.Max(p => p.Fps) && rnDec.Fps is > 30 && rnDec.SmoothStreamCount is >= 1 && rnDec.Note.Contains("路错峰并发"),
-            $"Live Native RealPlayback Multi-Stream Decode H.264 1080p passed ({rnDec.ConcurrentStreams} streams, {rnDec.Fps:F1} FPS -> {rnDec.SmoothStreamCount}路@30, GPU={rnDec.PowerAvgW?.ToString("F1") ?? "N/A"}W, Pkg={rnDec.PackagePowerAvgW?.ToString("F1") ?? "N/A"}W)");
-        Assert(rnEnc.Supported && rnEnc.CapacityPoints.Any(p => p.Streams >= 2) && rnEnc.Fps == rnEnc.LoadPoints.Max(p => p.Fps) && rnEnc.Fps is > 30 && rnEnc.SmoothStreamCount is >= 1 && rnEnc.Note.Contains("路并发动态上传"),
-            $"Live Native RealPlayback Multi-Stream Encode H.264 1080p passed ({rnEnc.ConcurrentStreams} streams, {rnEnc.Fps:F1} FPS [single={nEncH264.Fps:F1} FPS] -> {rnEnc.SmoothStreamCount}路@30, {rnEnc.BitrateMbps:F2} Mbps)");
+        Assert(rnDec.Supported && rnDec.SmoothStreamCount is >= 1 && rnDec.CapacityPoints.Any(p => p.Streams == rnDec.SmoothStreamCount && p.Meets(30)),
+            $"Live Native Realtime Multi-Stream Decode H.264 1080p passed ({rnDec.ConcurrentStreams} streams, {rnDec.Fps:F1} FPS -> {rnDec.SmoothStreamCount}路@30, GPU={rnDec.PowerAvgW?.ToString("F1") ?? "N/A"}W, Pkg={rnDec.PackagePowerAvgW?.ToString("F1") ?? "N/A"}W)");
+        Assert(rnEnc.Supported && rnEnc.SmoothStreamCount is >= 1 && rnEnc.CapacityPoints.Any(p => p.Streams == rnEnc.SmoothStreamCount && p.Meets(30)),
+            $"Live Native Realtime Multi-Stream Encode H.264 1080p passed ({rnEnc.ConcurrentStreams} streams, {rnEnc.Fps:F1} FPS [single={nEncH264.Fps:F1} FPS] -> {rnEnc.SmoothStreamCount}路@30, {rnEnc.BitrateMbps:F2} Mbps)");
 
         // 9. Live FFmpeg Engine hardware decode (incl. 720p & genuine 12-bit verification!) + VRAM zero-copy encode + RealPlayback multi-stream + fail-closed 8K H.264
         var native12Caps = await nativeEngine.ProbeCapabilitiesAsync(firstHwGpu, ["h264", "hevc", "av1"], ["720p"], ["420-12"], CancellationToken.None);
@@ -514,7 +1087,10 @@ if (locator.IsAvailable && !args.Contains("--offline"))
         var ffAv1 = ffReport.Rows.First(r => r.CodecKey == "av1" && r.ComboKey == "420-8");
         var ffAv1_12 = ffReport.Rows.First(r => r.CodecKey == "av1" && r.ComboKey == "420-12");
         Assert(ffH264.Supported && ffH264.Fps is > 30 && ffH264.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode H.264 720p 4:2:0 passed on {ffHwGpu.ShortName} ({ffH264.Fps:F1} FPS, PSNR={ffH264.PsnrDb:F1} dB)");
-        Assert(!ffH264_12.Supported && ffH264_12.State == CellRunState.Unsupported, "Live FFmpeg HW Decode H.264 720p 12-bit cleanly marked Unsupported (not Error)");
+        Assert(ffH264_12.Supported ? ffH264_12.Fps > 0 :
+            ffH264_12.State == CellRunState.Error && !string.IsNullOrEmpty(ffH264_12.Note) ||
+            ffH264_12.State == CellRunState.Unsupported && !ffH264_12.Note.Contains("缺少"),
+            "Live H.264 12-bit missing samples cannot be reported as hardware rejection");
         if (FfCapDec("hevc", "444-8"))
             Assert(ffHevc444.Supported && ffHevc444.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode HEVC 720p 4:4:4 passed ({ffHevc444.Fps:F1} FPS, PSNR={ffHevc444.PsnrDb:F1} dB)");
         else
@@ -575,11 +1151,11 @@ if (locator.IsAvailable && !args.Contains("--offline"))
                 $"Fix 4 live: Steady-state power scope opened once and disposed once (opens={scopeOpens}, disposes={scopeDisposes})");
         }
 
-        // Live FFmpeg RealPlayback Multi-Stream Decode + Encode verification on ffHwGpu!
+        // Live FFmpeg Realtime Multi-Stream Decode + Encode verification on ffHwGpu!
         var ffRealOpts = new BenchOptions
         {
             EngineMode = BenchEngineMode.Ffmpeg,
-            PipelineMode = BenchPipelineMode.RealPlayback,
+            PipelineMode = BenchPipelineMode.RealtimeCapacity,
             SpeedTier = BenchSpeedTier.Standard,
             TargetStreamFps = 30,
             EnablePowerSampling = true,
@@ -592,13 +1168,13 @@ if (locator.IsAvailable && !args.Contains("--offline"))
         var ffRealPlan = runner.BuildMatrixPlan(ffHwGpu, ffRealOpts);
         var ffRealRep = await runner.RunSuiteAsync(ffHwGpu, ffRealOpts, ffRealPlan, null, null, msg => Console.WriteLine("    " + msg), CancellationToken.None);
         var ffRealDec = ffRealRep.Rows.First(r => r.Direction == CodecDirection.Decode);
-        Assert(ffRealDec.Supported && ffRealDec.CapacityPoints.Any(p => p.Streams >= 2) && ffRealDec.Fps == ffRealDec.LoadPoints.Max(p => p.Fps) && ffRealDec.Fps is > 30 && ffRealDec.SmoothStreamCount is >= 1,
-            $"Live FFmpeg RealPlayback Multi-Stream Decode H.264 720p passed on {ffHwGpu.ShortName} ({ffRealDec.ConcurrentStreams} streams, {ffRealDec.Fps:F1} FPS -> {ffRealDec.SmoothStreamCount}路@30)");
+        Assert(ffRealDec.Supported && ffRealDec.SmoothStreamCount is >= 1 && ffRealDec.CapacityPoints.Any(p => p.Streams == ffRealDec.SmoothStreamCount && p.Meets(30)),
+            $"Live FFmpeg Realtime Multi-Stream Decode H.264 720p passed on {ffHwGpu.ShortName} ({ffRealDec.ConcurrentStreams} streams, {ffRealDec.Fps:F1} FPS -> {ffRealDec.SmoothStreamCount}路@30)");
         if (ffRealOpts.IncludeEncode)
         {
             var ffRealEnc = ffRealRep.Rows.First(r => r.Direction == CodecDirection.Encode);
-            Assert(ffRealEnc.Supported && ffRealEnc.CapacityPoints.Any(p => p.Streams >= 2) && ffRealEnc.Fps == ffRealEnc.LoadPoints.Max(p => p.Fps) && ffRealEnc.Fps is > 30 && ffRealEnc.SmoothStreamCount is >= 1,
-                $"Live FFmpeg RealPlayback Multi-Stream Encode H.264 720p passed on {ffHwGpu.ShortName} ({ffRealEnc.ConcurrentStreams} streams, {ffRealEnc.Fps:F1} FPS -> {ffRealEnc.SmoothStreamCount}路@30)");
+            Assert(ffRealEnc.Supported && ffRealEnc.SmoothStreamCount is >= 1 && ffRealEnc.CapacityPoints.Any(p => p.Streams == ffRealEnc.SmoothStreamCount && p.Meets(30)),
+                $"Live FFmpeg Realtime Multi-Stream Encode H.264 720p passed on {ffHwGpu.ShortName} ({ffRealEnc.ConcurrentStreams} streams, {ffRealEnc.Fps:F1} FPS -> {ffRealEnc.SmoothStreamCount}路@30)");
         }
 
         // Opt 2 + Fix 2 live check: Cold-cache PreCheckDecodeCellAsync prunes unsupported formats & 8K H.264 with 0 full-res sources generated

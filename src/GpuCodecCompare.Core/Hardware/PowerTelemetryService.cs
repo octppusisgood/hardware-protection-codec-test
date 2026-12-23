@@ -46,7 +46,7 @@ public sealed class PowerTelemetryService : IDisposable
     }
 
     public async Task<(double? IdleWatts, string Source, string Reason)> MeasureIdleBaselineAsync(
-        GpuTargetInfo target, bool enabled, CancellationToken ct, bool precise = false)
+        GpuTargetInfo target, bool enabled, CancellationToken ct, bool precise = false, int minimumSeconds = 0)
     {
         if (!enabled)
             return (null, "", "功耗采样已关闭");
@@ -66,7 +66,7 @@ public sealed class PowerTelemetryService : IDisposable
             string source = first.Available ? first.Source : "";
             string lastReason = first.Reason ?? "";
 
-            var idle = new SteadyMeasurement(precise, watchPower: true, watchFrames: false);
+            var idle = new SteadyMeasurement(precise, watchPower: true, watchFrames: false) { MinimumSeconds = minimumSeconds };
             var timer = System.Diagnostics.Stopwatch.StartNew();
             while (!idle.Complete)
             {
@@ -126,6 +126,8 @@ public sealed class PowerTelemetryService : IDisposable
             try
             {
                 var monitor = new MultiGpuEngineMonitor();
+                var encUsage = new List<double>();
+                var decUsage = new List<double>();
                 int usageCount = 0;
                 double usageSum = 0;
                 var luid = round.Target.LuidString;
@@ -142,18 +144,41 @@ public sealed class PowerTelemetryService : IDisposable
                         live.DecodePercent = snap.DecodePercent;
                         live.EncodeAvailable = snap.EncodeAvailable;
                         live.EncodePercent = snap.EncodePercent;
-                        bool decode = round.Direction == CodecDirection.Decode;
-                        var loads = decode ? snap.DecodeLoads : snap.EncodeLoads;
-                        if (loads.Length < Math.Max(1, round.HwEngineCount))
+                        if (round.StressTest)
                         {
-                            usageSum = 0;
-                            usageCount = 0;
-                            round.EngineUsage = null;
+                            static double? AverageMinimum(IEnumerable<double> loads, int expected, List<double> samples)
+                            {
+                                var values = loads.ToArray();
+                                if (values.Length < expected || values.Any(v => !double.IsFinite(v) || v < 0))
+                                {
+                                    samples.Clear();
+                                    return null;
+                                }
+                                samples.Add(values.Min());
+                                return samples.Count >= 4 ? Math.Round(samples.Skip(1).Average(), 1) : null;
+                            }
+                            if (round.Direction != CodecDirection.Decode)
+                                round.EncodeUsage = AverageMinimum(snap.EncodeLoads.Select(x => (double)x), Math.Max(1, round.Target.EncodeEngineCount), encUsage);
+                            if (round.Direction != CodecDirection.Encode)
+                                round.DecodeUsage = AverageMinimum(snap.DecodeLoads.Select(x => (double)x), Math.Max(1, round.Target.DecodeEngineCount), decUsage);
+                            round.EngineUsage = round.Combined
+                                ? round.EncodeUsage is double e && round.DecodeUsage is double d ? Math.Min(e, d) : null
+                                : round.EncodeUsage ?? round.DecodeUsage;
                         }
-                        else if (++usageCount > 1)
+                        else if (!round.IsBasic)
                         {
-                            usageSum += loads.Min();
-                            if (usageCount >= 4) round.EngineUsage = Math.Round(usageSum / (usageCount - 1), 1);
+                            var loads = round.Direction == CodecDirection.Decode ? snap.DecodeLoads : snap.EncodeLoads;
+                            if (loads.Length < Math.Max(1, round.HwEngineCount))
+                            {
+                                usageSum = 0;
+                                usageCount = 0;
+                                round.EngineUsage = null;
+                            }
+                            else if (++usageCount > 1)
+                            {
+                                usageSum += loads.Min();
+                                if (usageCount >= 4) round.EngineUsage = Math.Round(usageSum / (usageCount - 1), 1);
+                            }
                         }
                     }
                     if (!readWatts)

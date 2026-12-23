@@ -6,6 +6,23 @@ namespace GpuCodecCompare.Core.Engines;
 
 public sealed class FfmpegLocator
 {
+    private readonly Dictionary<string, string> _knownPaths = new(StringComparer.OrdinalIgnoreCase);
+    public IEnumerable<string> KnownVersions => _knownPaths.Where(p => File.Exists(p.Value)).Select(p => p.Key);
+    public string? CurrentVersionTag => IsAvailable ? ParseVersionTag(VersionSummary) : null;
+
+    public static string? ParseVersionTag(string? summary)
+    {
+        if (string.IsNullOrWhiteSpace(summary)) return null;
+        var token = Regex.Match(summary, @"^(?:ffmpeg\s+(?:version\s+)?)?(\S+)", RegexOptions.IgnoreCase).Groups[1].Value;
+        var release = Regex.Match(token, @"^n?(\d+\.\d+(?:\.\d+)?)(?=$|[-+_])", RegexOptions.IgnoreCase);
+        return release.Success ? release.Groups[1].Value : token;
+    }
+
+    private void RememberBinary()
+    {
+        if (HasCompleteToolchain && CurrentVersionTag is string tag) _knownPaths[tag] = FfmpegPath!;
+    }
+
     public string? FfmpegPath { get; private set; }
     public string? FfprobePath { get; private set; }
     public string VersionSummary { get; private set; } = "未检测到 FFmpeg";
@@ -24,12 +41,27 @@ public sealed class FfmpegLocator
     public FfmpegLocator(string? appBaseDir = null)
     {
         Locate(appBaseDir);
+        // A bundled installation can win automatic selection. Keep the system copy selectable too.
+        foreach (string entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+        {
+            string folder = entry.Trim().Trim('"');
+            if (!Path.IsPathFullyQualified(folder)) continue;
+            string exe = Path.Combine(folder, "ffmpeg.exe");
+            if (!File.Exists(exe) || !File.Exists(Path.Combine(folder, "ffprobe.exe"))) continue;
+            if (string.Equals(exe, FfmpegPath, StringComparison.OrdinalIgnoreCase)) break;
+            var (ok, version, _) = InspectBinary(exe);
+            if (ok && ParseVersionTag(version) is string tag) _knownPaths.TryAdd(tag, exe);
+            break;
+        }
     }
 
     public void Locate(string? appBaseDir = null) => LocateForTarget(null, appBaseDir);
 
     public string? FindInstalledProfileBinary(string versionTag, string? appBaseDir = null)
     {
+        if (_knownPaths.TryGetValue(versionTag, out var known) && File.Exists(known)
+            && File.Exists(Path.Combine(Path.GetDirectoryName(known)!, "ffprobe.exe"))) return known;
+        if (!Regex.IsMatch(versionTag, @"^\d+\.\d+(?:\.\d+)?$")) return null;
         string baseDir = appBaseDir ?? AppContext.BaseDirectory;
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var dirs = new List<string>
@@ -53,9 +85,14 @@ public sealed class FfmpegLocator
     public bool TryUseInstalledVersion(FfmpegVersionProfile profile, GpuTargetInfo? target = null, string? appBaseDir = null)
     {
         string? exe = FindInstalledProfileBinary(profile.VersionTag, appBaseDir);
-        if (string.IsNullOrEmpty(exe)) return false;
+        return exe != null && TryUseBinary(profile, exe, target);
+    }
+
+    internal bool TryUseBinary(FfmpegVersionProfile profile, string exe, GpuTargetInfo? target)
+    {
         var (ok, verSummary, major) = InspectBinary(exe);
-        if (!ok) return false;
+        if (!ok || !string.Equals(ParseVersionTag(verSummary), profile.VersionTag, StringComparison.OrdinalIgnoreCase))
+            return false;
         string probe = Path.Combine(Path.GetDirectoryName(exe)!, "ffprobe.exe");
         if (!File.Exists(probe)) return false;
 
@@ -69,6 +106,7 @@ public sealed class FfmpegLocator
         VersionSummary = verSummary;
         ShortVersionLabel = BuildShortLabel(verSummary);
         DetectedMajorVersion = major;
+        RememberBinary();
         IsCompatibleWithTarget = IsVersionCompatible(major, MaxCompatibleMajor);
         string drvText = TargetNvidiaDriverVersion.HasValue ? $"{TargetNvidiaDriverVersion:F2}" : "当前版本";
         IncompatibilityReason = IsCompatibleWithTarget
@@ -182,6 +220,7 @@ public sealed class FfmpegLocator
                 VersionSummary = verSummary;
                 ShortVersionLabel = BuildShortLabel(verSummary);
                 DetectedMajorVersion = major;
+                RememberBinary();
                 IsCompatibleWithTarget = true;
                 IncompatibilityReason = "";
                 return;
@@ -209,6 +248,7 @@ public sealed class FfmpegLocator
             VersionSummary = firstIncompatibleVer;
             ShortVersionLabel = BuildShortLabel(firstIncompatibleVer);
             DetectedMajorVersion = firstIncompatibleMajor;
+            RememberBinary();
             IsCompatibleWithTarget = false;
             string drvText = TargetNvidiaDriverVersion.HasValue ? $"{TargetNvidiaDriverVersion:F2}" : "当前版本";
             IncompatibilityReason = $"本机检测到 {ShortVersionLabel}，与 NVIDIA 驱动 {drvText} 不兼容（建议下载 FFmpeg {RecommendedProfile.VersionTag}）";
@@ -253,8 +293,7 @@ public sealed class FfmpegLocator
     private static string BuildShortLabel(string versionSummary)
     {
         if (string.IsNullOrWhiteSpace(versionSummary)) return "FFmpeg";
-        var m = Regex.Match(versionSummary, @"FFmpeg\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)", RegexOptions.IgnoreCase);
-        return m.Success ? $"FFmpeg {m.Groups[1].Value}" : versionSummary;
+        return $"FFmpeg {ParseVersionTag(versionSummary)}";
     }
 
     private static void AddVersionedSubdirs(List<string> candidates, string ffmpegRoot)

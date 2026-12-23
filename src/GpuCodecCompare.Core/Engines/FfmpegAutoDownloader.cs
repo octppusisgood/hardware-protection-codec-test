@@ -24,6 +24,21 @@ public static class FfmpegAutoDownloader
 {
     public const string DefaultSha256 = "48ca5e824d2660a94f89fd55287b7c35129b55bbe680c4330efeed5269c4820f";
 
+    private static FfmpegVersionProfile Release9(string version, long asset, string sha256) =>
+        new(version, 9, 610.00, "NVENC", [
+            $"https://github.com/GyanD/codexffmpeg/releases/download/{version}/ffmpeg-{version}-full_build.zip",
+            $"https://api.github.com/repos/GyanD/codexffmpeg/releases/assets/{asset}"
+        ], sha256);
+
+    public static readonly FfmpegVersionProfile Profile91 = Release9("9.1", 770807294,
+        "f9a83be8f97b8989a223a15e4af234accd0842bacf7c126af5a3aae759785e48");
+    public static readonly FfmpegVersionProfile Profile902 = Release9("9.0.2", 576200790,
+        "759d0a9831c436a0eb331ad36f236c06cb04aaa0005da46571f0e9d3d9206f6b");
+    public static readonly FfmpegVersionProfile Profile901 = Release9("9.0.1", 511432320,
+        "2e8e28af97c2ae338ccef92e36da9b2a4cd21d0cad9dde093545606cb07f5b00");
+    public static readonly FfmpegVersionProfile Profile90 = Release9("9.0", 501168599,
+        "f42f0c4b04eae3ac918707ff66e3e0ff0cee527bfa6d322624d4bc1160d5055e");
+
     public static readonly FfmpegVersionProfile Profile80 = new(
         VersionTag: "8.0",
         MaxCompatibleMajor: 8,
@@ -72,6 +87,7 @@ public static class FfmpegAutoDownloader
 
     public static readonly IReadOnlyList<FfmpegVersionProfile> AllProfiles =
     [
+        Profile91, Profile902, Profile901, Profile90,
         Profile80,
         Profile71,
         Profile61,
@@ -283,21 +299,8 @@ public static class FfmpegAutoDownloader
                 File.Copy(file, Path.Combine(destBinDir, Path.GetFileName(file)), overwrite: true);
             }
 
-            if (profileOverride != null)
-            {
-                if (!locator.TryUseInstalledVersion(profile, target))
-                {
-                    if (target != null) locator.LocateForTarget(target);
-                    else locator.Locate();
-                }
-            }
-            else if (target != null) locator.LocateForTarget(target);
-            else locator.Locate();
-
-            if (!locator.IsAvailable)
-            {
-                return (false, "解压完成但未能验证 ffmpeg.exe 可执行，请检查杀毒软件拦截");
-            }
+            if (!locator.TryUseBinary(profile, Path.Combine(destBinDir, "ffmpeg.exe"), target))
+                return (false, $"下载的程序未通过 FFmpeg {profile.VersionTag} 版本检查，未切换。");
 
             progress?.Report(new FfmpegDownloadProgress($"FFmpeg 已就绪 ({locator.VersionSummary})", 100, 100));
             log?.Invoke($"FFmpeg {profile.VersionTag} 自动安装完成: {locator.FfmpegPath} ({locator.VersionSummary})");

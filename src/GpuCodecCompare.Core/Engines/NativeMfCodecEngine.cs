@@ -194,6 +194,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         {
             IDisposable? sampler = null;
             long? minFrames = null;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             NativeInterop.MeasurementObserver observer = (phase, frames, seconds) =>
             {
                 // Never let a telemetry exception unwind through native worker code.
@@ -201,17 +202,21 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 {
                     if (phase == 3)
                     {
-                        if (ct.IsCancellationRequested || cell.Measurement.Observe(seconds, frames)) return 1;
+                        if (ct.IsCancellationRequested || cell.Measurement.Observe(seconds, frames, realtimeMinimum: minFrames)) return 1;
                         return cell.Measurement.RestartRequested ? 2 : 0;
                     }
-                    if (phase == 1) sampler = beginSteadyPowerScope?.Invoke();
+                    if (phase == 1)
+                    {
+                        if (cell.IsBasic) cell.Measurement.WarmupSeconds ??= clock.Elapsed.TotalSeconds;
+                        sampler = beginSteadyPowerScope?.Invoke();
+                    }
                     if (phase == 0)
                     {
                         sampler?.Dispose();
                         sampler = null;
                         if (cell.Measurement.RestartRequested) cell.Measurement.Restart();
                     }
-                    if (phase == 2) minFrames = frames;
+                    if (phase == 2 || phase == 4) minFrames = frames;
                 }
                 catch (Exception ex)
                 {
@@ -224,11 +229,18 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
             NativeInterop.NativeSetMeasurementObserver(observer);
             try
             {
+                if (cell.Measurement.RealtimeFps is int fps) NativeInterop.NativeSetRealtimeFps(fps);
                 using var registration = ct.Register(() => NativeInterop.NativeRequestStop(1));
                 var result = nativeCall();
                 ct.ThrowIfCancellationRequested();
                 if (minFrames.HasValue && result.ElapsedSec > 0)
-                    cell.SlowestFps = minFrames.Value / result.ElapsedSec;
+                    cell.SlowestFps = cell.Measurement.MinimumRate(minFrames.Value, result.ElapsedSec);
+                if (cell.IsRealtime && cell.Measurement.Complete && result.ActiveStreams > 0)
+                {
+                    result.Frames = (int)cell.Measurement.CountedFrames(result.Frames, result.ActiveStreams);
+                    result.ElapsedSec = cell.Measurement.CountedSeconds(result.ElapsedSec);
+                    result.Fps = result.Frames / result.ElapsedSec;
+                }
                 return result;
             }
             finally
@@ -270,11 +282,13 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         int targetStreams = options.ResolveConcurrentStreams(cell.Target, CodecDirection.Decode, cell.Width, cell.Height);
         int pipeMode = options.PipelineMode switch
         {
-            BenchPipelineMode.RealPlayback => NativeInterop.PipeRealPlayback,
+            BenchPipelineMode.Basic when options.IsBasic => options.CodecScope ? NativeInterop.PipeGpuOnly : NativeInterop.PipePlatform,
+            BenchPipelineMode.Basic => NativeInterop.PipeRealPlayback,
+            BenchPipelineMode.RealPlayback or BenchPipelineMode.RealtimeCapacity => NativeInterop.PipeRealPlayback,
             BenchPipelineMode.Platform => NativeInterop.PipePlatform,
             _ => NativeInterop.PipeGpuOnly
         };
-        double warmupSec = options.PipelineMode == BenchPipelineMode.RealPlayback
+        double warmupSec = options.IsBasic || options.IsMultiStreamPipeline
             ? options.WarmupDurationSeconds
             : (options.EnablePowerSampling ? 1.5 : 0.45);
 
@@ -290,7 +304,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 Height = cell.Height,
                 Chroma = NativeInterop.ToNativeChroma(combo.ChromaKey),
                 BitDepth = combo.BitDepth,
-                ZeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly || options.IsLoadRound ? 1 : 0,
+                ZeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly || options.CodecScope || (options.IsLoadRound && !cell.IsRealtime && !cell.StressTest) ? 1 : 0,
                 QuickCheckOnly = 0,
                 DumpRawFrames = 4,
                 PipelineMode = pipeMode,
@@ -335,6 +349,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         cell.ElapsedSeconds = Math.Round(nativeRes.ElapsedSec, 2);
         cell.Fps = Math.Round(nativeRes.Fps, 1);
         cell.Note = decNote;
+        cell.DataPath = decNote;
 
         // In-process in-memory/GPU PSNR result computed directly by GpuCodecNative.dll (zero .raw disk files)
         if (nativeRes.PsnrVerified != 0)
@@ -374,11 +389,13 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         int targetStreams = options.ResolveConcurrentStreams(cell.Target, CodecDirection.Encode, cell.Width, cell.Height);
         int pipeMode = options.PipelineMode switch
         {
-            BenchPipelineMode.RealPlayback => NativeInterop.PipeRealPlayback,
+            BenchPipelineMode.Basic when options.IsBasic => options.CodecScope ? NativeInterop.PipeGpuOnly : NativeInterop.PipePlatform,
+            BenchPipelineMode.Basic => NativeInterop.PipeRealPlayback,
+            BenchPipelineMode.RealPlayback or BenchPipelineMode.RealtimeCapacity => NativeInterop.PipeRealPlayback,
             BenchPipelineMode.Platform => NativeInterop.PipePlatform,
             _ => NativeInterop.PipeGpuOnly
         };
-        double warmupSec = options.PipelineMode == BenchPipelineMode.RealPlayback
+        double warmupSec = options.IsBasic || options.IsMultiStreamPipeline
             ? options.WarmupDurationSeconds
             : (options.EnablePowerSampling ? 1.5 : 0.45);
 
@@ -395,7 +412,7 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
                 Fps = options.SourceFps,
                 Chroma = NativeInterop.ToNativeChroma(combo.ChromaKey),
                 BitDepth = combo.BitDepth,
-                ZeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly || options.IsLoadRound ? 1 : 0,
+                ZeroCopy = options.PipelineMode == BenchPipelineMode.GpuOnly || options.CodecScope || (options.IsLoadRound && !cell.IsRealtime && !cell.StressTest) ? 1 : 0,
                 UniformBitrate = options.UniformBitrate ? 1 : 0,
                 TargetBitrateBps = CodecCatalog.GetTargetBitrateBps(cell.Width, cell.Height, cell.ComboKey),
                 Quality = options.Quality,
@@ -453,6 +470,8 @@ public sealed class NativeMfCodecEngine : ICodecBenchEngine
         cell.Fps = Math.Round(nativeRes.Fps, 1);
         cell.BitrateMbps = nativeRes.BitrateMbps > 0 ? Math.Round(nativeRes.BitrateMbps, 2) : null;
         cell.PsnrDb = verifiedPsnr.HasValue ? Math.Round(verifiedPsnr.Value, 1) : null;
+        cell.DataPath = note;
+        cell.OutputPixelFormat = combo.FfmpegPixFmt;
         note = $"实测输出 {combo.FfmpegPixFmt} · {note}";
         if (cell.BitrateMbps.HasValue) note = $"{note} · 码率 {cell.BitrateMbps:F2}Mbps";
         if (cell.PsnrDb.HasValue) note = $"{note} · PSNR {cell.PsnrDb:F1}dB";

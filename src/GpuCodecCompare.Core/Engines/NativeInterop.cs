@@ -116,6 +116,9 @@ internal static class NativeInterop
     internal delegate int MeasurementObserver(int phase, long frames, double seconds);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void NativeSetRealtimeFps(int fps);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void NativeSetMeasurementObserver(MeasurementObserver? observer);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]

@@ -50,6 +50,7 @@ public static class PngChartRenderer
         var dirs = new List<CodecDirection>();
         if (report.Rows.Any(r => r.Direction == CodecDirection.Decode)) dirs.Add(CodecDirection.Decode);
         if (report.Rows.Any(r => r.Direction == CodecDirection.Encode)) dirs.Add(CodecDirection.Encode);
+        if (report.Rows.Any(r => r.Combined)) dirs.Add(CodecDirection.Combined);
 
         var codecs = report.Options.Codecs.Count > 0
             ? report.Options.Codecs.Where(c => report.Rows.Any(r => r.CodecKey == c)).ToList()
@@ -67,7 +68,7 @@ public static class PngChartRenderer
         var rowSpecs = new List<(CodecDirection Dir, string CodecKey, string RowLabel)>();
         foreach (var d in dirs)
         {
-            string dLabel = d == CodecDirection.Decode ? "解码" : "编码";
+            string dLabel = d == CodecDirection.Combined ? "编解码同时满载" : (d == CodecDirection.Decode ? "解码" : "编码") + (report.Options.StressTest ? "满载" : "");
             foreach (var c in codecs)
             {
                 string title = CodecCatalog.Codecs.TryGetValue(c, out var desc) ? desc.DisplayName : c;
@@ -106,8 +107,8 @@ public static class PngChartRenderer
         // Bar chart rows (FPS + optional Power)
         var decFps = BuildBarItems(report, CodecDirection.Decode, r => r.Fps);
         var encFps = BuildBarItems(report, CodecDirection.Encode, r => r.Fps);
-        var decPwr = BuildBarItems(report, CodecDirection.Decode, r => r.PowerAvgW);
-        var encPwr = BuildBarItems(report, CodecDirection.Encode, r => r.PowerAvgW);
+        var decPwr = BuildBarItems(report, CodecDirection.Decode, r => report.Options.IsBasic ? null : r.PowerAvgW);
+        var encPwr = BuildBarItems(report, CodecDirection.Encode, r => report.Options.IsBasic ? null : r.PowerAvgW);
 
         var chartRows = new List<List<(string Title, string Unit, Color Color, List<BarItem> Items)>>();
         var fpsRow = new List<(string, string, Color, List<BarItem>)>();
@@ -181,7 +182,7 @@ public static class PngChartRenderer
         Func<BenchCellResult, double?> selector)
     {
         return report.Rows
-            .Where(r => r.Direction == dir && r.Supported && selector(r) is > 0)
+            .Where(r => r.Direction == dir && r.Supported && !r.BelowTarget && selector(r) is > 0)
             .Select(r => new BarItem($"{r.CodecTitle} {r.ResolutionName} {r.BitLabel} {r.ChromaLabel}", selector(r)!.Value))
             .ToList();
     }
@@ -212,6 +213,8 @@ public static class PngChartRenderer
         var supBg = BrushOf(14, 52, 37);
         var supFg = BrushOf(74, 222, 128);
         var supUnitFg = BrushOf(134, 239, 172);
+        var downgradeBg = BrushOf(153, 64, 8);
+        var downgradeFg = BrushOf(255, 237, 213);
         var unsupBg = BrushOf(56, 21, 33);
         var unsupFg = BrushOf(248, 113, 113);
         var errBg = BrushOf(46, 34, 16);
@@ -236,7 +239,8 @@ public static class PngChartRenderer
 
         string modeShort = report.Options.PipelineMode switch
         {
-            BenchPipelineMode.RealPlayback => report.Options.PipelineModeLabel,
+            BenchPipelineMode.Basic => report.Options.PipelineModeLabel,
+            BenchPipelineMode.RealPlayback or BenchPipelineMode.RealtimeCapacity => report.Options.PipelineModeLabel,
             BenchPipelineMode.GpuOnly => "单流硬件性能 (优先使用显存零拷贝)",
             _ => "单流平台性能 (内存回传/喂帧)"
         };
@@ -294,20 +298,35 @@ public static class PngChartRenderer
                 var cellRect = new Rect(cx + 1, ry + 1, cellW - 2, rowH - 2);
                 cellLookup.TryGetValue($"{dir}|{codecKey}|{res}|{cb}", out var cell);
 
-                if (cell == null || cell.State == CellRunState.Pending || cell.State == CellRunState.Skipped)
+                if (cell == null || cell.State is CellRunState.Pending or CellRunState.Skipped or CellRunState.Running)
                 {
                     dc.DrawRectangle(pendBg, null, cellRect);
-                    DrawTextInRect(dc, "未测", YaHeiBold, 12, textMuted, cellRect, TextAlignment.Center);
+                    DrawTextInRect(dc, cell?.SupportLabel ?? "未测试", YaHeiBold, 12, textMuted, cellRect, TextAlignment.Center);
                 }
                 else if (cell.State == CellRunState.Error)
                 {
                     dc.DrawRectangle(errBg, errBorderPen, cellRect);
                     DrawTextInRect(dc, "异常", YaHeiBold, 12, errFg, cellRect, TextAlignment.Center);
                 }
+                else if (cell.BelowTarget)
+                {
+                    dc.DrawRectangle(BrushOf(255, 218, 85), null, cellRect);
+                    DrawTextInRect(dc, cell.SingleRateLabel, YaHeiBold, 12, BrushOf(51, 38, 0), cellRect, TextAlignment.Center);
+                }
                 else if (cell.Supported)
                 {
                     dc.DrawRectangle(supBg, null, cellRect);
-                    if (cell.Fps is > 0)
+                    if (cell.Combined && cell.FullLoad is { } joint)
+                    {
+                        DrawTextInRect(dc, $"编 {joint.EncodeFps:F1}{cell.LoadMarker}", YaHeiBold, 12, supFg, new Rect(cx + 1, ry + 3, cellW - 2, 22), TextAlignment.Center);
+                        DrawTextInRect(dc, $"解 {joint.DecodeFps:F1}", YaHeiBold, 12, supFg, new Rect(cx + 1, ry + 25, cellW - 2, 19), TextAlignment.Center);
+                        DrawTextInRect(dc, cell.PowerLabel, YaHeiRegular, 11, supUnitFg, new Rect(cx + 1, ry + 44, cellW - 2, 18), TextAlignment.Center);
+                    }
+                    else if (cell.IsBasic && cell.Fps is > 0)
+                    {
+                        DrawTextInRect(dc, $"{cell.Fps:F1} FPS{cell.LoadMarker}", YaHeiBold, 14, supFg, cellRect, TextAlignment.Center);
+                    }
+                    else if (cell.Fps is > 0)
                     {
                         DrawTextInRect(dc, cell.StreamLabel, YaHeiBold, 15, supFg,
                             new Rect(cx + 1, ry + 3, cellW - 2, 22), TextAlignment.Center);
@@ -323,8 +342,9 @@ public static class PngChartRenderer
                 }
                 else
                 {
-                    dc.DrawRectangle(unsupBg, null, cellRect);
-                    DrawTextInRect(dc, "不支持", YaHeiBold, 12, unsupFg, cellRect, TextAlignment.Center);
+                    bool downgraded = cell.FormatDowngraded;
+                    dc.DrawRectangle(downgraded ? downgradeBg : unsupBg, null, cellRect);
+                    DrawTextInRect(dc, cell.SupportLabel, YaHeiBold, 12, downgraded ? downgradeFg : unsupFg, cellRect, TextAlignment.Center);
                 }
 
                 dc.DrawRectangle(null, gridPen, new Rect(cx, ry, cellW, rowH));
@@ -351,10 +371,18 @@ public static class PngChartRenderer
         dc.DrawRectangle(errBg, errBorderPen, new Rect(tx + 234, fy + 4, 12, 12));
         DrawTextInRect(dc, "异常 / 缺素材", YaHeiRegular, 11.5, textSecondary, new Rect(tx + 252, fy, 110, 22), TextAlignment.Left);
 
+        int footerStart = 370;
+        if (report.Rows.Any(r => r.FormatDowngraded))
+        {
+            dc.DrawRectangle(downgradeBg, null, new Rect(tx + 364, fy + 4, 12, 12));
+            DrawTextInRect(dc, "格式降级", YaHeiRegular, 11.5, textSecondary, new Rect(tx + 382, fy, 70, 22), TextAlignment.Left);
+            footerStart = 460;
+        }
+
         string rightFoot = string.IsNullOrWhiteSpace(report.CpuModel)
             ? "硬件保护协会 GPU 编解码全格式评测工具"
             : $"CPU: {report.CpuModel}  |  硬件保护协会 GPU 编解码全格式评测工具";
-        DrawTextInRect(dc, rightFoot, YaHeiRegular, 11.5, textMuted, new Rect(tx + 370, fy, Math.Max(100, tableW - 370), 22), TextAlignment.Right);
+        DrawTextInRect(dc, rightFoot, YaHeiRegular, 11.5, textMuted, new Rect(tx + footerStart, fy, Math.Max(100, tableW - footerStart), 22), TextAlignment.Right);
     }
 
     private static void DrawDarkBarPanel(
