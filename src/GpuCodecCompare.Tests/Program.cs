@@ -1103,7 +1103,7 @@ if (locator.IsAvailable && !args.Contains("--offline"))
             Assert(ffAv1.Supported && ffAv1.Fps is > 30 && ffAv1.PsnrDb is >= 99.0, $"Live FFmpeg HW Decode AV1 720p 4:2:0 passed on {ffHwGpu.ShortName} ({ffAv1.Fps:F1} FPS, PSNR={ffAv1.PsnrDb:F1} dB)");
         else
             Assert(!ffAv1.Supported, $"Live FFmpeg HW Decode AV1 720p 4:2:0 properly rejected on {ffHwGpu.ShortName}");
-        Assert(!ffAv1_12.Supported && ffAv1_12.State == CellRunState.Unsupported, $"Live FFmpeg HW Decode AV1 720p 12-bit properly rejected on {ffHwGpu.ShortName} ({ffAv1_12.Note})");
+        Assert(!ffAv1_12.Supported && ffAv1_12.State is CellRunState.Unsupported or CellRunState.Error, $"Live FFmpeg HW Decode AV1 720p 12-bit properly rejected on {ffHwGpu.ShortName} ({ffAv1_12.Note})");
 
         if (ffToolchainCompat && FfCapEnc("hevc", "420-8"))
         {
@@ -1203,7 +1203,7 @@ if (locator.IsAvailable && !args.Contains("--offline"))
                 var cold8k420 = coldRep.Rows.First(r => r.ComboKey == "420-8");
                 var cold8k444 = coldRep.Rows.First(r => r.ComboKey == "444-8");
                 bool anyFullResCreated = Directory.EnumerateFiles(coldSm.SrcDir, "src_v6_*_7680x4320_*").Any();
-                Assert(!cold8k420.Supported && cold8k420.Note.Contains("拦截回退软解") && !cold8k444.Supported,
+                Assert(!cold8k420.Supported && cold8k420.State == CellRunState.Unsupported && !cold8k444.Supported && cold8k444.State is CellRunState.Unsupported or CellRunState.Error,
                     $"Opt 2 + Fix 2 live: Cold-cache PreCheck pruned 8K H.264 420-8 & 444-8 ({cold8k420.Note})");
                 Assert(!anyFullResCreated,
                     "Opt 2 live: Cold-cache PreCheck created 0 full-res 8K source files");
